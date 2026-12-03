@@ -2,7 +2,7 @@ import { useFirebaseData, fb } from '../hooks/useFirebaseData';
 import React, { useState, useEffect, useMemo } from 'react';
 import { db, Seedling } from '../db';
 import { v4 as uuidv4 } from 'uuid';
-import { Search, Filter, Plus, Sprout, LayoutGrid, List, Printer, Edit, Trash2, Archive, CheckCircle2, Download, ChevronDown, ChevronUp, X, RefreshCw } from 'lucide-react';
+import { Search, Filter, Plus, Sprout, LayoutGrid, List, Printer, Edit, Trash2, Archive, CheckCircle2, Download, ChevronDown, ChevronUp, X, RefreshCw, Calendar } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
 import { getSeedlingDisplayPhoto } from '../utils/image';
 import { ICON_MAP, GARDEN_EMOJIS, isEmoji } from '../constants';
@@ -18,7 +18,7 @@ import {
 } from '../utils/categories';
 
 export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { setCurrentView: (v: string) => void, initialFilter?: string }) {
-  const { currentSeasonId, isItemInCurrentSeason } = useSeason();
+  const { seasons, currentSeasonId, setCurrentSeasonId, isItemInCurrentSeason } = useSeason();
   const [searchTerm, setSearchTerm] = useState(() => sessionStorage.getItem('seedlings_search') || '');
   const [filterStates, setFilterStates] = useState<string[]>(() => {
     const saved = sessionStorage.getItem('seedlings_filter_states');
@@ -217,8 +217,14 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
   };
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [seasonTransferNotice, setSeasonTransferNotice] = useState<{
+    count: number;
+    targetSeasonId: string;
+    targetSeasonName: string;
+  } | null>(null);
 
   const { data: rawSeedlings, error: seedlingsError } = useFirebaseData<any>('seedlings');
+  const { data: rawTasks } = useFirebaseData<any>('tasks');
   const { data: encyclopedia, error: encError } = useFirebaseData<any>('encyclopedia');
   const { data: config, error: configError } = useFirebaseData<any>('config');
 
@@ -511,6 +517,52 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
       }
     }
     setSelectedIds(new Set());
+  };
+
+  const handleBulkSeasonTransfer = (targetSeasonId: string) => {
+    const targetSeason = seasons.find(s => s.id === targetSeasonId);
+    if (!targetSeason || selectedIds.size === 0) return;
+
+    const count = selectedIds.size;
+    setConfirmState({
+      isOpen: true,
+      title: `Basculer vers « ${targetSeason.name} »`,
+      message: `Voulez-vous transférer ${count} semis sélectionné(s) (avec leur suivi, leurs notes et leur position sur le plan) vers la saison « ${targetSeason.name} » ?`,
+      isDanger: false,
+      onConfirm: async () => {
+        const idsToMove = new Set(selectedIds);
+        const itemsToMove = seedlings
+          .filter(s => idsToMove.has(s.id) && s.seasonId !== targetSeasonId)
+          .map(s => ({ ...s, seasonId: targetSeasonId }));
+
+        if (itemsToMove.length > 0) {
+          await fb.batchPut('seedlings', itemsToMove);
+        }
+
+        const tasksToMove = (rawTasks || [])
+          .filter(
+            (t: any) =>
+              !t.isDeleted &&
+              !t.isCompleted &&
+              t.seedlingId &&
+              idsToMove.has(t.seedlingId) &&
+              t.seasonId !== targetSeasonId
+          )
+          .map((t: any) => ({ ...t, seasonId: targetSeasonId }));
+
+        if (tasksToMove.length > 0) {
+          await fb.batchPut('tasks', tasksToMove);
+        }
+
+        setSelectedIds(new Set());
+        setConfirmState(prev => ({ ...prev, isOpen: false }));
+        setSeasonTransferNotice({
+          count: itemsToMove.length || count,
+          targetSeasonId,
+          targetSeasonName: targetSeason.name,
+        });
+      }
+    });
   };
 
   const toggleAll = () => {
@@ -986,6 +1038,39 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
         )}
       </div>
 
+      {seasonTransferNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900 print:hidden">
+          <div className="flex items-center gap-2">
+            <Calendar className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+            <span>
+              <strong>{seasonTransferNotice.count}</strong> semis basculé(s) vers <strong>{seasonTransferNotice.targetSeasonName}</strong>.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {currentSeasonId !== seasonTransferNotice.targetSeasonId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentSeasonId(seasonTransferNotice.targetSeasonId);
+                  setSeasonTransferNotice(null);
+                }}
+                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg transition-colors"
+              >
+                Afficher cette saison
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSeasonTransferNotice(null)}
+              className="text-emerald-700 hover:text-emerald-900 p-1 rounded hover:bg-emerald-100"
+              aria-label="Fermer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {selectedIds.size > 0 && (
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2 print:hidden">
           <div className="flex flex-wrap items-center gap-3">
@@ -993,6 +1078,23 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
             <div className="hidden sm:block h-4 w-px bg-emerald-200"></div>
             <button onClick={() => handleBulkStateChange('Repiquage')} className="text-xs font-medium text-emerald-700 hover:text-emerald-900 bg-white px-2 py-1 rounded border border-emerald-200 hover:border-emerald-300 transition-colors">Marquer comme repiqué</button>
             <button onClick={() => handleBulkStateChange('Mise en terre')} className="text-xs font-medium text-emerald-700 hover:text-emerald-900 bg-white px-2 py-1 rounded border border-emerald-200 hover:border-emerald-300 transition-colors">Marquer comme mis en terre</button>
+            {seasons.length > 1 && (
+              <select
+                value=""
+                onChange={(e) => {
+                  if (e.target.value) handleBulkSeasonTransfer(e.target.value);
+                }}
+                className="text-xs font-medium text-emerald-700 bg-white px-2 py-1 rounded border border-emerald-200 hover:border-emerald-300 transition-colors cursor-pointer outline-none"
+                title="Basculer les semis sélectionnés vers une autre saison"
+              >
+                <option value="">Basculer vers une saison...</option>
+                {seasons.map(s => (
+                  <option key={s.id} value={s.id} disabled={s.id === currentSeasonId}>
+                    {s.name}{s.id === currentSeasonId ? ' (actuelle)' : ''}
+                  </option>
+                ))}
+              </select>
+            )}
             <button onClick={handleBulkArchive} className="text-xs font-medium text-stone-600 hover:text-stone-900 bg-white px-2 py-1 rounded border border-stone-200 hover:border-stone-300 transition-colors">Archiver / Désarchiver</button>
             <button onClick={handleBulkDelete} className="text-xs font-medium text-red-600 hover:text-red-800 bg-white px-2 py-1 rounded border border-red-200 hover:border-red-300 transition-colors">Supprimer</button>
           </div>

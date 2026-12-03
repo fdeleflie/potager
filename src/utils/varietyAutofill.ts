@@ -426,10 +426,12 @@ function mergeHybridVarietyData(
   let nextSource: 'auto' | 'reference' | 'manual' = isManualHarvest ? 'manual' : 'reference';
 
   if (!isManualHarvest) {
+    const hadNoHarvest = currentHarvestMonths.length === 0;
     if (localState.hasExactLocalHarvest && (!overwriteExisting || aiHarvest.length === 0)) {
       nextHarvest = [...localState.localRef.harvestMonths];
       nextStorage = [...localState.localRef.storageMonths];
       nextSource = 'reference';
+      if (hadNoHarvest && nextHarvest.length > 0) filledFieldCount += 1;
     } else if (aiHarvest.length > 0) {
       nextHarvest = [...aiHarvest];
       nextStorage = [...aiStorage];
@@ -439,6 +441,7 @@ function mergeHybridVarietyData(
       nextHarvest = [...localState.localRef.harvestMonths];
       nextStorage = [...localState.localRef.storageMonths];
       nextSource = 'reference';
+      if (hadNoHarvest && nextHarvest.length > 0) filledFieldCount += 1;
     }
   }
 
@@ -456,11 +459,21 @@ function mergeHybridVarietyData(
   };
 }
 
+const BACKEND_UNAVAILABLE_MSG =
+  'Complétion IA indisponible depuis un hébergement statique (ex. GitHub Pages) : le serveur backend n’est pas actif ici. Utilisez l’URL de l’application AI Studio pour la complétion IA.';
+
 async function postJsonWithAbort(
   url: string,
   body: unknown,
   options?: { timeoutMs?: number; shouldAbort?: () => boolean }
-): Promise<{ ok: boolean; status: number; payload: any; aborted?: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  payload: any;
+  aborted?: boolean;
+  backendUnavailable?: boolean;
+  error?: string;
+}> {
   const timeoutMs = options?.timeoutMs ?? 35_000;
   const controller = new AbortController();
   let timedOut = false;
@@ -488,13 +501,32 @@ async function postJsonWithAbort(
       signal: controller.signal,
     });
 
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
     const rawText = await response.text();
+    const trimmed = rawText.trim();
+    const isHtmlResponse =
+      contentType.includes('text/html') || trimmed.startsWith('<!') || trimmed.startsWith('<html');
+
+    if (response.status === 405 || ((response.status === 404 || !response.ok) && isHtmlResponse)) {
+      return {
+        ok: false,
+        status: response.status,
+        payload: {},
+        backendUnavailable: true,
+        error: BACKEND_UNAVAILABLE_MSG,
+      };
+    }
+
     let payload: any = {};
     if (rawText) {
       try {
         payload = JSON.parse(rawText);
       } catch {
-        payload = { error: rawText.slice(0, 200) };
+        payload = {
+          error: isHtmlResponse
+            ? `Erreur HTTP ${response.status} : réponse invalide du serveur.`
+            : rawText.slice(0, 200),
+        };
       }
     }
     return { ok: response.ok, status: response.status, payload };
@@ -675,6 +707,8 @@ export async function autofillVarietiesBatchHybrid(params: BatchAutofillParams):
   // Group server-needing entries into chunks so up to 6 varieties = 1 fast API call
   const remoteEntries = prepared.filter((entry) => entry.localState.needsServer);
   const safeChunkSize = Math.max(1, Math.min(12, batchSize));
+  let backendUnavailable = false;
+  let backendUnavailableError = BACKEND_UNAVAILABLE_MSG;
 
   for (let i = 0; i < remoteEntries.length; i += safeChunkSize) {
     if (shouldAbort?.()) {
@@ -688,55 +722,66 @@ export async function autofillVarietiesBatchHybrid(params: BatchAutofillParams):
     let chunkError: string | undefined;
     let usedServer = false;
 
-    const maxAttempts = 2;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (shouldAbort?.()) {
-        return { completedCount, updatedCount, errorCount, firstError, aborted: true };
-      }
-
-      const res = await postJsonWithAbort(
-        '/api/varieties/autofill-batch',
-        {
-          items: chunk.map((c) => ({
-            key: c.item.key,
-            species: c.item.species,
-            category: c.item.category,
-            variety: c.item.variety,
-          })),
-          attributeFields,
-        },
-        { timeoutMs: 35_000, shouldAbort }
-      );
-
-      if (res.aborted) {
-        return { completedCount, updatedCount, errorCount, firstError, aborted: true };
-      }
-
-      if (res.status === 429) {
-        const retrySec =
-          typeof res.payload?.retryAfterSeconds === 'number'
-            ? res.payload.retryAfterSeconds
-            : 55;
-        if (attempt < maxAttempts) {
-          const resumed = await waitWithAbortCheck(retrySec, shouldAbort, onWaitStatus);
-          if (!resumed) {
-            return { completedCount, updatedCount, errorCount, firstError, aborted: true };
-          }
-          continue;
+    if (backendUnavailable) {
+      chunkError = backendUnavailableError;
+    } else {
+      const maxAttempts = 2;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (shouldAbort?.()) {
+          return { completedCount, updatedCount, errorCount, firstError, aborted: true };
         }
-        chunkError = res.payload?.error || 'Limite de requêtes atteinte (429).';
+
+        const res = await postJsonWithAbort(
+          '/api/varieties/autofill-batch',
+          {
+            items: chunk.map((c) => ({
+              key: c.item.key,
+              species: c.item.species,
+              category: c.item.category,
+              variety: c.item.variety,
+            })),
+            attributeFields,
+          },
+          { timeoutMs: 35_000, shouldAbort }
+        );
+
+        if (res.aborted) {
+          return { completedCount, updatedCount, errorCount, firstError, aborted: true };
+        }
+
+        if (res.backendUnavailable) {
+          backendUnavailable = true;
+          backendUnavailableError = res.error || BACKEND_UNAVAILABLE_MSG;
+          chunkError = backendUnavailableError;
+          break;
+        }
+
+        if (res.status === 429) {
+          const retrySec =
+            typeof res.payload?.retryAfterSeconds === 'number'
+              ? res.payload.retryAfterSeconds
+              : 55;
+          if (attempt < maxAttempts) {
+            const resumed = await waitWithAbortCheck(retrySec, shouldAbort, onWaitStatus);
+            if (!resumed) {
+              return { completedCount, updatedCount, errorCount, firstError, aborted: true };
+            }
+            continue;
+          }
+          chunkError = res.payload?.error || 'Limite de requêtes atteinte (429).';
+          break;
+        }
+
+        if (res.error || !res.ok) {
+          chunkError = res.payload?.error || res.error || `Erreur serveur (${res.status})`;
+          break;
+        }
+
+        serverResultsMap = res.payload?.results || {};
+        usedServer = true;
+        chunkError = undefined;
         break;
       }
-
-      if (res.error || !res.ok) {
-        chunkError = res.payload?.error || res.error || `Erreur serveur (${res.status})`;
-        break;
-      }
-
-      serverResultsMap = res.payload?.results || {};
-      usedServer = true;
-      chunkError = undefined;
-      break;
     }
 
     const chunkResults: BatchAutofillChunkResult[] = chunk.map((entry) => {
@@ -750,11 +795,14 @@ export async function autofillVarietiesBatchHybrid(params: BatchAutofillParams):
         usedServer && Boolean(entryServerData),
         entryErr
       );
-      if (merged.error) {
-        errorCount += 1;
-        if (!firstError) firstError = merged.error;
-      } else {
+      if (merged.filledFieldCount > 0) {
         updatedCount += 1;
+      }
+      if (merged.error) {
+        if (merged.filledFieldCount === 0) {
+          errorCount += 1;
+        }
+        if (!firstError) firstError = merged.error;
       }
       return {
         key: entry.item.key,

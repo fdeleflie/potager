@@ -8,6 +8,7 @@ import { ICON_MAP, GARDEN_EMOJIS, isEmoji } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
 import { printElement } from '../utils/print';
 import { getDistinctColor } from '../utils/colors';
+import { NewSeasonModal } from '../components/NewSeasonModal';
 
 // Default spacing in cm for various vegetables
 const VEGETABLE_SPACING: Record<string, number> = {
@@ -103,7 +104,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
   const terrains = useMemo(() => rawConfig?.filter((t:any) => t.type === 'terrain').sort((a:any, b:any) => String(a.value).localeCompare(String(b.value), undefined, { numeric: true, sensitivity: 'base' })) || [], [rawConfig]);
 
   const { data: rawSeedlings, error: seedlingsError } = useFirebaseData<any>('seedlings');
-  const { currentSeasonId, createNewSeason, isItemInCurrentSeason } = useSeason();
+  const { isItemInCurrentSeason } = useSeason();
 
   const { data: rawTrees, error: treesError } = useFirebaseData<any>('trees');
   const trees = useMemo(() => rawTrees?.filter((t:any) => !t.isDeleted) || [], [rawTrees]);
@@ -160,21 +161,14 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
   }>({ isOpen: false, title: '', message: '', onConfirm: () => {} });
 
   const [undoArchiveState, setUndoArchiveState] = useState<{ id: string, isArchived: boolean, previousState: string, harvestedDate: any }[] | null>(null);
+  const [isNewSeasonModalOpen, setIsNewSeasonModalOpen] = useState(false);
 
   const seedlings = useMemo(() => {
     return rawSeedlings?.filter((s:any) => !s.isDeleted && !s.isGlobalHarvestTracker && isItemInCurrentSeason(s)) || [];
   }, [rawSeedlings, isItemInCurrentSeason]);
 
   const handleNewSeason = () => {
-    setConfirmState({
-      isOpen: true,
-      title: "Créer une nouvelle saison",
-      message: `Vous êtes sur le point de créer une nouvelle saison. Vos planches et éléments fixes resteront en place, mais le plan sera vierge pour de nouvelles cultures. Continuer ?`,
-      isDanger: false,
-      onConfirm: async () => {
-        await createNewSeason();
-      }
-    });
+    setIsNewSeasonModalOpen(true);
   };
 
   const selectedZone = useMemo(() => zones?.find(z => z.id === selectedZoneId), [zones, selectedZoneId]);
@@ -273,6 +267,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
   }).map(s => [s.id, s])).values());
   
   const availableSeedlingsAll = Array.from(new Map<string, any>(seedlings.filter(s => {
+    if (s.isArchived) return false;
     if (s.state !== 'Mise en terre') return false;
     if (s.ignoredInPlan) return false;
     const maxQuantity = getMaxQuantity(s);
@@ -282,7 +277,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
 
   const unplacedSeedlings = availableSeedlingsAll.filter(s => !s.zoneId || s.zoneId === selectedZoneId);
   const otherZoneSeedlings = availableSeedlingsAll.filter(s => s.zoneId && s.zoneId !== selectedZoneId);
-  const ignoredSeedlings = seedlings.filter(s => s.ignoredInPlan && s.state === 'Mise en terre');
+  const ignoredSeedlings = seedlings.filter(s => !s.isArchived && s.ignoredInPlan && s.state === 'Mise en terre');
 
   const handleSplitFromOtherZone = async (value: string) => {
     const qtyToMove = Number(value);
@@ -860,6 +855,12 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
         onConfirm={confirmState.onConfirm}
         isDanger={confirmState.isDanger}
         confirmText="Retirer"
+      />
+
+      <NewSeasonModal
+        isOpen={isNewSeasonModalOpen}
+        onClose={() => setIsNewSeasonModalOpen(false)}
+        subtitle="Vos planches et éléments fixes restent en place. Choisissez les semis en cours à conserver sur le plan pour la nouvelle saison (les autres resteront dans la saison précédente)."
       />
 
       <PromptModal

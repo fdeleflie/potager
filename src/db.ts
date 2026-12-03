@@ -64,6 +64,13 @@ export interface Seedling {
   seasonId?: string;
 }
 
+export interface SureCoteRecord {
+  kind: 'border' | 'structDist' | 'treeDist' | 'align';
+  key: string;
+  mode?: 'edge' | 'center';
+  distanceCm?: number;
+}
+
 export interface Tree {
   id: string;
   terrainId: string;
@@ -84,6 +91,7 @@ export interface Tree {
   harvestMonths?: number[];
   encyclopediaId?: string;
   varietyId?: string;
+  sureCotes?: SureCoteRecord[];
 }
 
 export interface Structure {

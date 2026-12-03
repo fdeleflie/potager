@@ -148,7 +148,19 @@
         "isDeleted": { "type": "boolean" },
         "notes": { "type": "array", "items": { "$ref": "#/entities/Note" } },
         "encyclopediaId": { "type": "string" },
-        "varietyId": { "type": "string" }
+        "varietyId": { "type": "string" },
+        "sureCotes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": { "type": "string" },
+              "key": { "type": "string" },
+              "mode": { "type": "string" },
+              "distanceCm": { "type": "number" }
+            }
+          }
+        }
       },
       "required": ["id", "userId", "terrainId", "species", "variety", "datePlanted", "comments", "positionX", "positionY", "isDeleted"]
     },

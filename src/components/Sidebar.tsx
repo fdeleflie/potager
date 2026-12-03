@@ -23,31 +23,14 @@ interface SidebarProps {
 }
 
 import { useSeason } from '../contexts/SeasonContext';
+import { NewSeasonModal } from './NewSeasonModal';
 
 export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
-  const { seasons, currentSeasonId, setCurrentSeasonId, createNewSeason, getSuggestedNextName, isLoading } = useSeason();
+  const { seasons, currentSeasonId, setCurrentSeasonId, isLoading } = useSeason();
   const [isCreateSeasonModalOpen, setIsCreateSeasonModalOpen] = useState(false);
-  const [newSeasonName, setNewSeasonName] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleOpenCreateModal = () => {
-    setNewSeasonName(getSuggestedNextName(seasons));
     setIsCreateSeasonModalOpen(true);
-  };
-
-  const handleCreateSeason = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newSeasonName.trim() || isSubmitting) return;
-
-    setIsSubmitting(true);
-    try {
-      await createNewSeason(newSeasonName.trim());
-      setIsCreateSeasonModalOpen(false);
-    } catch (err) {
-      console.error('Failed to create season from sidebar', err);
-    } finally {
-      setIsSubmitting(false);
-    }
   };
 
   const navItems = [
@@ -141,63 +124,10 @@ export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
         Gestion de semis v1.0
       </div>
 
-      {isCreateSeasonModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="bg-stone-900 text-stone-100 rounded-xl border border-stone-700 p-5 w-full max-w-sm shadow-2xl">
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="font-semibold text-stone-100 flex items-center gap-2 text-sm">
-                <Calendar className="w-4 h-4 text-emerald-400" />
-                Nouvelle saison
-              </h3>
-              <button 
-                type="button"
-                onClick={() => setIsCreateSeasonModalOpen(false)}
-                className="text-stone-400 hover:text-stone-200 text-xl leading-none"
-              >
-                &times;
-              </button>
-            </div>
-            
-            <p className="text-xs text-stone-400 mb-4">
-              Créez une nouvelle saison pour vos nouveaux semis tout en conservant vos configurations et l'historique des saisons précédentes.
-            </p>
-
-            <form onSubmit={handleCreateSeason}>
-              <div className="mb-4">
-                <label className="block text-xs font-medium text-stone-300 mb-1.5">
-                  Nom de la saison
-                </label>
-                <input
-                  type="text"
-                  value={newSeasonName}
-                  onChange={(e) => setNewSeasonName(e.target.value)}
-                  placeholder="ex: Saison 2026/2027"
-                  className="w-full px-3 py-2 text-xs bg-stone-800 border border-stone-700 rounded-lg text-stone-100 placeholder-stone-500 focus:outline-none focus:border-emerald-500"
-                  autoFocus
-                  required
-                />
-              </div>
-
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsCreateSeasonModalOpen(false)}
-                  className="px-3 py-1.5 text-xs text-stone-300 hover:bg-stone-800 rounded-lg transition-colors"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting || !newSeasonName.trim()}
-                  className="px-3 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-500 text-white font-medium rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  {isSubmitting ? 'Création...' : 'Créer et basculer'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <NewSeasonModal
+        isOpen={isCreateSeasonModalOpen}
+        onClose={() => setIsCreateSeasonModalOpen(false)}
+      />
     </div>
   );
 }

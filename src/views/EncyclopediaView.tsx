@@ -1824,28 +1824,32 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         overwriteExisting: false,
       });
 
-      const nextAttrs: Record<string, any> = {
-        ...(variety.attributes || {}),
-        ...res.attributes,
-        harvestMonths: res.harvestMonths,
-        storageMonths: res.storageMonths,
-        harvestSource: res.harvestSource,
-        isManualHarvest: res.isManualHarvest,
-      };
-      if (res.comment) {
-        nextAttrs.comment = res.comment;
-      }
-      for (const k of Object.keys(nextAttrs)) {
-        if (nextAttrs[k] === undefined) delete nextAttrs[k];
-      }
-      await fb.update('config', variety.id, { attributes: nextAttrs });
-
-      if (res.error) {
-        setSuccessToast(`Complétion partielle pour « ${variety.value} » : ${res.error}`);
+      if (res.error && res.filledFieldCount === 0) {
+        setSuccessToast(`Complétion impossible pour « ${variety.value} » : ${res.error}`);
       } else {
-        setSuccessToast(`Fiche « ${variety.value} » complétée avec succès !`);
+        const nextAttrs: Record<string, any> = {
+          ...(variety.attributes || {}),
+          ...res.attributes,
+          harvestMonths: res.harvestMonths,
+          storageMonths: res.storageMonths,
+          harvestSource: res.harvestSource,
+          isManualHarvest: res.isManualHarvest,
+        };
+        if (res.comment) {
+          nextAttrs.comment = res.comment;
+        }
+        for (const k of Object.keys(nextAttrs)) {
+          if (nextAttrs[k] === undefined) delete nextAttrs[k];
+        }
+        await fb.update('config', variety.id, { attributes: nextAttrs });
+
+        if (res.error) {
+          setSuccessToast(`Complétion partielle (base locale) pour « ${variety.value} » : ${res.error}`);
+        } else {
+          setSuccessToast(`Fiche « ${variety.value} » complétée avec succès !`);
+        }
       }
-      setTimeout(() => setSuccessToast(null), 3500);
+      setTimeout(() => setSuccessToast(null), 5000);
     } finally {
       setAutofillingVarietyId(null);
     }
@@ -1946,6 +1950,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     } else if (summary.errorCount > 0) {
       setSuccessToast(
         `${summary.updatedCount} variété(s) traitée(s) (${summary.errorCount} erreur(s) : ${summary.firstError || 'voir détails'})`
+      );
+    } else if (summary.firstError) {
+      setSuccessToast(
+        `${summary.updatedCount} variété(s) mise(s) à jour depuis la base locale (${summary.firstError})`
       );
     } else {
       setSuccessToast(`${summary.updatedCount} variété(s) de ${selectedVeg.name} complétée(s) automatiquement !`);
@@ -2075,6 +2083,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       setSuccessToast(msg);
     } else if (summary.errorCount > 0) {
       const msg = `${summary.updatedCount} variété(s) générée(s), ${summary.errorCount} avec erreur (${summary.firstError || 'voir détails'}).`;
+      setGlobalAutofillSummary(msg);
+      setSuccessToast(msg);
+    } else if (summary.firstError) {
+      const msg = `${summary.updatedCount} variété(s) complétée(s) depuis la base locale (${summary.firstError}).`;
       setGlobalAutofillSummary(msg);
       setSuccessToast(msg);
     } else {

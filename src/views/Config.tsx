@@ -20,9 +20,10 @@ import {
 } from '../utils/categories';
 import { DEFAULT_WEATHER_INDICATORS, PRESET_WEATHER_COLOR_PALETTES } from '../utils/weatherIndicators';
 import { getDistinctRootstocks, ensureRootstocksInitialized } from '../utils/varietyPlantings';
+import { NewSeasonModal } from '../components/NewSeasonModal';
 
 export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) => void; initialTab?: string }) {
-  const { seasons, currentSeasonId, setCurrentSeasonId, createNewSeason, updateSeason, deleteSeason } = useSeason();
+  const { seasons, currentSeasonId, setCurrentSeasonId, updateSeason, deleteSeason } = useSeason();
   const { data: rawConfig, error: configError } = useFirebaseData<any>('config');
   const { data: rawEncyclopedia } = useFirebaseData<any>('encyclopedia');
   const { data: rawTrees } = useFirebaseData<any>('trees');
@@ -287,6 +288,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
 
   const [selectedAttrType, setSelectedAttrType] = useState<string>('');
   const [newSeasonName, setNewSeasonName] = useState('');
+  const [isNewSeasonModalOpen, setIsNewSeasonModalOpen] = useState(false);
   const [editingSeasonId, setEditingSeasonId] = useState<string | null>(null);
   const [editingSeasonName, setEditingSeasonName] = useState('');
 
@@ -837,9 +839,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
 
   const handleCreateSeason = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSeasonName.trim()) return;
-    await createNewSeason(newSeasonName.trim());
-    setNewSeasonName('');
+    setIsNewSeasonModalOpen(true);
   };
 
   const handleUpdateSeason = async (id: string, name: string) => {
@@ -875,6 +875,12 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
         onConfirm={confirmState.onConfirm}
         isDanger={confirmState.isDanger}
         confirmText="Supprimer"
+      />
+      <NewSeasonModal
+        isOpen={isNewSeasonModalOpen}
+        onClose={() => setIsNewSeasonModalOpen(false)}
+        initialName={newSeasonName.trim() || undefined}
+        onSuccess={() => setNewSeasonName('')}
       />
       <header>
         <div className="flex justify-between items-start">
@@ -1178,16 +1184,15 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                   type="text"
                   value={newSeasonName}
                   onChange={e => setNewSeasonName(e.target.value)}
-                  placeholder="Ex: Saison 2026/2027"
+                  placeholder="Ex: Saison 2026/2027 (optionnel)"
                   className="flex-1 px-3 py-1.5 text-sm rounded-md border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
                 />
                 <button
                   type="submit"
-                  disabled={!newSeasonName.trim()}
-                  className="px-4 py-1.5 text-sm rounded-md font-medium shadow-sm transition-colors flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white disabled:bg-stone-200 disabled:text-stone-400"
+                  className="px-4 py-1.5 text-sm rounded-md font-medium shadow-sm transition-colors flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white"
                 >
                   <Plus className="w-4 h-4" />
-                  Ajouter une saison
+                  Nouvelle saison
                 </button>
               </form>
 

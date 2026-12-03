@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, Tree, Note, NoteUpdate, Structure, ConfigItem } from '../db';
+import { db, Tree, Note, NoteUpdate, Structure, ConfigItem, SureCoteRecord } from '../db';
 import { useFirebaseData, fb } from '../hooks/useFirebaseData';
 import { StructureEditor } from '../components/StructureEditor';
 import { 
@@ -10,11 +10,13 @@ import {
   Home, Square, Save, X, Palette, ZoomIn, ZoomOut, Magnet, Lock, Unlock,
   MousePointer2, MapPin, Grid3X3, Ruler, MapPinOff, Search, Sparkles,
   BookOpen, ChevronDown, ChevronUp, Check, ExternalLink, Filter, Layers, Info, History,
-  AlertTriangle, ArrowRight, Link2
+  AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
 import { NoteFollowUpModal } from '../components/NoteFollowUpModal';
+import { OrchardSurveyPanel, SurveyExtraInput } from '../components/OrchardSurveyPanel';
+import { FieldToPlaceItem, OrchardFieldPrintSheet } from '../components/OrchardFieldPrintSheet';
 import { ICON_MAP, ICON_LIST, GARDEN_EMOJIS, isEmoji, GARDEN_EMOJI_CATEGORIES } from '../constants';
 import { printElement } from '../utils/print';
 import { getDistinctColor } from '../utils/colors';
@@ -23,6 +25,27 @@ import { getCanonicalCategory, normalizeCategoryKey, isPlantEnabledForOrchardPla
 import { computeVarietySimilarity } from '../utils/fuzzyMatching';
 import { getVarietyPlantings } from '../utils/varietyPlantings';
 import { getSortedUpdates, getNoteLatestDate, formatDateShortFR, parseSafeDate } from '../utils/notes';
+import {
+  AlignmentGuide,
+  CoteCalloutInput,
+  ObstacleBoxPx,
+  SavedMeasurement,
+  SnapPoint,
+  SurveyConstraint,
+  TerrainGeometry,
+  TreeFullSurvey,
+  computeAlignmentAndSnap,
+  computeDeportedCoteLabels,
+  computeProximityAnalysis,
+  computeTreeFullSurvey,
+  findNearestSnapPoint,
+  formatMetersLabel,
+  getNearestPointOnStructureEdge,
+  getOrchardSnapPoints,
+  getTerrainBoundsAt,
+  getTreeRadiusCm,
+  solveSurveyPosition,
+} from '../utils/orchardGeometry';
 
 export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) => void } = {}) {
   const { data: config, error: configError } = useFirebaseData<any>('config');
@@ -45,12 +68,57 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   }); // 1cm = 2px by default
   const [mousePos, setMousePos] = useState<{x: number, y: number} | null>(null);
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
+  const [alignGuidesEnabled, setAlignGuidesEnabled] = useState<boolean>(true);
   const [isPlanLocked, setIsPlanLocked] = useState<boolean>(true);
   const [toolMode, setToolMode] = useState<'select' | 'add'>('select');
   const [isMeasuring, setIsMeasuring] = useState(false);
-  const [measureStart, setMeasureStart] = useState<{x: number, y: number} | null>(null);
+  const [measureStart, setMeasureStart] = useState<{ x: number; y: number; label?: string } | null>(null);
+  const [savedMeasurements, setSavedMeasurements] = useState<SavedMeasurement[]>([]);
+  const [activeSnapTarget, setActiveSnapTarget] = useState<SnapPoint | null>(null);
+  const [activeAlignGuides, setActiveAlignGuides] = useState<AlignmentGuide[]>([]);
+  const [relRefId, setRelRefId] = useState<string>('');
+  const [relDirection, setRelDirection] = useState<'right' | 'left' | 'down' | 'up'>('right');
+  const [relDistanceCm, setRelDistanceCm] = useState<number>(300);
+  const [showRelHelper, setShowRelHelper] = useState<boolean>(false);
+  const [surveyTarget, setSurveyTarget] = useState<
+    | { kind: 'newTree' }
+    | { kind: 'editTree' }
+    | { kind: 'selectedTree'; treeId: string }
+    | { kind: 'structure'; structureId: string }
+    | { kind: 'newStructure' }
+    | null
+  >(null);
+  const [surveyUnit, setSurveyUnit] = useState<'cm' | 'm'>('cm');
+  const [surveyBorders, setSurveyBorders] = useState<{ left: string; right: string; top: string; bottom: string }>({
+    left: '',
+    right: '',
+    top: '',
+    bottom: '',
+  });
+  const [surveyExtras, setSurveyExtras] = useState<SurveyExtraInput[]>([]);
+  const [surveyCandidateIdx, setSurveyCandidateIdx] = useState<number>(0);
+  const [surveySureIds, setSurveySureIds] = useState<string[]>([]);
+  const [editingArrowCote, setEditingArrowCote] = useState<{
+    kind: 'border' | 'structDist' | 'treeDist';
+    side?: 'left' | 'right' | 'top' | 'bottom';
+    structureId?: string;
+    mode?: 'edge' | 'center';
+    isLandmark?: boolean;
+    treeId?: string;
+    title: string;
+    subtitle?: string;
+    value: string;
+    unit: 'cm' | 'm';
+    markSure: boolean;
+    wasAlreadySure: boolean;
+    isLocked: boolean;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [showCoordinates, setShowCoordinates] = useState<boolean>(false);
+  const [showSelectedCotes, setShowSelectedCotes] = useState<boolean>(true);
+  const [showFieldPrintSheet, setShowFieldPrintSheet] = useState<boolean>(false);
   const [activeEmojiCategory, setActiveEmojiCategory] = useState(GARDEN_EMOJI_CATEGORIES[0].id);
   const [printScale, setPrintScale] = useState<number>(100);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -536,6 +604,45 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     localStorage.setItem('orchard_zoom', zoom.toString());
   }, [zoom]);
 
+  useEffect(() => {
+    if (!selectedTerrainId) {
+      setSavedMeasurements([]);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`orchard_measurements_${selectedTerrainId}`);
+      setSavedMeasurements(raw ? JSON.parse(raw) : []);
+    } catch {
+      setSavedMeasurements([]);
+    }
+  }, [selectedTerrainId]);
+
+  const persistMeasurements = (next: SavedMeasurement[]) => {
+    setSavedMeasurements(next);
+    if (selectedTerrainId) {
+      try {
+        localStorage.setItem(`orchard_measurements_${selectedTerrainId}`, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  };
+
+  const snapPoints = useMemo(
+    () => getOrchardSnapPoints(placedTrees, structuresInCurrentTerrain),
+    [placedTrees, structuresInCurrentTerrain]
+  );
+
+  const terrainGeometry: TerrainGeometry = useMemo(
+    () => ({
+      width: Number(selectedTerrain?.attributes?.width) || 1000,
+      height: Number(selectedTerrain?.attributes?.height) || 1000,
+      shape: selectedTerrain?.attributes?.shape,
+      points: selectedTerrain?.attributes?.points,
+    }),
+    [selectedTerrain]
+  );
+
   const terrainBounds = useMemo(() => {
     if (selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes?.points) && selectedTerrain.attributes.points.length > 0) {
       const points = selectedTerrain.attributes.points;
@@ -555,77 +662,525 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   }, [selectedTerrain]);
 
   const getTerrainBoundsAtPoint = (cmX: number, cmY: number) => {
-    if (selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes?.points) && selectedTerrain.attributes.points.length > 2) {
-      const points = selectedTerrain.attributes.points as {x: number, y: number}[];
-      
-      let minX = terrainBounds.minX;
-      let maxX = terrainBounds.maxX;
-      let minY = terrainBounds.minY;
-      let maxY = terrainBounds.maxY;
+    return getTerrainBoundsAt(cmX, cmY, terrainGeometry);
+  };
 
-      // Find horizontal intersections (x values at y = cmY)
-      const xIntersects: number[] = [];
-      for (let i = 0; i < points.length; i++) {
-        const p1 = points[i];
-        const p2 = points[(i + 1) % points.length];
-        
-        if ((p1.y <= cmY && p2.y > cmY) || (p2.y <= cmY && p1.y > cmY)) {
-          const intersectX = p1.x + (cmY - p1.y) * (p2.x - p1.x) / (p2.y - p1.y);
-          xIntersects.push(intersectX);
-        } else if (p1.y === cmY && p2.y === cmY) {
-          xIntersects.push(p1.x, p2.x);
-        }
-      }
-      xIntersects.sort((a, b) => a - b);
-      
-      // Find the segment containing cmX
-      let foundX = false;
-      for (let i = 0; i < xIntersects.length; i += 2) {
-        if (xIntersects[i+1] !== undefined && cmX >= xIntersects[i] && cmX <= xIntersects[i+1]) {
-          minX = xIntersects[i];
-          maxX = xIntersects[i+1];
-          foundX = true;
-          break;
-        }
-      }
-      if (!foundX && xIntersects.length >= 2) {
-        minX = xIntersects[0];
-        maxX = xIntersects[xIntersects.length - 1];
-      }
+  const formatInputForUnit = (cm: number, unit: 'cm' | 'm') => {
+    if (unit === 'm') return (cm / 100).toFixed(2);
+    return String(Math.round(cm));
+  };
 
-      // Find vertical intersections (y values at x = cmX)
-      const yIntersects: number[] = [];
-      for (let i = 0; i < points.length; i++) {
-        const p1 = points[i];
-        const p2 = points[(i + 1) % points.length];
-        
-        if ((p1.x <= cmX && p2.x > cmX) || (p2.x <= cmX && p1.x > cmX)) {
-          const intersectY = p1.y + (cmX - p1.x) * (p2.y - p1.y) / (p2.x - p1.x);
-          yIntersects.push(intersectY);
-        } else if (p1.x === cmX && p2.x === cmX) {
-          yIntersects.push(p1.y, p2.y);
-        }
-      }
-      yIntersects.sort((a, b) => a - b);
-      
-      let foundY = false;
-      for (let i = 0; i < yIntersects.length; i += 2) {
-        if (yIntersects[i+1] !== undefined && cmY >= yIntersects[i] && cmY <= yIntersects[i+1]) {
-          minY = yIntersects[i];
-          maxY = yIntersects[i+1];
-          foundY = true;
-          break;
-        }
-      }
-      if (!foundY && yIntersects.length >= 2) {
-        minY = yIntersects[0];
-        maxY = yIntersects[yIntersects.length - 1];
-      }
+  const parseSurveyValueCm = (raw: string, unit: 'cm' | 'm'): number | null => {
+    const cleaned = (raw || '').trim().replace(',', '.');
+    if (!cleaned) return null;
+    const n = Number(cleaned);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return unit === 'm' ? Math.round(n * 100) : Math.round(n);
+  };
 
-      return { minX, maxX, minY, maxY };
+  const handleSurveyUnitSwitch = (nextUnit: 'cm' | 'm') => {
+    if (nextUnit === surveyUnit) return;
+    const convertStr = (val: string) => {
+      const cm = parseSurveyValueCm(val, surveyUnit);
+      return cm === null ? val : formatInputForUnit(cm, nextUnit);
+    };
+    setSurveyBorders((prev) => ({
+      left: convertStr(prev.left),
+      right: convertStr(prev.right),
+      top: convertStr(prev.top),
+      bottom: convertStr(prev.bottom),
+    }));
+    setSurveyExtras((prev) =>
+      prev.map((item) => (item.kind === 'align' ? item : { ...item, value: convertStr(item.value) }))
+    );
+    setSurveyUnit(nextUnit);
+  };
+
+  const surveyExcludedId = useMemo(() => {
+    if (!surveyTarget) return undefined;
+    if (surveyTarget.kind === 'selectedTree') return surveyTarget.treeId;
+    if (surveyTarget.kind === 'editTree') return editingTreeId || selectedTreeId || undefined;
+    if (surveyTarget.kind === 'structure') return surveyTarget.structureId;
+    return undefined;
+  }, [surveyTarget, editingTreeId, selectedTreeId]);
+
+  const surveyTreeOptions = useMemo(
+    () =>
+      placedTrees
+        .filter((t: any) => t.id !== surveyExcludedId)
+        .map((t: any) => ({
+          id: t.id,
+          label: `${t.species}${t.variety ? ` (${t.variety})` : ''}`,
+          x: Number(t.positionX),
+          y: Number(t.positionY),
+        })),
+    [placedTrees, surveyExcludedId]
+  );
+
+  const surveyStructureOptions = useMemo(
+    () =>
+      structuresInCurrentTerrain
+        .filter((s: any) => s.id !== surveyExcludedId && s.positions?.[0])
+        .map((s: any) => ({
+          id: s.id,
+          label: s.name || 'Repère',
+          x: Number(s.positions[0].x),
+          y: Number(s.positions[0].y),
+          width: Number(s.width) || 200,
+          height: Number(s.height) || 200,
+          isLandmark: s.type === 'landmark',
+        })),
+    [structuresInCurrentTerrain, surveyExcludedId]
+  );
+
+  const surveySureSet = useMemo(() => new Set(surveySureIds), [surveySureIds]);
+
+  const toggleSurveySureId = (id: string) => {
+    setSurveySureIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  useEffect(() => {
+    setEditingArrowCote(null);
+    if (surveyTarget?.kind === 'selectedTree' && surveyTarget.treeId !== selectedTreeId) {
+      setSurveyTarget(null);
     }
-    
-    return terrainBounds;
+  }, [selectedTreeId]);
+
+  const surveyConstraints: SurveyConstraint[] = useMemo(() => {
+    const list: SurveyConstraint[] = [];
+    (['left', 'right', 'top', 'bottom'] as const).forEach((side) => {
+      const cid = `border-${side}`;
+      if (!surveySureSet.has(cid)) return;
+      const cm = parseSurveyValueCm(surveyBorders[side], surveyUnit);
+      if (cm !== null) {
+        list.push({ id: cid, kind: 'border', side, distanceCm: cm });
+      }
+    });
+    surveyExtras.forEach((item) => {
+      if (!surveySureSet.has(item.id)) return;
+      if (item.kind === 'structDist') {
+        const s = surveyStructureOptions.find((x) => x.id === item.structureId);
+        const cm = parseSurveyValueCm(item.value, surveyUnit);
+        if (s && cm !== null) {
+          list.push({
+            id: item.id,
+            kind: 'structDist',
+            structureId: s.id,
+            label: s.label,
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
+            isLandmark: s.isLandmark,
+            mode: item.mode,
+            distanceCm: cm,
+          });
+        }
+      } else if (item.kind === 'treeDist') {
+        const t = surveyTreeOptions.find((x) => x.id === item.treeId);
+        const cm = parseSurveyValueCm(item.value, surveyUnit);
+        if (t && cm !== null) {
+          list.push({
+            id: item.id,
+            kind: 'treeDist',
+            treeId: t.id,
+            label: t.label,
+            x: t.x,
+            y: t.y,
+            distanceCm: cm,
+          });
+        }
+      } else if (item.kind === 'align') {
+        if (item.targetKey.startsWith('tree:')) {
+          const id = item.targetKey.slice(5);
+          const t = surveyTreeOptions.find((x) => x.id === id);
+          if (t) {
+            list.push({
+              id: item.id,
+              kind: 'align',
+              axis: item.axis,
+              targetId: t.id,
+              label: t.label,
+              coord: item.axis === 'x' ? t.x : t.y,
+            });
+          }
+        } else if (item.targetKey.startsWith('struct:')) {
+          const id = item.targetKey.slice(7);
+          const s = surveyStructureOptions.find((x) => x.id === id);
+          if (s) {
+            list.push({
+              id: item.id,
+              kind: 'align',
+              axis: item.axis,
+              targetId: s.id,
+              label: s.label,
+              coord: item.axis === 'x' ? s.x : s.y,
+            });
+          }
+        }
+      }
+    });
+    return list;
+  }, [surveyBorders, surveyExtras, surveyUnit, surveyTreeOptions, surveyStructureOptions, surveySureSet]);
+
+  const surveySubjectHalfDims = useMemo(() => {
+    if (!surveyTarget) return { halfW: 0, halfH: 0 };
+    if (surveyTarget.kind === 'newStructure') {
+      const isL = newStructure.type === 'landmark';
+      return {
+        halfW: isL ? 0 : (Number(newStructure.width) || 200) / 2,
+        halfH: isL ? 0 : (Number(newStructure.height) || 200) / 2,
+      };
+    }
+    if (surveyTarget.kind === 'structure') {
+      const st = structures?.find((s) => s.id === surveyTarget.structureId);
+      const isL = st?.type === 'landmark';
+      return {
+        halfW: isL ? 0 : (Number(st?.width) || 200) / 2,
+        halfH: isL ? 0 : (Number(st?.height) || 200) / 2,
+      };
+    }
+    return { halfW: 0, halfH: 0 };
+  }, [surveyTarget, newStructure, structures]);
+
+  const getSurveyCurrentPosition = (): { x: number; y: number } | null => {
+    if (!surveyTarget) return null;
+    if (surveyTarget.kind === 'newTree' && newTree.positionX !== undefined && newTree.positionY !== undefined) {
+      return { x: Number(newTree.positionX), y: Number(newTree.positionY) };
+    }
+    if (surveyTarget.kind === 'editTree' && editTreeData?.positionX !== undefined && editTreeData?.positionY !== undefined) {
+      return { x: Number(editTreeData.positionX), y: Number(editTreeData.positionY) };
+    }
+    if (surveyTarget.kind === 'selectedTree') {
+      const t = trees?.find((x) => x.id === surveyTarget.treeId);
+      if (t && t.positionX !== undefined && t.positionY !== undefined) {
+        return { x: Number(t.positionX), y: Number(t.positionY) };
+      }
+    }
+    if (surveyTarget.kind === 'structure') {
+      const st = structures?.find((x) => x.id === surveyTarget.structureId);
+      const p = st?.positions?.[0];
+      if (p) return { x: Number(p.x), y: Number(p.y) };
+    }
+    return null;
+  };
+
+  const surveyAnchorHint = useMemo(() => {
+    return getSurveyCurrentPosition();
+  }, [surveyTarget, newTree.positionX, newTree.positionY, editTreeData?.positionX, editTreeData?.positionY, trees, structures]);
+
+  const surveySolveResult = useMemo(
+    () =>
+      surveyTarget
+        ? solveSurveyPosition(
+            surveyConstraints,
+            terrainGeometry,
+            surveySubjectHalfDims.halfW,
+            surveySubjectHalfDims.halfH,
+            surveyAnchorHint
+          )
+        : { status: 'empty' as const, message: '', best: null, candidates: [] },
+    [surveyTarget, surveyConstraints, terrainGeometry, surveySubjectHalfDims, surveyAnchorHint]
+  );
+
+  useEffect(() => {
+    if (surveyCandidateIdx >= surveySolveResult.candidates.length) {
+      setSurveyCandidateIdx(0);
+    }
+  }, [surveySolveResult.candidates.length, surveyCandidateIdx]);
+
+  const recalculatedTreeSurvey: TreeFullSurvey | null = useMemo(() => {
+    if (!surveyTarget || (surveyTarget.kind !== 'selectedTree' && surveyTarget.kind !== 'editTree')) return null;
+    const cand = surveySolveResult.candidates[surveyCandidateIdx] || surveySolveResult.best || null;
+    const pos = cand ? { x: cand.x, y: cand.y } : surveyAnchorHint;
+    if (!pos) return null;
+    const treeId = surveyTarget.kind === 'selectedTree' ? surveyTarget.treeId : (editingTreeId || selectedTreeId || undefined);
+    const treeObj = treeId ? trees?.find((t) => t.id === treeId) : editTreeData;
+    const radius = getTreeRadiusCm(treeObj, encyclopedia);
+    return computeTreeFullSurvey(
+      pos.x,
+      pos.y,
+      radius,
+      terrainGeometry,
+      placedTrees,
+      structuresInCurrentTerrain,
+      encyclopedia,
+      treeId
+    );
+  }, [
+    surveyTarget,
+    surveySolveResult,
+    surveyCandidateIdx,
+    surveyAnchorHint,
+    trees,
+    editingTreeId,
+    selectedTreeId,
+    editTreeData,
+    encyclopedia,
+    terrainGeometry,
+    placedTrees,
+    structuresInCurrentTerrain,
+  ]);
+
+  const buildInitialSurveyFromTree = (treeObj: any, unit: 'cm' | 'm') => {
+    const borders = { left: '', right: '', top: '', bottom: '' };
+    const extras: SurveyExtraInput[] = [];
+    const sureIds: string[] = [];
+    const saved: SureCoteRecord[] = Array.isArray(treeObj?.sureCotes) ? treeObj.sureCotes : [];
+    saved.forEach((sc, idx) => {
+      if (sc.kind === 'border' && (sc.key === 'left' || sc.key === 'right' || sc.key === 'top' || sc.key === 'bottom')) {
+        if (typeof sc.distanceCm === 'number' && Number.isFinite(sc.distanceCm)) {
+          borders[sc.key] = formatInputForUnit(sc.distanceCm, unit);
+          sureIds.push(`border-${sc.key}`);
+        }
+      } else if (sc.kind === 'structDist' && typeof sc.distanceCm === 'number' && Number.isFinite(sc.distanceCm)) {
+        const eid = `saved-struct-${sc.key}-${idx}`;
+        extras.push({
+          id: eid,
+          kind: 'structDist',
+          structureId: sc.key,
+          mode: sc.mode === 'center' ? 'center' : 'edge',
+          value: formatInputForUnit(sc.distanceCm, unit),
+        });
+        sureIds.push(eid);
+      } else if (sc.kind === 'treeDist' && typeof sc.distanceCm === 'number' && Number.isFinite(sc.distanceCm)) {
+        const eid = `saved-tree-${sc.key}-${idx}`;
+        extras.push({
+          id: eid,
+          kind: 'treeDist',
+          treeId: sc.key,
+          value: formatInputForUnit(sc.distanceCm, unit),
+        });
+        sureIds.push(eid);
+      } else if (sc.kind === 'align' && sc.key.includes(':')) {
+        const [axis, ...rest] = sc.key.split(':');
+        if (axis === 'x' || axis === 'y') {
+          const eid = `saved-align-${idx}`;
+          extras.push({
+            id: eid,
+            kind: 'align',
+            axis,
+            targetKey: rest.join(':'),
+          });
+          sureIds.push(eid);
+        }
+      }
+    });
+    return { borders, extras, sureIds };
+  };
+
+  const openSurveyForTarget = (
+    target: NonNullable<typeof surveyTarget>
+  ) => {
+    setEditingArrowCote(null);
+    if (target.kind === 'selectedTree') {
+      const t = trees?.find((x) => x.id === target.treeId);
+      const hydrated = buildInitialSurveyFromTree(t, surveyUnit);
+      setSurveyBorders(hydrated.borders);
+      setSurveyExtras(hydrated.extras);
+      setSurveySureIds(hydrated.sureIds);
+    } else {
+      setSurveyBorders({ left: '', right: '', top: '', bottom: '' });
+      setSurveyExtras([]);
+      setSurveySureIds([]);
+    }
+    setSurveyCandidateIdx(0);
+    setSurveyTarget(target);
+  };
+
+  const prefillSurveyFromCurrent = () => {
+    const pos = getSurveyCurrentPosition();
+    if (!pos) return;
+    const bounds = getTerrainBoundsAt(pos.x, pos.y, terrainGeometry);
+    const { halfW, halfH } = surveySubjectHalfDims;
+    setSurveyBorders({
+      left: formatInputForUnit(Math.max(0, Math.round(pos.x - halfW - bounds.minX)), surveyUnit),
+      right: '',
+      top: formatInputForUnit(Math.max(0, Math.round(pos.y - halfH - bounds.minY)), surveyUnit),
+      bottom: '',
+    });
+    setSurveyExtras([]);
+    setSurveySureIds(['border-left', 'border-top']);
+    setSurveyCandidateIdx(0);
+  };
+
+  const commitInlineArrowCote = () => {
+    if (!editingArrowCote || !selectedTreeDetails) return;
+    const cm = parseSurveyValueCm(editingArrowCote.value, editingArrowCote.unit);
+    if (cm === null) return;
+
+    const alreadyOpenForTree =
+      surveyTarget?.kind === 'selectedTree' && surveyTarget.treeId === selectedTreeDetails.id;
+
+    let nextUnit = surveyUnit;
+    let nextBorders = { ...surveyBorders };
+    let nextExtras = [...surveyExtras];
+    let nextSureIds = [...surveySureIds];
+
+    if (!alreadyOpenForTree) {
+      nextUnit = editingArrowCote.unit;
+      const hydrated = buildInitialSurveyFromTree(selectedTreeDetails, nextUnit);
+      nextBorders = hydrated.borders;
+      nextExtras = hydrated.extras;
+      nextSureIds = hydrated.sureIds;
+      setSurveyUnit(nextUnit);
+      setSurveyCandidateIdx(0);
+      setSurveyTarget({ kind: 'selectedTree', treeId: selectedTreeDetails.id });
+    }
+
+    const formattedVal = formatInputForUnit(cm, nextUnit);
+
+    if (editingArrowCote.kind === 'border' && editingArrowCote.side) {
+      const cid = `border-${editingArrowCote.side}`;
+      nextBorders[editingArrowCote.side] = formattedVal;
+      if (editingArrowCote.markSure) {
+        if (!nextSureIds.includes(cid)) nextSureIds.push(cid);
+      } else {
+        nextSureIds = nextSureIds.filter((x) => x !== cid);
+      }
+    } else if (editingArrowCote.kind === 'structDist' && editingArrowCote.structureId) {
+      const existingIdx = nextExtras.findIndex(
+        (ex) => ex.kind === 'structDist' && ex.structureId === editingArrowCote.structureId
+      );
+      let cid = '';
+      if (existingIdx >= 0) {
+        cid = nextExtras[existingIdx].id;
+        nextExtras[existingIdx] = {
+          ...nextExtras[existingIdx],
+          mode: editingArrowCote.mode || 'edge',
+          value: formattedVal,
+        } as SurveyExtraInput;
+      } else {
+        cid = `arrow-struct-${editingArrowCote.structureId}-${Date.now()}`;
+        nextExtras.push({
+          id: cid,
+          kind: 'structDist',
+          structureId: editingArrowCote.structureId,
+          mode: editingArrowCote.isLandmark ? 'center' : editingArrowCote.mode || 'edge',
+          value: formattedVal,
+        });
+      }
+      if (editingArrowCote.markSure) {
+        if (!nextSureIds.includes(cid)) nextSureIds.push(cid);
+      } else {
+        nextSureIds = nextSureIds.filter((x) => x !== cid);
+      }
+    } else if (editingArrowCote.kind === 'treeDist' && editingArrowCote.treeId) {
+      const existingIdx = nextExtras.findIndex(
+        (ex) => ex.kind === 'treeDist' && ex.treeId === editingArrowCote.treeId
+      );
+      let cid = '';
+      if (existingIdx >= 0) {
+        cid = nextExtras[existingIdx].id;
+        nextExtras[existingIdx] = {
+          ...nextExtras[existingIdx],
+          value: formattedVal,
+        } as SurveyExtraInput;
+      } else {
+        cid = `arrow-tree-${editingArrowCote.treeId}-${Date.now()}`;
+        nextExtras.push({
+          id: cid,
+          kind: 'treeDist',
+          treeId: editingArrowCote.treeId,
+          value: formattedVal,
+        });
+      }
+      if (editingArrowCote.markSure) {
+        if (!nextSureIds.includes(cid)) nextSureIds.push(cid);
+      } else {
+        nextSureIds = nextSureIds.filter((x) => x !== cid);
+      }
+    }
+
+    setSurveyBorders(nextBorders);
+    setSurveyExtras(nextExtras);
+    setSurveySureIds(nextSureIds);
+    setEditingArrowCote(null);
+  };
+
+  const removeInlineArrowSure = () => {
+    if (!editingArrowCote || !selectedTreeDetails) return;
+    if (editingArrowCote.kind === 'border' && editingArrowCote.side) {
+      const cid = `border-${editingArrowCote.side}`;
+      setSurveySureIds((prev) => prev.filter((x) => x !== cid));
+      setSurveyBorders((prev) => ({ ...prev, [editingArrowCote.side!]: '' }));
+    } else if (editingArrowCote.kind === 'structDist' && editingArrowCote.structureId) {
+      const match = surveyExtras.find(
+        (ex) => ex.kind === 'structDist' && ex.structureId === editingArrowCote.structureId
+      );
+      if (match) {
+        setSurveySureIds((prev) => prev.filter((x) => x !== match.id));
+        setSurveyExtras((prev) => prev.filter((x) => x.id !== match.id));
+      }
+    } else if (editingArrowCote.kind === 'treeDist' && editingArrowCote.treeId) {
+      const match = surveyExtras.find(
+        (ex) => ex.kind === 'treeDist' && ex.treeId === editingArrowCote.treeId
+      );
+      if (match) {
+        setSurveySureIds((prev) => prev.filter((x) => x !== match.id));
+        setSurveyExtras((prev) => prev.filter((x) => x.id !== match.id));
+      }
+    }
+    setEditingArrowCote(null);
+  };
+
+  const buildSavedSureCotes = (): SureCoteRecord[] => {
+    return surveyConstraints.map((c) => {
+      if (c.kind === 'border') {
+        return { kind: 'border', key: c.side, distanceCm: c.distanceCm };
+      }
+      if (c.kind === 'structDist') {
+        return { kind: 'structDist', key: c.structureId, mode: c.mode, distanceCm: c.distanceCm };
+      }
+      if (c.kind === 'treeDist') {
+        return { kind: 'treeDist', key: c.treeId, distanceCm: c.distanceCm };
+      }
+      return { kind: 'align', key: `${c.axis}:${c.targetId}` };
+    });
+  };
+
+  const handleApplySurveyPosition = async (x: number, y: number) => {
+    if (!surveyTarget) return;
+    const savedSureCotes = buildSavedSureCotes();
+    if (surveyTarget.kind === 'newTree') {
+      setNewTree((prev: any) => ({ ...prev, positionX: x, positionY: y }));
+      setSurveyTarget(null);
+      return;
+    }
+    if (surveyTarget.kind === 'editTree') {
+      setEditTreeData((prev: any) => (prev ? { ...prev, positionX: x, positionY: y, sureCotes: savedSureCotes } : prev));
+      setSurveyTarget(null);
+      return;
+    }
+    if (surveyTarget.kind === 'selectedTree') {
+      await fb.update('trees', surveyTarget.treeId, { positionX: x, positionY: y, sureCotes: savedSureCotes });
+      setEditingArrowCote(null);
+      setSurveyTarget(null);
+      return;
+    }
+    if (surveyTarget.kind === 'structure') {
+      await fb.update('structures', surveyTarget.structureId, { positions: [{ x, y }] });
+      setSurveyTarget(null);
+      return;
+    }
+    if (surveyTarget.kind === 'newStructure') {
+      await fb.add('structures', {
+        id: uuidv4(),
+        terrainId: selectedTerrainId,
+        name: newStructure.name || (newStructure.type === 'landmark' ? 'Repère' : 'Élément fixe'),
+        type: newStructure.type,
+        positions: [{ x, y }],
+        width: newStructure.width,
+        height: newStructure.height,
+        color: newStructure.color,
+        icon: newStructure.icon,
+      } as any);
+      setIsAddingStructure(false);
+      setMousePos(null);
+      setSurveyTarget(null);
+    }
   };
 
   const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -644,6 +1199,20 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const gridSize = selectedTerrain?.attributes?.scale || 100;
   const snapStep = gridSize >= 10 ? gridSize / 2 : gridSize;
 
+  const commitMeasurePoint = (pt: { x: number; y: number; label?: string }) => {
+    if (!measureStart) {
+      setMeasureStart(pt);
+    } else {
+      if (Math.hypot(pt.x - measureStart.x, pt.y - measureStart.y) >= 1) {
+        persistMeasurements([
+          ...savedMeasurements,
+          { id: uuidv4(), start: measureStart, end: pt },
+        ]);
+      }
+      setMeasureStart(null);
+    }
+  };
+
   const handleCanvasClick = async (e: React.MouseEvent) => {
     if (!selectedTerrainId || !containerRef.current) return;
 
@@ -651,23 +1220,47 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const clickX = e.clientX - rect.left;
     const clickY = e.clientY - rect.top;
     
-    let cmX = Math.round(clickX / zoom);
-    let cmY = Math.round(clickY / zoom);
-
-    if (snapToGrid) {
-      cmX = Math.round(cmX / snapStep) * snapStep;
-      cmY = Math.round(cmY / snapStep) * snapStep;
-    }
+    const rawCmX = clickX / zoom;
+    const rawCmY = clickY / zoom;
 
     if (isMeasuring) {
-      if (!measureStart) {
-        setMeasureStart({ x: cmX, y: cmY });
+      const snapTarget = findNearestSnapPoint(
+        rawCmX,
+        rawCmY,
+        snapPoints,
+        Math.max(18, 22 / Math.max(0.1, zoom))
+      );
+      if (snapTarget) {
+        commitMeasurePoint({ x: snapTarget.x, y: snapTarget.y, label: snapTarget.label });
       } else {
-        setMeasureStart(null);
-        setIsMeasuring(false);
+        const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
+        const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+        commitMeasurePoint({ x: cmX, y: cmY });
       }
       return;
     }
+
+    const isStructureOp = isAddingStructure;
+    const aligned = isStructureOp
+      ? {
+          x: snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX),
+          y: snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY),
+        }
+      : computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          alignGuidesEnabled,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain,
+          isMovingTree ? selectedTreeId || undefined : undefined
+        );
+
+    const cmX = aligned.x;
+    const cmY = aligned.y;
+    setActiveAlignGuides([]);
 
     if (isAddingStructure) {
       await fb.add("structures", {
@@ -687,7 +1280,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     }
 
     if (isMovingTree && selectedTreeId) {
-      await fb.update("trees", selectedTreeId, { positionX: cmX, positionY: cmY, status: 'planted', terrainId: selectedTerrainId });
+      await fb.update("trees", selectedTreeId, { positionX: cmX, positionY: cmY, status: 'planted', terrainId: selectedTerrainId, sureCotes: [] });
       setIsMovingTree(false);
       return;
     }
@@ -708,11 +1301,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
 
-    // If in select mode, just deselect
+    // If in select mode, just deselect (unless survey assistant is active)
     if (toolMode === 'select') {
-      setSelectedTreeId(null);
-      setIsAddingTree(false);
-      setIsEditingTree(false);
+      if (!surveyTarget) {
+        setSelectedTreeId(null);
+        setIsAddingTree(false);
+        setIsEditingTree(false);
+      }
       return;
     }
 
@@ -815,37 +1410,39 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     }
   }, [viewMode, selectedTerrainId, placedTrees.length, structuresInCurrentTerrain.length]);
 
-  const getNearestElementDistance = (cmX: number, cmY: number, excludeId?: string) => {
-    let minDist = Infinity;
-    let nearestName = '';
-
-    treesInCurrentTerrain.forEach(t => {
-      if (t.id === excludeId) return;
-      const dist = Math.sqrt(Math.pow(t.positionX - cmX, 2) + Math.pow(t.positionY - cmY, 2));
-      const spacing = t.spacing || 200;
-      const actualDist = Math.max(0, dist - spacing / 2);
-      if (actualDist < minDist) {
-        minDist = actualDist;
-        nearestName = t.species;
-      }
-    });
-
-    structuresInCurrentTerrain.forEach(s => {
-      if (s.id === excludeId) return;
-      s.positions.forEach(p => {
-        const dist = Math.sqrt(Math.pow(p.x - cmX, 2) + Math.pow(p.y - cmY, 2));
-        const width = s.width || 200;
-        const height = s.height || 200;
-        const radius = Math.min(width, height) / 2;
-        const actualDist = Math.max(0, dist - radius);
-        if (actualDist < minDist) {
-          minDist = actualDist;
-          nearestName = s.name;
-        }
-      });
-    });
-
-    return minDist === Infinity ? null : { dist: Math.round(minDist), name: nearestName };
+  const getActivePlacementMetrics = () => {
+    if (draggingTreeId) {
+      const tree = trees?.find(t => t.id === draggingTreeId);
+      const r = getTreeRadiusCm(tree, encyclopedia);
+      return { kind: 'tree' as const, excludeId: draggingTreeId, radiusX: r, radiusY: r };
+    }
+    if (draggingStructureId) {
+      const structure = structures?.find(s => s.id === draggingStructureId);
+      return {
+        kind: 'structure' as const,
+        excludeId: draggingStructureId,
+        radiusX: (Number(structure?.width) || 200) / 2,
+        radiusY: (Number(structure?.height) || 200) / 2,
+      };
+    }
+    if (isAddingStructure) {
+      return {
+        kind: 'structure' as const,
+        excludeId: undefined,
+        radiusX: (Number(newStructure.width) || 200) / 2,
+        radiusY: (Number(newStructure.height) || 200) / 2,
+      };
+    }
+    const treeRef = (isMovingTree || isCopyingTree) && selectedTreeId
+      ? trees?.find(t => t.id === selectedTreeId)
+      : newTree;
+    const r = getTreeRadiusCm(treeRef, encyclopedia);
+    return {
+      kind: 'tree' as const,
+      excludeId: isMovingTree ? selectedTreeId || undefined : undefined,
+      radiusX: r,
+      radiusY: r,
+    };
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
@@ -874,10 +1471,25 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         setIsActuallyDragging(true);
       }
       
-      if (isActuallyDragging) {
+      if (isActuallyDragging || dist > 5) {
+        const rawCmX = (mouseX - dragOffset.x) / zoom;
+        const rawCmY = (mouseY - dragOffset.y) / zoom;
+        const aligned = computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          alignGuidesEnabled,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain,
+          draggingTreeId
+        );
+        setActiveSnapTarget(null);
+        setActiveAlignGuides(aligned.guides);
         setMousePos({
-          x: mouseX - dragOffset.x,
-          y: mouseY - dragOffset.y
+          x: aligned.x * zoom,
+          y: aligned.y * zoom
         });
       }
       return;
@@ -889,30 +1501,70 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         setIsActuallyDragging(true);
       }
       
-      if (isActuallyDragging) {
+      if (isActuallyDragging || dist > 5) {
+        const rawCmX = (mouseX - dragOffset.x) / zoom;
+        const rawCmY = (mouseY - dragOffset.y) / zoom;
+        const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
+        const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+        setActiveSnapTarget(null);
+        setActiveAlignGuides([]);
         setMousePos({
-          x: mouseX - dragOffset.x,
-          y: mouseY - dragOffset.y
+          x: cmX * zoom,
+          y: cmY * zoom
         });
       }
       return;
     }
 
-    if (toolMode === 'add' || isAddingTree || isAddingStructure || isMovingTree || isCopyingTree || isMeasuring) {
-      let cmX = Math.round(mouseX / zoom);
-      let cmY = Math.round(mouseY / zoom);
-      
-      if (snapToGrid) {
-        cmX = Math.round(cmX / snapStep) * snapStep;
-        cmY = Math.round(cmY / snapStep) * snapStep;
+    if (isMeasuring) {
+      const rawCmX = mouseX / zoom;
+      const rawCmY = mouseY / zoom;
+      const snapTarget = findNearestSnapPoint(
+        rawCmX,
+        rawCmY,
+        snapPoints,
+        Math.max(18, 22 / Math.max(0.1, zoom))
+      );
+      setActiveSnapTarget(snapTarget);
+      setActiveAlignGuides([]);
+      if (snapTarget) {
+        setMousePos({ x: snapTarget.x * zoom, y: snapTarget.y * zoom });
+      } else {
+        const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
+        const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+        setMousePos({ x: cmX * zoom, y: cmY * zoom });
       }
-      
-      setMousePos({
-        x: cmX * zoom,
-        y: cmY * zoom
-      });
+      return;
+    }
+
+    if (toolMode === 'add' || isAddingTree || isAddingStructure || isMovingTree || isCopyingTree) {
+      setActiveSnapTarget(null);
+      const rawCmX = mouseX / zoom;
+      const rawCmY = mouseY / zoom;
+      if (isAddingStructure) {
+        const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
+        const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+        setActiveAlignGuides([]);
+        setMousePos({ x: cmX * zoom, y: cmY * zoom });
+      } else {
+        const aligned = computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          alignGuidesEnabled,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain,
+          isMovingTree ? selectedTreeId || undefined : undefined
+        );
+        setActiveAlignGuides(aligned.guides);
+        setMousePos({ x: aligned.x * zoom, y: aligned.y * zoom });
+      }
     } else {
       setMousePos(null);
+      setActiveSnapTarget(null);
+      setActiveAlignGuides([]);
     }
   };
 
@@ -921,23 +1573,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (draggingTreeId && containerRef.current) {
       if (isActuallyDragging) {
         const rect = containerRef.current.getBoundingClientRect();
-        let cmX = Math.round((e.clientX - rect.left - dragOffset.x) / zoom);
-        let cmY = Math.round((e.clientY - rect.top - dragOffset.y) / zoom);
-        
-        if (snapToGrid) {
-          cmX = Math.round(cmX / snapStep) * snapStep;
-          cmY = Math.round(cmY / snapStep) * snapStep;
-        }
+        const rawCmX = (e.clientX - rect.left - dragOffset.x) / zoom;
+        const rawCmY = (e.clientY - rect.top - dragOffset.y) / zoom;
+        const aligned = computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          alignGuidesEnabled,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain,
+          draggingTreeId
+        );
 
         await fb.update("trees", draggingTreeId, {
-          positionX: cmX,
-          positionY: cmY
+          positionX: aligned.x,
+          positionY: aligned.y,
+          sureCotes: []
         });
       }
       setDraggingTreeId(null);
       setIsActuallyDragging(false);
       setDragStartMousePos(null);
       setMousePos(null);
+      setActiveAlignGuides([]);
       return;
     }
 
@@ -960,6 +1620,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       setIsActuallyDragging(false);
       setDragStartMousePos(null);
       setMousePos(null);
+      setActiveAlignGuides([]);
       return;
     }
     
@@ -969,6 +1630,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleMouseLeave = () => {
     setMousePos(null);
+    setActiveSnapTarget(null);
+    setActiveAlignGuides([]);
     setDraggingStructureId(null);
     setDraggingTreeId(null);
     setIsActuallyDragging(false);
@@ -977,7 +1640,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleTreeMouseDown = (e: React.MouseEvent, treeId: string) => {
     e.stopPropagation();
-    if (isMovingTree || isCopyingTree || isAddingStructure) return;
+    if (isMeasuring || isMovingTree || isCopyingTree || isAddingStructure) return;
     
     // Only start dragging if plan is not locked and tree is not locked
     const tree = trees?.find(t => t.id === treeId);
@@ -1001,7 +1664,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleTreeClick = (e: React.MouseEvent, treeId: string) => {
     e.stopPropagation();
+    if (isMeasuring) {
+      const tree = placedTrees.find(t => t.id === treeId);
+      if (tree && tree.positionX !== undefined && tree.positionY !== undefined) {
+        const label = tree.variety ? `${tree.species} (${tree.variety})` : tree.species;
+        commitMeasurePoint({ x: tree.positionX, y: tree.positionY, label });
+      }
+      return;
+    }
     if (wasDraggingRef.current) return;
+    setSurveyTarget(null);
     setSelectedTreeId(treeId);
     setIsAddingTree(false);
     setIsEditingTree(false);
@@ -1009,6 +1681,18 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleStructureClick = (e: React.MouseEvent, structureId: string) => {
     e.stopPropagation();
+    if (isMeasuring) {
+      if (activeSnapTarget) {
+        commitMeasurePoint({ x: activeSnapTarget.x, y: activeSnapTarget.y, label: activeSnapTarget.label });
+      } else {
+        const structure = structuresInCurrentTerrain.find(s => s.id === structureId);
+        const p = structure?.positions?.[0];
+        if (p) {
+          commitMeasurePoint({ x: p.x, y: p.y, label: structure.name });
+        }
+      }
+      return;
+    }
     if (wasDraggingRef.current) return;
     setEditingStructureId(structureId);
   };
@@ -1119,7 +1803,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       comments: editTreeData.comments,
       photo: editTreeData.photo,
       spacing: editTreeData.spacing || 200,
-      isLocked: editTreeData.isLocked
+      isLocked: editTreeData.isLocked,
+      ...(typeof editTreeData.positionX === 'number' && Number.isFinite(editTreeData.positionX)
+        ? { positionX: Math.round(editTreeData.positionX) }
+        : {}),
+      ...(typeof editTreeData.positionY === 'number' && Number.isFinite(editTreeData.positionY)
+        ? { positionY: Math.round(editTreeData.positionY) }
+        : {}),
     });
 
     setEditingTreeId(null);
@@ -1297,6 +1987,38 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     () => remainingToPlaceItems.reduce((sum, item) => sum + item.remainingCount, 0),
     [remainingToPlaceItems]
   );
+
+  const fieldToPlaceItems: FieldToPlaceItem[] = useMemo(() => {
+    const rows: FieldToPlaceItem[] = [];
+    let idx = 1;
+    remainingToPlaceItems.forEach((item) => {
+      for (let k = 0; k < item.remainingCount; k++) {
+        rows.push({
+          key: `${item.key}_inst_${k}`,
+          code: `P${idx++}`,
+          species: item.speciesData.name,
+          variety: item.variety,
+          rootstock: item.rootstock || undefined,
+          spacingCm: item.speciesData.spacing || 200,
+          instanceLabel: item.remainingCount > 1 ? `${k + 1}/${item.remainingCount}` : undefined,
+          source: 'catalog',
+        });
+      }
+    });
+    plannedTrees
+      .filter((t: any) => !t.terrainId || t.terrainId === selectedTerrainId)
+      .forEach((t: any) => {
+        rows.push({
+          key: `planned_${t.id}`,
+          code: `P${idx++}`,
+          species: t.species || 'Arbre planifié',
+          variety: t.variety || '',
+          spacingCm: Number(t.spacing) || 200,
+          source: 'planned',
+        });
+      });
+    return rows;
+  }, [remainingToPlaceItems, plannedTrees, selectedTerrainId]);
 
   const filteredRemainingToPlace = useMemo(() => {
     const q = toPlaceSearch.trim().toLowerCase();
@@ -1478,6 +2200,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     onUpdate={handleUpdateStructure}
                     onClose={() => setEditingStructureId(null)}
                     onRemove={(e) => handleRemoveStructure(e, structure.id)}
+                    terrainBounds={terrainBounds}
+                    onOpenSurvey={() => {
+                      setEditingStructureId(null);
+                      openSurveyForTarget({ kind: 'structure', structureId: structure.id });
+                    }}
                   />
                 );
               })()}
@@ -1634,10 +2361,20 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
           <button 
             onClick={() => printElement(viewMode === 'plan' ? 'orchard-plan-print-area' : 'orchard-list-print-area', viewMode === 'plan' ? 'Plan du Verger' : 'Liste du Verger', printScale)}
-            className="p-2 text-stone-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors border border-stone-200 bg-white h-[42px] w-[42px] flex items-center justify-center"
-            title="Imprimer"
+            className="p-2 text-stone-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors border border-stone-200 bg-white h-[42px] w-[42px] flex items-center justify-center cursor-pointer"
+            title="Imprimer le plan actuel"
           >
             <Printer className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowFieldPrintSheet(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-colors h-[42px] cursor-pointer"
+            title="Préparer et imprimer la fiche de relevé de cotes pour aller sur le terrain"
+          >
+            <ClipboardList className="w-4 h-4" />
+            <span className="hidden sm:inline">Fiche terrain</span>
           </button>
         </div>
       </header>
@@ -1815,12 +2552,29 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   <List className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={() => setIsMeasuring(!isMeasuring)}
+                  onClick={() => {
+                    const next = !isMeasuring;
+                    setIsMeasuring(next);
+                    if (!next) {
+                      setMeasureStart(null);
+                      setActiveSnapTarget(null);
+                    }
+                  }}
                   className={`p-2 rounded-xl border transition-all ${isMeasuring ? 'bg-blue-50 border-blue-200 text-blue-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={isMeasuring ? "Outil de mesure activé" : "Outil de mesure"}
+                  title={isMeasuring ? "Règle aimantée activée (cliquez pour quitter)" : "Règle aimantée (troncs & repères)"}
                 >
                   <Ruler className="w-4 h-4" />
                 </button>
+                {savedMeasurements.length > 0 && (
+                  <button
+                    onClick={() => persistMeasurements([])}
+                    className="px-2.5 py-2 rounded-xl border border-blue-200 bg-blue-50/70 text-blue-700 hover:bg-blue-100 text-xs font-medium flex items-center gap-1 transition-all"
+                    title="Effacer toutes les mesures affichées sur ce terrain"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Mesures ({savedMeasurements.length})</span>
+                  </button>
+                )}
                 <button
                   onClick={() => setShowCoordinates(!showCoordinates)}
                   className={`p-2 rounded-xl border transition-all ${showCoordinates ? 'bg-emerald-50 border-emerald-200 text-emerald-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
@@ -1834,6 +2588,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   title={snapToGrid ? "Magnétisme grille activé" : "Magnétisme grille désactivé"}
                 >
                   <Magnet className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setAlignGuidesEnabled(!alignGuidesEnabled)}
+                  className={`p-2 rounded-xl border transition-all ${alignGuidesEnabled ? 'bg-fuchsia-50 border-fuchsia-200 text-fuchsia-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
+                  title={alignGuidesEnabled ? "Guides d'alignement activés" : "Guides d'alignement désactivés"}
+                >
+                  <Crosshair className="w-4 h-4" />
                 </button>
                 <label className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-stone-100 text-stone-600 hover:bg-stone-200 cursor-pointer transition-all">
                   <ImageIcon className="w-4 h-4" />
@@ -1887,6 +2648,41 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 </button>
               </div>
             </div>
+
+            {isMeasuring && (
+              <div className="mb-3 px-4 py-2.5 bg-blue-50 border border-blue-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+                <div className="flex items-center gap-2">
+                  <Ruler className="w-4 h-4 text-blue-600 shrink-0" />
+                  <span>
+                    {measureStart
+                      ? `Point de départ fixé${measureStart.label ? ` (${measureStart.label})` : ` (${measureStart.x}cm, ${measureStart.y}cm)`}. Cliquez sur un arbre, un repère ou un point pour enregistrer la mesure.`
+                      : 'Règle aimantée active : cliquez sur un tronc, un repère (centre ou coin) ou un point du terrain pour démarrer une mesure.'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {measureStart && (
+                    <button
+                      type="button"
+                      onClick={() => setMeasureStart(null)}
+                      className="px-2.5 py-1 bg-white border border-blue-200 rounded-lg text-blue-700 hover:bg-blue-100 font-medium"
+                    >
+                      Annuler ce tracé
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMeasuring(false);
+                      setMeasureStart(null);
+                      setActiveSnapTarget(null);
+                    }}
+                    className="px-2.5 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium"
+                  >
+                    Terminer
+                  </button>
+                </div>
+              </div>
+            )}
 
             {isAddingStructure && (
               <div className="mb-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-4">
@@ -1988,10 +2784,20 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   </div>
                 </div>
                 
-                <p className="text-xs text-stone-500 italic flex items-center gap-2">
-                  <MousePointer2 className="w-4 h-4" />
-                  Cliquez sur le plan pour placer l'élément.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-stone-500 italic flex items-center gap-2">
+                    <MousePointer2 className="w-4 h-4" />
+                    Cliquez sur le plan pour placer l'élément.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => openSurveyForTarget({ kind: 'newStructure' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>Placer par cotes (bords)</span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -2029,33 +2835,39 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       return (maxY || 1000) * zoom;
                     }
                     return (selectedTerrain?.attributes?.height || 1000) * zoom;
-                  })(),
-                  backgroundSize: [
-                    showGrid ? `${(selectedTerrain?.attributes?.scale || 100) * zoom}px ${(selectedTerrain?.attributes?.scale || 100) * zoom}px` : null,
-                    showGrid ? `${(selectedTerrain?.attributes?.scale || 100) * zoom}px ${(selectedTerrain?.attributes?.scale || 100) * zoom}px` : null,
-                    selectedTerrain?.attributes?.backgroundImage ? 'contain' : null
-                  ].filter(Boolean).join(', '),
-                  backgroundPosition: [
-                    showGrid ? '0 0' : null,
-                    showGrid ? '0 0' : null,
-                    selectedTerrain?.attributes?.backgroundImage ? 'center' : null
-                  ].filter(Boolean).join(', '),
-                  backgroundRepeat: [
-                    showGrid ? 'repeat' : null,
-                    showGrid ? 'repeat' : null,
-                    selectedTerrain?.attributes?.backgroundImage ? 'no-repeat' : null
-                  ].filter(Boolean).join(', '),
-                  backgroundImage: [
-                    showGrid ? `linear-gradient(to right, rgba(0,0,0,0.2) 1px, transparent 1px)` : null,
-                    showGrid ? `linear-gradient(to bottom, rgba(0,0,0,0.2) 1px, transparent 1px)` : null,
-                    selectedTerrain?.attributes?.backgroundImage ? `url(${selectedTerrain.attributes.backgroundImage})` : null
-                  ].filter(Boolean).join(', '),
-                  backgroundColor: '#f5f5f4',
-                  clipPath: selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes?.points) && selectedTerrain.attributes.points.length >= 3
-                    ? `polygon(${selectedTerrain.attributes.points.map((p: any) => `${p.x * zoom}px ${p.y * zoom}px`).join(', ')})`
-                    : 'none'
+                  })()
                 }}
               >
+                {/* Terrain surface & grid (clipPath isolated here so labels/callouts are never clipped) */}
+                <div
+                  className="absolute inset-0 pointer-events-none"
+                  style={{
+                    backgroundSize: [
+                      showGrid ? `${(selectedTerrain?.attributes?.scale || 100) * zoom}px ${(selectedTerrain?.attributes?.scale || 100) * zoom}px` : null,
+                      showGrid ? `${(selectedTerrain?.attributes?.scale || 100) * zoom}px ${(selectedTerrain?.attributes?.scale || 100) * zoom}px` : null,
+                      selectedTerrain?.attributes?.backgroundImage ? 'contain' : null
+                    ].filter(Boolean).join(', '),
+                    backgroundPosition: [
+                      showGrid ? '0 0' : null,
+                      showGrid ? '0 0' : null,
+                      selectedTerrain?.attributes?.backgroundImage ? 'center' : null
+                    ].filter(Boolean).join(', '),
+                    backgroundRepeat: [
+                      showGrid ? 'repeat' : null,
+                      showGrid ? 'repeat' : null,
+                      selectedTerrain?.attributes?.backgroundImage ? 'no-repeat' : null
+                    ].filter(Boolean).join(', '),
+                    backgroundImage: [
+                      showGrid ? `linear-gradient(to right, rgba(0,0,0,0.2) 1px, transparent 1px)` : null,
+                      showGrid ? `linear-gradient(to bottom, rgba(0,0,0,0.2) 1px, transparent 1px)` : null,
+                      selectedTerrain?.attributes?.backgroundImage ? `url(${selectedTerrain.attributes.backgroundImage})` : null
+                    ].filter(Boolean).join(', '),
+                    backgroundColor: '#f5f5f4',
+                    clipPath: selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes?.points) && selectedTerrain.attributes.points.length >= 3
+                      ? `polygon(${selectedTerrain.attributes.points.map((p: any) => `${p.x * zoom}px ${p.y * zoom}px`).join(', ')})`
+                      : 'none'
+                  }}
+                />
                 {/* Render structures */}
                 {structuresInCurrentTerrain.map(structure => {
                   return structure.positions.map((p, idx) => {
@@ -2077,7 +2889,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         onMouseDown={(e) => {
                           e.stopPropagation();
                           if (e.button !== 0) return; // Only left click
-                          if (isPlanLocked || !containerRef.current) return;
+                          if (isMeasuring || isPlanLocked || !containerRef.current) return;
                           
                           const rect = containerRef.current.getBoundingClientRect();
                           const mouseX = e.clientX - rect.left;
@@ -2124,288 +2936,1514 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 })}
 
                 {/* Render trees */}
-                {placedTrees.map(tree => {
-                  const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree.species || '').toLowerCase().trim());
-                  const spacing = tree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200); // Use tree-specific spacing if available
-                  const radius = (spacing / 2) * zoom;
-                  const customColor = encEntry?.color || '#059669';
-                  const IconComponent = ICON_MAP[encEntry?.icon || ''] || Trees;
-                  const isSelected = tree.id === selectedTreeId;
-                  const linkInfo = getTreeCatalogLinkInfo(tree);
-                  const isLegacyTree = linkInfo.status !== 'catalog';
+                {(() => {
+                  const activeMeta = getActivePlacementMetrics();
+                  const ghostOrigin =
+                    mousePos && !isMeasuring
+                      ? { x: Math.round(mousePos.x / zoom), y: Math.round(mousePos.y / zoom) }
+                      : isAddingTree && newTree.positionX !== undefined && newTree.positionY !== undefined
+                      ? { x: Math.round(newTree.positionX), y: Math.round(newTree.positionY) }
+                      : null;
 
-                  const left = (tree.positionX * zoom) - radius;
-                  const top = (tree.positionY * zoom) - radius;
-                  
+                  const activeProximity =
+                    ghostOrigin && activeMeta.kind === 'tree'
+                      ? computeProximityAnalysis(
+                          ghostOrigin.x,
+                          ghostOrigin.y,
+                          activeMeta.radiusX,
+                          placedTrees,
+                          structuresInCurrentTerrain,
+                          encyclopedia,
+                          activeMeta.excludeId
+                        )
+                      : null;
+
                   return (
-                    <div
-                      key={tree.id}
-                      onMouseDown={(e) => handleTreeMouseDown(e, tree.id)}
-                      onClick={(e) => handleTreeClick(e, tree.id)}
-                      className={`absolute rounded-full flex items-center justify-center shadow-md cursor-pointer hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-all group ${isSelected ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-110' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
-                      style={{
-                        left,
-                        top,
-                        width: spacing * zoom,
-                        height: spacing * zoom,
-                        backgroundColor: `${customColor}30`,
-                        border: isLegacyTree ? '2px dashed #d97706' : `2px solid ${customColor}`,
-                        boxShadow: isSelected ? `0 0 15px ${customColor}60` : 'none'
-                      }}
-                      title={`${tree.species} - ${tree.variety || 'Sans variété'}\nStatut: ${isLegacyTree ? `Ancienne fiche (${linkInfo.reason})` : 'Lié au Catalogue des Plantes'}\nEspacement: ${spacing}cm\nPosition: ${tree.positionX}cm, ${tree.positionY}cm\n${tree.isLocked ? 'Verrouillé' : 'Cliquez pour sélectionner'}`}
-                    >
-                      {showCoordinates && (
-                        <div className="absolute -bottom-5 left-1/2 -translate-x-1/2 bg-emerald-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-emerald-600">
-                          {Math.round(tree.positionX)}, {Math.round(tree.positionY)}
-                        </div>
-                      )}
-                      {isLegacyTree && (
+                    <>
+                      {placedTrees.map(tree => {
+                        const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree.species || '').toLowerCase().trim());
+                        const spacing = tree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
+                        const radius = (spacing / 2) * zoom;
+                        const customColor = encEntry?.color || '#059669';
+                        const IconComponent = ICON_MAP[encEntry?.icon || ''] || Trees;
+                        const isSelected = tree.id === selectedTreeId;
+                        const linkInfo = getTreeCatalogLinkInfo(tree);
+                        const isLegacyTree = linkInfo.status !== 'catalog';
+                        const isOverlappingWithGhost = Boolean(activeProximity?.overlappingTreeIds.has(tree.id));
+
+                        const left = (tree.positionX * zoom) - radius;
+                        const top = (tree.positionY * zoom) - radius;
+                        
+                        return (
+                          <div
+                            key={tree.id}
+                            onMouseDown={(e) => handleTreeMouseDown(e, tree.id)}
+                            onClick={(e) => handleTreeClick(e, tree.id)}
+                            className={`absolute rounded-full flex items-center justify-center shadow-md cursor-pointer hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-all group ${isSelected ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-110' : ''} ${isOverlappingWithGhost ? 'ring-2 ring-red-500 ring-offset-1 z-20 animate-pulse' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
+                            style={{
+                              left,
+                              top,
+                              width: spacing * zoom,
+                              height: spacing * zoom,
+                              backgroundColor: isOverlappingWithGhost ? 'rgba(239, 68, 68, 0.22)' : `${customColor}30`,
+                              border: isOverlappingWithGhost
+                                ? '2px dashed #ef4444'
+                                : isLegacyTree
+                                ? '2px dashed #d97706'
+                                : `2px solid ${customColor}`,
+                              boxShadow: isSelected ? `0 0 15px ${customColor}60` : 'none'
+                            }}
+                            title={`${tree.species} - ${tree.variety || 'Sans variété'}\nStatut: ${isLegacyTree ? `Ancienne fiche (${linkInfo.reason})` : 'Lié au Catalogue des Plantes'}\nEspacement: ${spacing}cm\nPosition: ${tree.positionX}cm, ${tree.positionY}cm\n${tree.isLocked ? 'Verrouillé' : 'Cliquez pour sélectionner'}`}
+                          >
+                            {showCoordinates && (
+                              <div className="absolute -bottom-5 left-1/2 -translate-x-1/2 bg-emerald-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-emerald-600">
+                                {Math.round(tree.positionX)}, {Math.round(tree.positionY)}
+                              </div>
+                            )}
+                            {isLegacyTree && (
+                              <div
+                                className="absolute -top-1 -left-1 bg-amber-500 text-white w-4 h-4 rounded-full shadow-sm z-20 flex items-center justify-center border border-white"
+                                title="Ancienne fiche / hors catalogue : cliquez sur l'arbre pour le rattacher au Catalogue"
+                              >
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                              </div>
+                            )}
+                            {tree.isLocked && (
+                              <div className="absolute -top-1 -right-1 bg-amber-500 text-white p-0.5 rounded-full shadow-sm z-20">
+                                <Lock className="w-2.5 h-2.5" />
+                              </div>
+                            )}
+                            <div 
+                              className="w-8 h-8 rounded-full flex items-center justify-center opacity-90 group-hover:opacity-100 transition-opacity overflow-hidden shadow-inner" 
+                              style={{ 
+                                background: `radial-gradient(circle at 30% 30%, ${customColor}, ${customColor}dd)`,
+                                boxShadow: `0 2px 4px rgba(0,0,0,0.2)`
+                              }}
+                            >
+                              {tree.photo ? (
+                                <img src={tree.photo} alt={tree.species} className="w-full h-full object-cover" />
+                              ) : isEmoji(encEntry?.icon || '') ? (
+                                <span className="text-xl">{encEntry?.icon}</span>
+                              ) : (
+                                <IconComponent className="w-5 h-5 text-white drop-shadow-sm" />
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {/* Render preview of tree being added */}
+                      {isAddingTree && newTree.positionX !== undefined && (
                         <div
-                          className="absolute -top-1 -left-1 bg-amber-500 text-white w-4 h-4 rounded-full shadow-sm z-20 flex items-center justify-center border border-white"
-                          title="Ancienne fiche / hors catalogue : cliquez sur l'arbre pour le rattacher au Catalogue"
+                          className="absolute rounded-full flex items-center justify-center shadow-md opacity-70 ring-2 ring-emerald-400 ring-dashed z-20 pointer-events-none"
+                          style={{
+                            left: (newTree.positionX * zoom) - ((newTree.spacing || 200) / 2) * zoom,
+                            top: (newTree.positionY * zoom) - ((newTree.spacing || 200) / 2) * zoom,
+                            width: (newTree.spacing || 200) * zoom,
+                            height: (newTree.spacing || 200) * zoom,
+                            backgroundColor: `${newTree.color || '#10b981'}40`,
+                            border: `2px dashed ${newTree.color || '#10b981'}`,
+                          }}
                         >
-                          <AlertTriangle className="w-2.5 h-2.5" />
+                          <div 
+                            className="w-8 h-8 rounded-full flex items-center justify-center" 
+                            style={{ backgroundColor: newTree.color || '#10b981' }}
+                          >
+                            {isEmoji(newTree.icon) ? (
+                              <span className="text-xl">{newTree.icon}</span>
+                            ) : (
+                              React.createElement(ICON_MAP[newTree.icon || 'Trees'] || Trees, { className: "w-5 h-5 text-white" })
+                            )}
+                          </div>
                         </div>
                       )}
-                      {tree.isLocked && (
-                        <div className="absolute -top-1 -right-1 bg-amber-500 text-white p-0.5 rounded-full shadow-sm z-20">
-                          <Lock className="w-2.5 h-2.5" />
+
+                      {/* Alignment Guides SVG */}
+                      {activeAlignGuides.length > 0 && !isMeasuring && (
+                        <div className="absolute inset-0 pointer-events-none z-25">
+                          <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                            {activeAlignGuides.map((g, i) => (
+                              <g key={`align-${g.axis}-${i}`}>
+                                <line
+                                  x1={g.from.x * zoom}
+                                  y1={g.from.y * zoom}
+                                  x2={g.to.x * zoom}
+                                  y2={g.to.y * zoom}
+                                  stroke="#d946ef"
+                                  strokeWidth="1.5"
+                                  strokeDasharray="6 4"
+                                />
+                                <circle cx={g.to.x * zoom} cy={g.to.y * zoom} r="4" fill="#d946ef" />
+                              </g>
+                            ))}
+                          </svg>
+                          {activeAlignGuides.map((g, i) => (
+                            <div
+                              key={`align-lbl-${g.axis}-${i}`}
+                              className="absolute bg-fuchsia-600 text-white text-[9px] px-1.5 py-0.5 rounded shadow font-mono whitespace-nowrap"
+                              style={{
+                                left: ((g.from.x + g.to.x) / 2) * zoom,
+                                top: ((g.from.y + g.to.y) / 2) * zoom - 12,
+                                transform: 'translate(-50%, -50%)',
+                              }}
+                            >
+                              Aligné · {formatMetersLabel(g.trunkDistance)}
+                            </div>
+                          ))}
                         </div>
                       )}
-                      <div 
-                        className="w-8 h-8 rounded-full flex items-center justify-center opacity-90 group-hover:opacity-100 transition-opacity overflow-hidden shadow-inner" 
-                        style={{ 
-                          background: `radial-gradient(circle at 30% 30%, ${customColor}, ${customColor}dd)`,
-                          boxShadow: `0 2px 4px rgba(0,0,0,0.2)`
-                        }}
-                      >
-                        {tree.photo ? (
-                          <img src={tree.photo} alt={tree.species} className="w-full h-full object-cover" />
-                        ) : isEmoji(encEntry?.icon || '') ? (
-                          <span className="text-xl">{encEntry?.icon}</span>
-                        ) : (
-                          <IconComponent className="w-5 h-5 text-white drop-shadow-sm" />
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
 
-                {/* Render preview of tree being added */}
-                {isAddingTree && newTree.positionX !== undefined && (
-                  <div
-                    className="absolute rounded-full flex items-center justify-center shadow-md opacity-60 ring-2 ring-emerald-400 ring-dashed z-20"
-                    style={{
-                      left: (newTree.positionX * zoom) - ((newTree.spacing || 200) / 2) * zoom,
-                      top: (newTree.positionY * zoom) - ((newTree.spacing || 200) / 2) * zoom,
-                      width: (newTree.spacing || 200) * zoom,
-                      height: (newTree.spacing || 200) * zoom,
-                      backgroundColor: `${newTree.color || '#10b981'}40`,
-                      border: `2px dashed ${newTree.color || '#10b981'}`,
-                    }}
-                  >
-                    <div 
-                      className="w-8 h-8 rounded-full flex items-center justify-center" 
-                      style={{ backgroundColor: newTree.color || '#10b981' }}
-                    >
-                      {isEmoji(newTree.icon) ? (
-                        <span className="text-xl">{newTree.icon}</span>
-                      ) : (
-                        React.createElement(ICON_MAP[newTree.icon || 'Trees'] || Trees, { className: "w-5 h-5 text-white" })
+                      {/* Live Trunk-to-Trunk Neighbor Distance Lines */}
+                      {ghostOrigin && activeProximity && activeProximity.nearestTrees.length > 0 && !isMeasuring && (
+                        <div className="absolute inset-0 pointer-events-none z-20">
+                          <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                            {activeProximity.nearestTrees.map((n) => (
+                              <line
+                                key={`prox-line-${n.id}`}
+                                x1={ghostOrigin.x * zoom}
+                                y1={ghostOrigin.y * zoom}
+                                x2={n.x * zoom}
+                                y2={n.y * zoom}
+                                stroke={n.isOverlapping ? '#ef4444' : '#10b981'}
+                                strokeWidth={n.isOverlapping ? '2' : '1.25'}
+                                strokeDasharray="3 3"
+                                opacity={0.85}
+                              />
+                            ))}
+                          </svg>
+                          {activeProximity.nearestTrees.map((n) => (
+                            <div
+                              key={`prox-badge-${n.id}`}
+                              className={`absolute text-[9px] px-1.5 py-0.5 rounded shadow font-mono whitespace-nowrap border ${
+                                n.isOverlapping
+                                  ? 'bg-red-600 text-white border-red-700'
+                                  : 'bg-white/95 text-emerald-800 border-emerald-200'
+                              }`}
+                              style={{
+                                left: ((ghostOrigin.x + n.x) / 2) * zoom,
+                                top: ((ghostOrigin.y + n.y) / 2) * zoom,
+                                transform: 'translate(-50%, -50%)',
+                              }}
+                            >
+                              {n.centerDist}cm {n.isOverlapping ? `(${n.edgeGap}cm)` : `(+${n.edgeGap}cm)`}
+                            </div>
+                          ))}
+                        </div>
                       )}
-                    </div>
-                  </div>
-                )}
 
-                {/* Ruler Tool */}
-                {isMeasuring && measureStart && mousePos && (
-                  <div className="absolute pointer-events-none z-30" style={{ left: 0, top: 0, width: '100%', height: '100%' }}>
-                    <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
-                      <line 
-                        x1={measureStart.x * zoom} 
-                        y1={measureStart.y * zoom} 
-                        x2={mousePos.x} 
-                        y2={mousePos.y} 
-                        stroke="#3b82f6" 
-                        strokeWidth="2" 
-                        strokeDasharray="4 4" 
-                      />
-                      <circle cx={measureStart.x * zoom} cy={measureStart.y * zoom} r="4" fill="#3b82f6" />
-                      <circle cx={mousePos.x} cy={mousePos.y} r="4" fill="#3b82f6" />
-                    </svg>
-                    <div 
-                      className="absolute bg-blue-600 text-white text-[10px] px-2 py-1 rounded shadow-md font-mono whitespace-nowrap"
-                      style={{ 
-                        left: (measureStart.x * zoom + mousePos.x) / 2, 
-                        top: (measureStart.y * zoom + mousePos.y) / 2 - 20,
-                        transform: 'translate(-50%, -50%)'
-                      }}
-                    >
-                      {Math.round(Math.sqrt(Math.pow(mousePos.x / zoom - measureStart.x, 2) + Math.pow(mousePos.y / zoom - measureStart.y, 2)))} cm
-                    </div>
-                  </div>
-                )}
-
-                {/* Render ghost element */}
-                {mousePos && !isMeasuring && (
-                  <div
-                    className="absolute pointer-events-none z-20 flex items-center justify-center"
-                    style={
-                      draggingTreeId ? (() => {
-                        const tree = trees?.find(t => t.id === draggingTreeId);
-                        const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                        const spacing = tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
-                        const color = encEntry?.color || '#10b981';
-                        return {
-                          left: mousePos.x - (spacing / 2) * zoom,
-                          top: mousePos.y - (spacing / 2) * zoom,
-                          width: spacing * zoom,
-                          height: spacing * zoom,
-                          backgroundColor: `${color}60`,
-                          border: `2px dashed ${color}`,
-                          borderRadius: '50%'
-                        };
-                      })() : draggingStructureId ? (() => {
-                        const structure = structures?.find(s => s.id === draggingStructureId);
-                        return {
-                          left: mousePos.x - ((structure?.width || 200) * zoom) / 2,
-                          top: mousePos.y - ((structure?.height || 200) * zoom) / 2,
-                          width: (structure?.width || 200) * zoom,
-                          height: (structure?.height || 200) * zoom,
-                          backgroundColor: `${structure?.color || '#78716c'}60`,
-                          border: `2px dashed ${structure?.color || '#78716c'}`,
-                          borderRadius: '8px'
-                        };
-                      })() : isAddingStructure ? {
-                        left: mousePos.x - ((newStructure.width || 200) * zoom) / 2,
-                        top: mousePos.y - ((newStructure.height || 200) * zoom) / 2,
-                        width: (newStructure.width || 200) * zoom,
-                        height: (newStructure.height || 200) * zoom,
-                        backgroundColor: `${newStructure.color}60`,
-                        border: `2px dashed ${newStructure.color}`,
-                        borderRadius: '8px'
-                      } : (toolMode === 'add' || isAddingTree || isMovingTree || isCopyingTree) ? (() => {
-                        const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim());
-                        const spacing = newTree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
-                        return {
-                          left: mousePos.x - (spacing / 2) * zoom,
-                          top: mousePos.y - (spacing / 2) * zoom,
-                          width: spacing * zoom,
-                          height: spacing * zoom,
-                          backgroundColor: `${newTree.color || '#10b981'}60`,
-                          border: `2px dashed ${newTree.color || '#10b981'}`,
-                          borderRadius: '50%'
-                        };
-                      })() : {}
-                    }
-                  >
-                    {draggingTreeId && (() => {
-                      const tree = trees?.find(t => t.id === draggingTreeId);
-                      const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                      const color = encEntry?.color || '#10b981';
-                      const icon = encEntry?.icon || 'Trees';
-                      return (
-                        <div className="w-8 h-8 rounded-full flex items-center justify-center" style={{ backgroundColor: color }}>
-                          {isEmoji(icon) ? (
-                            <span className="text-xl">{icon}</span>
-                          ) : (
-                            React.createElement(ICON_MAP[icon] || Trees, { className: "w-5 h-5 text-white" })
-                          )}
-                        </div>
-                      );
-                    })()}
-                    {(isAddingTree || isMovingTree || isCopyingTree) && (
-                      <div className="w-8 h-8 rounded-full flex items-center justify-center" style={{ backgroundColor: newTree.color || '#10b981' }}>
-                        {isEmoji(newTree.icon) ? (
-                          <span className="text-xl">{newTree.icon}</span>
-                        ) : (
-                          React.createElement(ICON_MAP[newTree.icon || 'Trees'] || Trees, { className: "w-5 h-5 text-white" })
-                        )}
-                      </div>
-                    )}
-                    <div 
-                      className={`absolute bg-stone-800 text-white text-[10px] px-2 py-1 rounded whitespace-nowrap flex flex-col items-center gap-0.5 shadow-lg z-50 ${mousePos.y > (containerRef.current?.clientHeight || 0) / 2 ? '-top-20' : '-bottom-20'}`}
-                    >
-                      <div className="font-bold border-b border-white/20 pb-0.5 mb-0.5 w-full text-center">
-                        Centre: {Math.round(mousePos.x / zoom)}cm, {Math.round(mousePos.y / zoom)}cm
-                      </div>
-                      <div className="flex flex-col gap-0.5 opacity-90">
-                        <div className="flex justify-between gap-4">
-                          <span>Bord G: {Math.round((mousePos.x - getTerrainBoundsAtPoint(mousePos.x / zoom, mousePos.y / zoom).minX * zoom - (() => {
-                            if (draggingTreeId) {
-                              const tree = trees?.find(t => t.id === draggingTreeId);
-                              const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                              return ((tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200)) / 2) * zoom;
-                            }
-                            if (draggingStructureId) {
-                              const structure = structures?.find(s => s.id === draggingStructureId);
-                              return ((structure?.width || 200) / 2) * zoom;
-                            }
-                            if (isAddingStructure) return ((newStructure.width || 200) / 2) * zoom;
-                            return ((newTree.spacing || (newTree.species ? (encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())?.spacing ? parseInt(encyclopedia.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())!.spacing!) : 200) : 200)) / 2) * zoom;
-                          })()) / zoom)}cm</span>
-                          <span>Bord D: {Math.round((getTerrainBoundsAtPoint(mousePos.x / zoom, mousePos.y / zoom).maxX * zoom - (mousePos.x + (() => {
-                            if (draggingTreeId) {
-                              const tree = trees?.find(t => t.id === draggingTreeId);
-                              const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                              return ((tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200)) / 2) * zoom;
-                            }
-                            if (draggingStructureId) {
-                              const structure = structures?.find(s => s.id === draggingStructureId);
-                              return ((structure?.width || 200) / 2) * zoom;
-                            }
-                            if (isAddingStructure) return ((newStructure.width || 200) / 2) * zoom;
-                            return ((newTree.spacing || (newTree.species ? (encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())?.spacing ? parseInt(encyclopedia.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())!.spacing!) : 200) : 200)) / 2) * zoom;
-                          })())) / zoom)}cm</span>
-                        </div>
-                        <div className="flex justify-between gap-4">
-                          <span>Bord H: {Math.round((mousePos.y - getTerrainBoundsAtPoint(mousePos.x / zoom, mousePos.y / zoom).minY * zoom - (() => {
-                            if (draggingTreeId) {
-                              const tree = trees?.find(t => t.id === draggingTreeId);
-                              const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                              return ((tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200)) / 2) * zoom;
-                            }
-                            if (draggingStructureId) {
-                              const structure = structures?.find(s => s.id === draggingStructureId);
-                              return ((structure?.height || 200) / 2) * zoom;
-                            }
-                            if (isAddingStructure) return ((newStructure.height || 200) / 2) * zoom;
-                            return ((newTree.spacing || (newTree.species ? (encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())?.spacing ? parseInt(encyclopedia.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())!.spacing!) : 200) : 200)) / 2) * zoom;
-                          })()) / zoom)}cm</span>
-                          <span>Bord B: {Math.round((getTerrainBoundsAtPoint(mousePos.x / zoom, mousePos.y / zoom).maxY * zoom - (mousePos.y + (() => {
-                            if (draggingTreeId) {
-                              const tree = trees?.find(t => t.id === draggingTreeId);
-                              const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                              return ((tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200)) / 2) * zoom;
-                            }
-                            if (draggingStructureId) {
-                              const structure = structures?.find(s => s.id === draggingStructureId);
-                              return ((structure?.height || 200) / 2) * zoom;
-                            }
-                            if (isAddingStructure) return ((newStructure.height || 200) / 2) * zoom;
-                            return ((newTree.spacing || (newTree.species ? (encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())?.spacing ? parseInt(encyclopedia.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim())!.spacing!) : 200) : 200)) / 2) * zoom;
-                          })())) / zoom)}cm</span>
-                        </div>
-                        {(() => {
-                          const nearest = getNearestElementDistance(mousePos.x / zoom, mousePos.y / zoom, draggingTreeId || draggingStructureId || undefined);
-                          if (nearest) {
+                      {/* Saved Persistent Measurements */}
+                      {savedMeasurements.length > 0 && (
+                        <div className="absolute inset-0 pointer-events-none z-25">
+                          <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                            {savedMeasurements.map((m) => (
+                              <g key={`saved-m-${m.id}`}>
+                                <line
+                                  x1={m.start.x * zoom}
+                                  y1={m.start.y * zoom}
+                                  x2={m.end.x * zoom}
+                                  y2={m.end.y * zoom}
+                                  stroke="#2563eb"
+                                  strokeWidth="2"
+                                />
+                                <circle cx={m.start.x * zoom} cy={m.start.y * zoom} r="4" fill="#2563eb" />
+                                <circle cx={m.end.x * zoom} cy={m.end.y * zoom} r="4" fill="#2563eb" />
+                              </g>
+                            ))}
+                          </svg>
+                          {savedMeasurements.map((m) => {
+                            const dist = Math.round(Math.hypot(m.end.x - m.start.x, m.end.y - m.start.y));
+                            const dx = Math.round(Math.abs(m.end.x - m.start.x));
+                            const dy = Math.round(Math.abs(m.end.y - m.start.y));
                             return (
-                              <div className="mt-0.5 pt-0.5 border-t border-white/20 text-emerald-400 font-medium text-center">
-                                Proche de {nearest.name}: {nearest.dist}cm
+                              <div
+                                key={`saved-m-lbl-${m.id}`}
+                                className="absolute pointer-events-auto bg-blue-600 text-white text-[10px] pl-2 pr-1 py-0.5 rounded-full shadow-md font-mono whitespace-nowrap flex items-center gap-1 border border-blue-700"
+                                style={{
+                                  left: ((m.start.x + m.end.x) / 2) * zoom,
+                                  top: ((m.start.y + m.end.y) / 2) * zoom - 12,
+                                  transform: 'translate(-50%, -50%)',
+                                }}
+                                title={`${m.start.label || 'Point 1'} → ${m.end.label || 'Point 2'} (ΔX: ${dx}cm, ΔY: ${dy}cm)`}
+                              >
+                                <span>{formatMetersLabel(dist)}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    persistMeasurements(savedMeasurements.filter((x) => x.id !== m.id));
+                                  }}
+                                  className="hover:bg-blue-700 rounded-full p-0.5 leading-none"
+                                  title="Supprimer cette mesure"
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
                               </div>
                             );
-                          }
-                          return null;
+                          })}
+                        </div>
+                      )}
+
+                      {/* Active Snapped Ruler Tool */}
+                      {isMeasuring && activeSnapTarget && (
+                        <div
+                          className="absolute pointer-events-none z-30"
+                          style={{
+                            left: activeSnapTarget.x * zoom,
+                            top: activeSnapTarget.y * zoom,
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        >
+                          <div className="w-5 h-5 rounded-full border-2 border-blue-600 bg-blue-500/20 animate-ping absolute inset-0" />
+                          <div className="w-5 h-5 rounded-full border-2 border-blue-600 bg-blue-500/25" />
+                          <div className="absolute left-1/2 -translate-x-1/2 -top-6 bg-blue-700 text-white text-[9px] px-1.5 py-0.5 rounded whitespace-nowrap shadow">
+                            Aimanté : {activeSnapTarget.label}
+                          </div>
+                        </div>
+                      )}
+
+                      {isMeasuring && measureStart && mousePos && (() => {
+                        const curX = Math.round(mousePos.x / zoom);
+                        const curY = Math.round(mousePos.y / zoom);
+                        const dist = Math.round(Math.hypot(curX - measureStart.x, curY - measureStart.y));
+                        const dx = Math.round(Math.abs(curX - measureStart.x));
+                        const dy = Math.round(Math.abs(curY - measureStart.y));
+                        return (
+                          <div className="absolute pointer-events-none z-30" style={{ left: 0, top: 0, width: '100%', height: '100%' }}>
+                            <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                              <line
+                                x1={measureStart.x * zoom}
+                                y1={measureStart.y * zoom}
+                                x2={mousePos.x}
+                                y2={mousePos.y}
+                                stroke="#3b82f6"
+                                strokeWidth="2"
+                                strokeDasharray="4 4"
+                              />
+                              <circle cx={measureStart.x * zoom} cy={measureStart.y * zoom} r="4" fill="#3b82f6" />
+                              <circle cx={mousePos.x} cy={mousePos.y} r="4" fill="#3b82f6" />
+                            </svg>
+                            <div
+                              className="absolute bg-blue-600 text-white text-[10px] px-2 py-1 rounded shadow-md font-mono whitespace-nowrap"
+                              style={{
+                                left: (measureStart.x * zoom + mousePos.x) / 2,
+                                top: (measureStart.y * zoom + mousePos.y) / 2 - 22,
+                                transform: 'translate(-50%, -50%)',
+                              }}
+                            >
+                              {formatMetersLabel(dist)} · ΔX {dx} · ΔY {dy}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Render ghost element */}
+                      {mousePos && !isMeasuring && (() => {
+                        const hasOverlap = Boolean(activeProximity && activeProximity.overlappingTreeIds.size > 0);
+
+                        return (
+                          <div
+                            className="absolute pointer-events-none z-20 flex items-center justify-center"
+                            style={
+                              draggingTreeId ? (() => {
+                                const tree = trees?.find(t => t.id === draggingTreeId);
+                                const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
+                                const spacing = tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
+                                const color = hasOverlap ? '#ef4444' : (encEntry?.color || '#10b981');
+                                return {
+                                  left: mousePos.x - (spacing / 2) * zoom,
+                                  top: mousePos.y - (spacing / 2) * zoom,
+                                  width: spacing * zoom,
+                                  height: spacing * zoom,
+                                  backgroundColor: `${color}55`,
+                                  border: `2px dashed ${color}`,
+                                  borderRadius: '50%'
+                                };
+                              })() : draggingStructureId ? (() => {
+                                const structure = structures?.find(s => s.id === draggingStructureId);
+                                return {
+                                  left: mousePos.x - ((structure?.width || 200) * zoom) / 2,
+                                  top: mousePos.y - ((structure?.height || 200) * zoom) / 2,
+                                  width: (structure?.width || 200) * zoom,
+                                  height: (structure?.height || 200) * zoom,
+                                  backgroundColor: `${structure?.color || '#78716c'}60`,
+                                  border: `2px dashed ${structure?.color || '#78716c'}`,
+                                  borderRadius: '8px'
+                                };
+                              })() : isAddingStructure ? {
+                                left: mousePos.x - ((newStructure.width || 200) * zoom) / 2,
+                                top: mousePos.y - ((newStructure.height || 200) * zoom) / 2,
+                                width: (newStructure.width || 200) * zoom,
+                                height: (newStructure.height || 200) * zoom,
+                                backgroundColor: `${newStructure.color}60`,
+                                border: `2px dashed ${newStructure.color}`,
+                                borderRadius: '8px'
+                              } : (toolMode === 'add' || isAddingTree || isMovingTree || isCopyingTree) ? (() => {
+                                const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim());
+                                const spacing = newTree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
+                                const color = hasOverlap ? '#ef4444' : (newTree.color || '#10b981');
+                                return {
+                                  left: mousePos.x - (spacing / 2) * zoom,
+                                  top: mousePos.y - (spacing / 2) * zoom,
+                                  width: spacing * zoom,
+                                  height: spacing * zoom,
+                                  backgroundColor: `${color}55`,
+                                  border: `2px dashed ${color}`,
+                                  borderRadius: '50%'
+                                };
+                              })() : {}
+                            }
+                          >
+                            {draggingTreeId && (() => {
+                              const tree = trees?.find(t => t.id === draggingTreeId);
+                              const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
+                              const color = encEntry?.color || '#10b981';
+                              const icon = encEntry?.icon || 'Trees';
+                              return (
+                                <div className="w-8 h-8 rounded-full flex items-center justify-center" style={{ backgroundColor: color }}>
+                                  {isEmoji(icon) ? (
+                                    <span className="text-xl">{icon}</span>
+                                  ) : (
+                                    React.createElement(ICON_MAP[icon] || Trees, { className: "w-5 h-5 text-white" })
+                                  )}
+                                </div>
+                              );
+                            })()}
+                            {(isAddingTree || isMovingTree || isCopyingTree) && (
+                              <div className="w-8 h-8 rounded-full flex items-center justify-center" style={{ backgroundColor: newTree.color || '#10b981' }}>
+                                {isEmoji(newTree.icon) ? (
+                                  <span className="text-xl">{newTree.icon}</span>
+                                ) : (
+                                  React.createElement(ICON_MAP[newTree.icon || 'Trees'] || Trees, { className: "w-5 h-5 text-white" })
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+                      {/* Survey Assistant Live Geometry Overlay */}
+                      {surveyTarget && (() => {
+                        const activeCand =
+                          surveySolveResult.candidates[surveyCandidateIdx] || surveySolveResult.best || null;
+                        const currentPos = getSurveyCurrentPosition();
+                        const refPt = activeCand || currentPos;
+                        const localConstructionBounds = refPt
+                          ? getTerrainBoundsAt(refPt.x, refPt.y, terrainGeometry)
+                          : terrainBounds;
+                        const hideDuplicateSpokes =
+                          surveyTarget.kind === 'selectedTree' && showSelectedCotes;
+                        return (
+                          <div className="absolute inset-0 pointer-events-none z-25">
+                            <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                              {surveyConstraints.map((c) => {
+                                if (c.kind === 'border') {
+                                  if (c.side === 'left' || c.side === 'right') {
+                                    const x =
+                                      c.side === 'left'
+                                        ? localConstructionBounds.minX + surveySubjectHalfDims.halfW + c.distanceCm
+                                        : localConstructionBounds.maxX - surveySubjectHalfDims.halfW - c.distanceCm;
+                                    return (
+                                      <line
+                                        key={`sv-${c.id}`}
+                                        x1={x * zoom}
+                                        y1={localConstructionBounds.minY * zoom}
+                                        x2={x * zoom}
+                                        y2={localConstructionBounds.maxY * zoom}
+                                        stroke="#0d9488"
+                                        strokeWidth="1.5"
+                                        strokeDasharray="6 4"
+                                        opacity={0.6}
+                                      />
+                                    );
+                                  }
+                                  const y =
+                                    c.side === 'top'
+                                      ? localConstructionBounds.minY + surveySubjectHalfDims.halfH + c.distanceCm
+                                      : localConstructionBounds.maxY - surveySubjectHalfDims.halfH - c.distanceCm;
+                                  return (
+                                    <line
+                                      key={`sv-${c.id}`}
+                                      x1={localConstructionBounds.minX * zoom}
+                                      y1={y * zoom}
+                                      x2={localConstructionBounds.maxX * zoom}
+                                      y2={y * zoom}
+                                      stroke="#0d9488"
+                                      strokeWidth="1.5"
+                                      strokeDasharray="6 4"
+                                      opacity={0.6}
+                                    />
+                                  );
+                                }
+                                if (c.kind === 'treeDist') {
+                                  return (
+                                    <circle
+                                      key={`sv-${c.id}`}
+                                      cx={c.x * zoom}
+                                      cy={c.y * zoom}
+                                      r={c.distanceCm * zoom}
+                                      fill="none"
+                                      stroke="#10b981"
+                                      strokeWidth="1.5"
+                                      strokeDasharray="5 4"
+                                      opacity={0.55}
+                                    />
+                                  );
+                                }
+                                if (c.kind === 'structDist') {
+                                  const r =
+                                    c.isLandmark || c.mode === 'center'
+                                      ? c.distanceCm
+                                      : c.distanceCm + Math.min(c.width, c.height) / 2;
+                                  return (
+                                    <circle
+                                      key={`sv-${c.id}`}
+                                      cx={c.x * zoom}
+                                      cy={c.y * zoom}
+                                      r={r * zoom}
+                                      fill="none"
+                                      stroke="#0284c7"
+                                      strokeWidth="1.5"
+                                      strokeDasharray="5 4"
+                                      opacity={0.55}
+                                    />
+                                  );
+                                }
+                                if (c.kind === 'align') {
+                                  return c.axis === 'x' ? (
+                                    <line
+                                      key={`sv-${c.id}`}
+                                      x1={c.coord * zoom}
+                                      y1={terrainBounds.minY * zoom}
+                                      x2={c.coord * zoom}
+                                      y2={terrainBounds.maxY * zoom}
+                                      stroke="#d946ef"
+                                      strokeWidth="1.5"
+                                      strokeDasharray="6 4"
+                                    />
+                                  ) : (
+                                    <line
+                                      key={`sv-${c.id}`}
+                                      x1={terrainBounds.minX * zoom}
+                                      y1={c.coord * zoom}
+                                      x2={terrainBounds.maxX * zoom}
+                                      y2={c.coord * zoom}
+                                      stroke="#d946ef"
+                                      strokeWidth="1.5"
+                                      strokeDasharray="6 4"
+                                    />
+                                  );
+                                }
+                                return null;
+                              })}
+
+                              {/* Current position reference when recalibrating */}
+                              {currentPos && activeCand && (
+                                <line
+                                  x1={currentPos.x * zoom}
+                                  y1={currentPos.y * zoom}
+                                  x2={activeCand.x * zoom}
+                                  y2={activeCand.y * zoom}
+                                  stroke="#f59e0b"
+                                  strokeWidth="1.5"
+                                  strokeDasharray="3 3"
+                                />
+                              )}
+
+                              {/* Spokes from active candidate to referenced trees/structures */}
+                              {activeCand && !hideDuplicateSpokes &&
+                                surveyConstraints.map((c) => {
+                                  if (c.kind === 'treeDist') {
+                                    return (
+                                      <line
+                                        key={`sv-spoke-${c.id}`}
+                                        x1={activeCand.x * zoom}
+                                        y1={activeCand.y * zoom}
+                                        x2={c.x * zoom}
+                                        y2={c.y * zoom}
+                                        stroke="#059669"
+                                        strokeWidth="1.5"
+                                      />
+                                    );
+                                  }
+                                  if (c.kind === 'structDist') {
+                                    const pt = getNearestPointOnStructureEdge(
+                                      activeCand.x,
+                                      activeCand.y,
+                                      c.x,
+                                      c.y,
+                                      c.width,
+                                      c.height,
+                                      c.isLandmark ? 'center' : c.mode
+                                    );
+                                    return (
+                                      <line
+                                        key={`sv-spoke-${c.id}`}
+                                        x1={activeCand.x * zoom}
+                                        y1={activeCand.y * zoom}
+                                        x2={pt.x * zoom}
+                                        y2={pt.y * zoom}
+                                        stroke="#0284c7"
+                                        strokeWidth="1.5"
+                                      />
+                                    );
+                                  }
+                                  return null;
+                                })}
+                            </svg>
+
+                            {/* Ambiguous A/B clickable markers */}
+                            {surveySolveResult.status === 'ambiguous' &&
+                              surveySolveResult.candidates.slice(0, 2).map((cand, idx) => {
+                                const letter = idx === 0 ? 'A' : 'B';
+                                const isChosen = surveyCandidateIdx === idx;
+                                return (
+                                  <button
+                                    key={`cand-${letter}`}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSurveyCandidateIdx(idx);
+                                    }}
+                                    className={`pointer-events-auto absolute w-7 h-7 rounded-full font-bold text-xs flex items-center justify-center shadow-lg border-2 transition-transform cursor-pointer ${
+                                      isChosen
+                                        ? 'bg-blue-600 text-white border-white scale-115 z-30'
+                                        : 'bg-white text-blue-700 border-blue-600 hover:scale-110 z-25'
+                                    }`}
+                                    style={{
+                                      left: cand.x * zoom,
+                                      top: cand.y * zoom,
+                                      transform: 'translate(-50%, -50%)',
+                                    }}
+                                    title={`Choisir l'option ${letter} (${cand.x} cm, ${cand.y} cm)`}
+                                  >
+                                    {letter}
+                                  </button>
+                                );
+                              })}
+
+                            {/* Solved / compromise preview marker */}
+                            {activeCand && surveySolveResult.status !== 'ambiguous' && (
+                              <div
+                                className={`absolute rounded-full flex items-center justify-center border-2 ${
+                                  surveySolveResult.status === 'conflict'
+                                    ? 'border-amber-500 bg-amber-400/20'
+                                    : 'border-emerald-600 bg-emerald-500/20'
+                                }`}
+                                style={{
+                                  left: activeCand.x * zoom,
+                                  top: activeCand.y * zoom,
+                                  width: Math.max(24, (surveySubjectHalfDims.halfW > 0 ? surveySubjectHalfDims.halfW * 2 : 160) * zoom),
+                                  height: Math.max(24, (surveySubjectHalfDims.halfH > 0 ? surveySubjectHalfDims.halfH * 2 : 160) * zoom),
+                                  transform: 'translate(-50%, -50%)',
+                                  borderRadius: surveySubjectHalfDims.halfW > 0 ? '8px' : '9999px',
+                                }}
+                              >
+                                <div
+                                  className={`w-3.5 h-3.5 rounded-full border-2 border-white shadow ${
+                                    surveySolveResult.status === 'conflict' ? 'bg-amber-600' : 'bg-emerald-600'
+                                  }`}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {/* Selected Tree Cotes Dimension Arrows (always visible when tree selected, including during recalibration) */}
+                      {showSelectedCotes &&
+                        selectedTreeDetails &&
+                        selectedTreeDetails.positionX !== undefined &&
+                        !isMeasuring &&
+                        (!surveyTarget ||
+                          (surveyTarget.kind === 'selectedTree' &&
+                            surveyTarget.treeId === selectedTreeDetails.id)) &&
+                        !isAddingTree &&
+                        !isMovingTree &&
+                        !isCopyingTree &&
+                        !draggingTreeId &&
+                        (() => {
+                          const isRecalibratingThisTree =
+                            surveyTarget?.kind === 'selectedTree' &&
+                            surveyTarget.treeId === selectedTreeDetails.id;
+                          const origPosX = Number(selectedTreeDetails.positionX) || 0;
+                          const origPosY = Number(selectedTreeDetails.positionY) || 0;
+                          const activeSurveyCand = isRecalibratingThisTree
+                            ? surveySolveResult.candidates[surveyCandidateIdx] || surveySolveResult.best || null
+                            : null;
+                          const posX = activeSurveyCand ? activeSurveyCand.x : origPosX;
+                          const posY = activeSurveyCand ? activeSurveyCand.y : origPosY;
+                          const radius = getTreeRadiusCm(selectedTreeDetails, encyclopedia);
+                          const survey = computeTreeFullSurvey(
+                            posX,
+                            posY,
+                            radius,
+                            terrainGeometry,
+                            placedTrees,
+                            structuresInCurrentTerrain,
+                            encyclopedia,
+                            selectedTreeDetails.id
+                          );
+
+                          const savedSureCotes: SureCoteRecord[] = Array.isArray(selectedTreeDetails.sureCotes)
+                            ? selectedTreeDetails.sureCotes
+                            : [];
+
+                          const getBorderIsSure = (side: 'left' | 'right' | 'top' | 'bottom') =>
+                            isRecalibratingThisTree
+                              ? Boolean(surveyBorders[side].trim()) && surveySureSet.has(`border-${side}`)
+                              : savedSureCotes.some((sc) => sc.kind === 'border' && sc.key === side);
+
+                          const getBorderDiag = (side: 'left' | 'right' | 'top' | 'bottom') =>
+                            isRecalibratingThisTree && activeSurveyCand
+                              ? activeSurveyCand.diagnostics.find((d) => d.id === `border-${side}`)
+                              : undefined;
+
+                          const borderArrows = [
+                            {
+                              id: 'left' as const,
+                              prefix: 'G',
+                              title: 'Bord gauche (G)',
+                              x1: survey.bounds.minX,
+                              y1: posY,
+                              x2: posX,
+                              y2: posY,
+                              dist: survey.borders.left,
+                              isSure: getBorderIsSure('left'),
+                              diag: getBorderDiag('left'),
+                            },
+                            {
+                              id: 'right' as const,
+                              prefix: 'D',
+                              title: 'Bord droit (D)',
+                              x1: posX,
+                              y1: posY,
+                              x2: survey.bounds.maxX,
+                              y2: posY,
+                              dist: survey.borders.right,
+                              isSure: getBorderIsSure('right'),
+                              diag: getBorderDiag('right'),
+                            },
+                            {
+                              id: 'top' as const,
+                              prefix: 'H',
+                              title: 'Bord haut (H)',
+                              x1: posX,
+                              y1: survey.bounds.minY,
+                              x2: posX,
+                              y2: posY,
+                              dist: survey.borders.top,
+                              isSure: getBorderIsSure('top'),
+                              diag: getBorderDiag('top'),
+                            },
+                            {
+                              id: 'bottom' as const,
+                              prefix: 'B',
+                              title: 'Bord bas (B)',
+                              x1: posX,
+                              y1: posY,
+                              x2: posX,
+                              y2: survey.bounds.maxY,
+                              dist: survey.borders.bottom,
+                              isSure: getBorderIsSure('bottom'),
+                              diag: getBorderDiag('bottom'),
+                            },
+                          ];
+
+                          // Include top 3 nearest structures + any structure flagged Sûr / active in surveyExtras
+                          const sureStructIds = new Set<string>(
+                            isRecalibratingThisTree
+                              ? surveyExtras
+                                  .filter((ex) => ex.kind === 'structDist' && ex.value.trim() && surveySureSet.has(ex.id))
+                                  .map((ex) => (ex as any).structureId)
+                              : savedSureCotes.filter((sc) => sc.kind === 'structDist').map((sc) => sc.key)
+                          );
+                          const baseStructs = survey.structures.slice(0, 3);
+                          const extraStructs = Array.from(sureStructIds)
+                            .filter((sid) => !baseStructs.some((bs) => bs.id === sid))
+                            .map((sid) => {
+                              const stObj = structuresInCurrentTerrain.find((s: any) => s.id === sid);
+                              const p = stObj?.positions?.[0];
+                              if (!stObj || !p) return null;
+                              const sx = Number(p.x);
+                              const sy = Number(p.y);
+                              const sw = Number(stObj.width) || 200;
+                              const sh = Number(stObj.height) || 200;
+                              const isLandmark = stObj.type === 'landmark';
+                              const edgePt = getNearestPointOnStructureEdge(posX, posY, sx, sy, sw, sh, isLandmark ? 'center' : 'edge');
+                              return {
+                                id: stObj.id,
+                                name: stObj.name || 'Repère',
+                                isLandmark,
+                                edgeDistCm: Math.round(Math.hypot(posX - edgePt.x, posY - edgePt.y)),
+                                centerDistCm: Math.round(Math.hypot(posX - sx, posY - sy)),
+                                targetX: edgePt.x,
+                                targetY: edgePt.y,
+                              };
+                            })
+                            .filter(Boolean) as TreeFullSurvey['structures'];
+                          const structArrows = [...baseStructs, ...extraStructs].map((st) => {
+                            const extraMatch = isRecalibratingThisTree
+                              ? surveyExtras.find((ex) => ex.kind === 'structDist' && ex.structureId === st.id)
+                              : undefined;
+                            const savedMatch = savedSureCotes.find((sc) => sc.kind === 'structDist' && sc.key === st.id);
+                            const mode: 'edge' | 'center' =
+                              st.isLandmark
+                                ? 'center'
+                                : extraMatch && extraMatch.kind === 'structDist'
+                                  ? extraMatch.mode
+                                  : savedMatch?.mode === 'center'
+                                    ? 'center'
+                                    : 'edge';
+                            const isSure = isRecalibratingThisTree
+                              ? Boolean(extraMatch && extraMatch.kind === 'structDist' && extraMatch.value.trim() && surveySureSet.has(extraMatch.id))
+                              : Boolean(savedMatch);
+                            const diag =
+                              isRecalibratingThisTree && activeSurveyCand && extraMatch
+                                ? activeSurveyCand.diagnostics.find((d) => d.id === extraMatch.id)
+                                : undefined;
+                            const dist = mode === 'center' ? st.centerDistCm : st.edgeDistCm;
+                            const stObj = structuresInCurrentTerrain.find((s: any) => s.id === st.id);
+                            const p = stObj?.positions?.[0];
+                            const targetX = mode === 'center' && p ? Number(p.x) : st.targetX;
+                            const targetY = mode === 'center' && p ? Number(p.y) : st.targetY;
+                            return { ...st, dist, mode, targetX, targetY, isSure, diag };
+                          });
+
+                          // Include top 3 nearest trees + any neighbor tree flagged Sûr
+                          const sureTreeIds = new Set<string>(
+                            isRecalibratingThisTree
+                              ? surveyExtras
+                                  .filter((ex) => ex.kind === 'treeDist' && ex.value.trim() && surveySureSet.has(ex.id))
+                                  .map((ex) => (ex as any).treeId)
+                              : savedSureCotes.filter((sc) => sc.kind === 'treeDist').map((sc) => sc.key)
+                          );
+                          const baseTrees = survey.trees.slice(0, 3);
+                          const extraTrees = Array.from(sureTreeIds)
+                            .filter((tid) => !baseTrees.some((bt) => bt.id === tid))
+                            .map((tid) => {
+                              const trObj = placedTrees.find((t: any) => t.id === tid);
+                              if (!trObj || trObj.positionX === undefined || trObj.positionY === undefined) return null;
+                              const tx = Number(trObj.positionX);
+                              const ty = Number(trObj.positionY);
+                              const centerDistCm = Math.round(Math.hypot(posX - tx, posY - ty));
+                              const tRadius = getTreeRadiusCm(trObj, encyclopedia);
+                              const edgeGapCm = Math.round(centerDistCm - tRadius - radius);
+                              return {
+                                id: trObj.id,
+                                name: trObj.variety ? `${trObj.species} (${trObj.variety})` : trObj.species || 'Arbre',
+                                x: tx,
+                                y: ty,
+                                centerDistCm,
+                                edgeGapCm,
+                                isOverlapping: edgeGapCm < 0,
+                              };
+                            })
+                            .filter(Boolean) as TreeFullSurvey['trees'];
+                          const treeArrows = [...baseTrees, ...extraTrees].map((tr) => {
+                            const extraMatch = isRecalibratingThisTree
+                              ? surveyExtras.find((ex) => ex.kind === 'treeDist' && ex.treeId === tr.id)
+                              : undefined;
+                            const savedMatch = savedSureCotes.find((sc) => sc.kind === 'treeDist' && sc.key === tr.id);
+                            const isSure = isRecalibratingThisTree
+                              ? Boolean(extraMatch && extraMatch.kind === 'treeDist' && extraMatch.value.trim() && surveySureSet.has(extraMatch.id))
+                              : Boolean(savedMatch);
+                            const diag =
+                              isRecalibratingThisTree && activeSurveyCand && extraMatch
+                                ? activeSurveyCand.diagnostics.find((d) => d.id === extraMatch.id)
+                                : undefined;
+                            return { ...tr, isSure, diag };
+                          });
+
+                          const formatCompactCote = (cm: number) => {
+                            const r = Math.round(cm);
+                            if (Math.abs(r) < 100) return `${r} cm`;
+                            return `${(r / 100).toFixed(2).replace('.', ',')} m`;
+                          };
+
+                          const canvasWpx = Math.max(300, terrainBounds.maxX * zoom);
+                          const canvasHpx = Math.max(300, terrainBounds.maxY * zoom);
+
+                          // Collect obstacle boxes (all trees and structures) in px so labels stay completely clear of them
+                          const obstaclesPx: ObstacleBoxPx[] = [];
+                          placedTrees.forEach((t: any) => {
+                            if (t.positionX === undefined || t.positionY === undefined) return;
+                            const tr = getTreeRadiusCm(t, encyclopedia);
+                            const size = Math.max(36, tr * 2 * zoom);
+                            obstaclesPx.push({
+                              x: t.positionX * zoom,
+                              y: t.positionY * zoom,
+                              w: size,
+                              h: size,
+                            });
+                          });
+                          structuresInCurrentTerrain.forEach((s: any) => {
+                            const p = s.positions?.[0];
+                            if (!p) return;
+                            obstaclesPx.push({
+                              x: p.x * zoom,
+                              y: p.y * zoom,
+                              w: Math.max(28, (Number(s.width) || 200) * zoom),
+                              h: Math.max(28, (Number(s.height) || 200) * zoom),
+                            });
+                          });
+
+                          const calloutInputs: CoteCalloutInput[] = [];
+                          type ArrowClickMeta = {
+                            kind: 'border' | 'structDist' | 'treeDist';
+                            side?: 'left' | 'right' | 'top' | 'bottom';
+                            structureId?: string;
+                            mode?: 'edge' | 'center';
+                            isLandmark?: boolean;
+                            treeId?: string;
+                            title: string;
+                            subtitle?: string;
+                            currentCm: number;
+                            isSure: boolean;
+                            anchorX: number;
+                            anchorY: number;
+                          };
+                          const clickMetaMap: Record<string, ArrowClickMeta> = {};
+
+                          const openArrowEditor = (meta: ArrowClickMeta) => {
+                            const activeUnit = surveyUnit;
+                            const displayCm = meta.currentCm;
+                            setEditingArrowCote({
+                              kind: meta.kind,
+                              side: meta.side,
+                              structureId: meta.structureId,
+                              mode: meta.mode,
+                              isLandmark: meta.isLandmark,
+                              treeId: meta.treeId,
+                              title: meta.title,
+                              subtitle: meta.subtitle,
+                              value: formatInputForUnit(displayCm, activeUnit),
+                              unit: activeUnit,
+                              markSure: true,
+                              wasAlreadySure: meta.isSure,
+                              isLocked: Boolean(selectedTreeDetails.isLocked),
+                              anchorX: meta.anchorX,
+                              anchorY: meta.anchorY,
+                            });
+                          };
+
+                          borderArrows.forEach((b) => {
+                            const pxLen = Math.hypot(b.x2 - b.x1, b.y2 - b.y1) * zoom;
+                            if (pxLen < 18 && !b.isSure) return;
+                            const displayedCm =
+                              b.isSure && b.diag ? b.diag.targetCm : b.dist;
+                            const errSuffix =
+                              b.isSure && b.diag && Math.abs(b.diag.diffCm) > 2
+                                ? ` (≠${Math.abs(b.diag.diffCm)}cm)`
+                                : '';
+                            const label = `${b.isSure ? '✓ Sûr · ' : ''}${b.prefix} · ${formatCompactCote(displayedCm)}${errSuffix}`;
+                            const towardEdgeX = b.id === 'left' ? b.x1 : b.id === 'right' ? b.x2 : posX;
+                            const towardEdgeY = b.id === 'top' ? b.y1 : b.id === 'bottom' ? b.y2 : posY;
+                            const anchorX = (posX + (towardEdgeX - posX) * 0.78) * zoom;
+                            const anchorY = (posY + (towardEdgeY - posY) * 0.78) * zoom;
+                            const cid = `b-${b.id}`;
+                            calloutInputs.push({
+                              id: cid,
+                              kind: 'border',
+                              anchorX,
+                              anchorY,
+                              preferX: anchorX,
+                              preferY: anchorY,
+                              label,
+                              widthPx: Math.max(68, label.length * 6.5 + 16),
+                              heightPx: 22,
+                              color: b.isSure ? '#059669' : '#0d9488',
+                            });
+                            clickMetaMap[cid] = {
+                              kind: 'border',
+                              side: b.id,
+                              title: b.title,
+                              subtitle: 'Distance au bord du terrain',
+                              currentCm: displayedCm,
+                              isSure: b.isSure,
+                              anchorX,
+                              anchorY,
+                            };
+                          });
+
+                          structArrows.forEach((st) => {
+                            const pxLen = Math.hypot(st.targetX - posX, st.targetY - posY) * zoom;
+                            if (pxLen < 18 && !st.isSure) return;
+                            const displayedCm =
+                              st.isSure && st.diag ? st.diag.targetCm : st.dist;
+                            const errSuffix =
+                              st.isSure && st.diag && Math.abs(st.diag.diffCm) > 2
+                                ? ` (≠${Math.abs(st.diag.diffCm)}cm)`
+                                : '';
+                            const shortName = st.name.length > 15 ? `${st.name.slice(0, 14)}…` : st.name;
+                            const label = `${st.isSure ? '✓ Sûr · ' : ''}${shortName} · ${formatCompactCote(displayedCm)}${errSuffix}`;
+                            const anchorX = ((posX + st.targetX) / 2) * zoom;
+                            const anchorY = ((posY + st.targetY) / 2) * zoom;
+                            const cid = `s-${st.id}`;
+                            calloutInputs.push({
+                              id: cid,
+                              kind: 'struct',
+                              anchorX,
+                              anchorY,
+                              preferX: anchorX,
+                              preferY: anchorY,
+                              label,
+                              widthPx: Math.max(78, label.length * 6.4 + 16),
+                              heightPx: 22,
+                              color: st.isSure ? '#059669' : '#0284c7',
+                            });
+                            clickMetaMap[cid] = {
+                              kind: 'structDist',
+                              structureId: st.id,
+                              mode: st.mode,
+                              isLandmark: st.isLandmark,
+                              title: st.name,
+                              subtitle:
+                                st.isLandmark || st.mode === 'center'
+                                  ? 'Distance depuis le centre du repère'
+                                  : 'Distance depuis le bord / mur',
+                              currentCm: displayedCm,
+                              isSure: st.isSure,
+                              anchorX,
+                              anchorY,
+                            };
+                          });
+
+                          treeArrows.forEach((tr) => {
+                            const pxLen = Math.hypot(tr.x - posX, tr.y - posY) * zoom;
+                            if (pxLen < 18 && !tr.isSure) return;
+                            const displayedCm =
+                              tr.isSure && tr.diag ? tr.diag.targetCm : tr.centerDistCm;
+                            const errSuffix =
+                              tr.isSure && tr.diag && Math.abs(tr.diag.diffCm) > 2
+                                ? ` (≠${Math.abs(tr.diag.diffCm)}cm)`
+                                : '';
+                            const baseName = tr.name.split('(')[0].trim();
+                            const shortName = baseName.length > 13 ? `${baseName.slice(0, 12)}…` : baseName;
+                            const label = `${tr.isSure ? '✓ Sûr · ' : ''}${shortName} · ${formatCompactCote(displayedCm)}${errSuffix}`;
+                            const anchorX = ((posX + tr.x) / 2) * zoom;
+                            const anchorY = ((posY + tr.y) / 2) * zoom;
+                            const cid = `t-${tr.id}`;
+                            calloutInputs.push({
+                              id: cid,
+                              kind: 'tree',
+                              anchorX,
+                              anchorY,
+                              preferX: anchorX,
+                              preferY: anchorY,
+                              label,
+                              widthPx: Math.max(74, label.length * 6.4 + 16),
+                              heightPx: 22,
+                              color: tr.isOverlapping ? '#dc2626' : '#059669',
+                              isOverlapping: tr.isOverlapping,
+                            });
+                            clickMetaMap[cid] = {
+                              kind: 'treeDist',
+                              treeId: tr.id,
+                              title: tr.name,
+                              subtitle: 'Distance tronc à tronc',
+                              currentCm: displayedCm,
+                              isSure: tr.isSure,
+                              anchorX,
+                              anchorY,
+                            };
+                          });
+
+                          const placedLabels = computeDeportedCoteLabels(
+                            calloutInputs,
+                            obstaclesPx,
+                            { x: posX * zoom, y: posY * zoom },
+                            canvasWpx,
+                            canvasHpx
+                          );
+
+                          return (
+                            <div className="absolute inset-0 pointer-events-none z-25">
+                              <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                                <defs>
+                                  <marker
+                                    id="cotes-arrow-teal"
+                                    viewBox="0 0 10 10"
+                                    refX="8"
+                                    refY="5"
+                                    markerWidth="6"
+                                    markerHeight="6"
+                                    orient="auto-start-reverse"
+                                  >
+                                    <path d="M 1 2 L 9 5 L 1 8 z" fill="#0d9488" />
+                                  </marker>
+                                  <marker
+                                    id="cotes-arrow-sky"
+                                    viewBox="0 0 10 10"
+                                    refX="8"
+                                    refY="5"
+                                    markerWidth="6"
+                                    markerHeight="6"
+                                    orient="auto-start-reverse"
+                                  >
+                                    <path d="M 1 2 L 9 5 L 1 8 z" fill="#0284c7" />
+                                  </marker>
+                                  <marker
+                                    id="cotes-arrow-emerald"
+                                    viewBox="0 0 10 10"
+                                    refX="8"
+                                    refY="5"
+                                    markerWidth="6"
+                                    markerHeight="6"
+                                    orient="auto-start-reverse"
+                                  >
+                                    <path d="M 1 2 L 9 5 L 1 8 z" fill="#059669" />
+                                  </marker>
+                                  <marker
+                                    id="cotes-arrow-red"
+                                    viewBox="0 0 10 10"
+                                    refX="8"
+                                    refY="5"
+                                    markerWidth="6"
+                                    markerHeight="6"
+                                    orient="auto-start-reverse"
+                                  >
+                                    <path d="M 1 2 L 9 5 L 1 8 z" fill="#dc2626" />
+                                  </marker>
+                                </defs>
+
+                                {/* 4 Terrain Border Dimension Arrows (clickable) */}
+                                {borderArrows.map((b) => {
+                                  const cid = `b-${b.id}`;
+                                  const meta = clickMetaMap[cid];
+                                  return (
+                                    <g key={`cotes-b-${b.id}`}>
+                                      <line
+                                        x1={b.x1 * zoom}
+                                        y1={b.y1 * zoom}
+                                        x2={b.x2 * zoom}
+                                        y2={b.y2 * zoom}
+                                        stroke={b.isSure ? '#059669' : '#0d9488'}
+                                        strokeWidth={b.isSure ? '2.5' : '1.5'}
+                                        strokeDasharray={b.isSure ? undefined : '4 3'}
+                                        markerStart={b.isSure ? 'url(#cotes-arrow-emerald)' : 'url(#cotes-arrow-teal)'}
+                                        markerEnd={b.isSure ? 'url(#cotes-arrow-emerald)' : 'url(#cotes-arrow-teal)'}
+                                      />
+                                      {meta && (
+                                        <line
+                                          x1={b.x1 * zoom}
+                                          y1={b.y1 * zoom}
+                                          x2={b.x2 * zoom}
+                                          y2={b.y2 * zoom}
+                                          stroke="transparent"
+                                          strokeWidth="14"
+                                          className="pointer-events-auto cursor-pointer"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openArrowEditor(meta);
+                                          }}
+                                        />
+                                      )}
+                                    </g>
+                                  );
+                                })}
+
+                                {/* Fixed Structure Dimension Arrows (clickable) */}
+                                {structArrows.map((st) => {
+                                  const cid = `s-${st.id}`;
+                                  const meta = clickMetaMap[cid];
+                                  return (
+                                    <g key={`cotes-s-${st.id}`}>
+                                      <line
+                                        x1={posX * zoom}
+                                        y1={posY * zoom}
+                                        x2={st.targetX * zoom}
+                                        y2={st.targetY * zoom}
+                                        stroke={st.isSure ? '#059669' : '#0284c7'}
+                                        strokeWidth={st.isSure ? '2.5' : '1.5'}
+                                        markerStart={st.isSure ? 'url(#cotes-arrow-emerald)' : 'url(#cotes-arrow-sky)'}
+                                        markerEnd={st.isSure ? 'url(#cotes-arrow-emerald)' : 'url(#cotes-arrow-sky)'}
+                                      />
+                                      {meta && (
+                                        <line
+                                          x1={posX * zoom}
+                                          y1={posY * zoom}
+                                          x2={st.targetX * zoom}
+                                          y2={st.targetY * zoom}
+                                          stroke="transparent"
+                                          strokeWidth="14"
+                                          className="pointer-events-auto cursor-pointer"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openArrowEditor(meta);
+                                          }}
+                                        />
+                                      )}
+                                    </g>
+                                  );
+                                })}
+
+                                {/* Neighbor Tree Dimension Arrows (clickable) */}
+                                {treeArrows.map((tr) => {
+                                  const cid = `t-${tr.id}`;
+                                  const meta = clickMetaMap[cid];
+                                  return (
+                                    <g key={`cotes-t-${tr.id}`}>
+                                      <line
+                                        x1={posX * zoom}
+                                        y1={posY * zoom}
+                                        x2={tr.x * zoom}
+                                        y2={tr.y * zoom}
+                                        stroke={tr.isOverlapping ? '#dc2626' : '#059669'}
+                                        strokeWidth={tr.isSure ? '2.5' : '1.5'}
+                                        markerStart={tr.isOverlapping ? 'url(#cotes-arrow-red)' : 'url(#cotes-arrow-emerald)'}
+                                        markerEnd={tr.isOverlapping ? 'url(#cotes-arrow-red)' : 'url(#cotes-arrow-emerald)'}
+                                      />
+                                      {meta && (
+                                        <line
+                                          x1={posX * zoom}
+                                          y1={posY * zoom}
+                                          x2={tr.x * zoom}
+                                          y2={tr.y * zoom}
+                                          stroke="transparent"
+                                          strokeWidth="14"
+                                          className="pointer-events-auto cursor-pointer"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openArrowEditor(meta);
+                                          }}
+                                        />
+                                      )}
+                                    </g>
+                                  );
+                                })}
+
+                                {/* Dotted leader lines from arrow anchors to deported badges */}
+                                {placedLabels.map((lbl) =>
+                                  lbl.needsLeader ? (
+                                    <g key={`cotes-ldr-${lbl.id}`}>
+                                      <circle cx={lbl.anchorX} cy={lbl.anchorY} r="3" fill={lbl.color} />
+                                      <line
+                                        x1={lbl.anchorX}
+                                        y1={lbl.anchorY}
+                                        x2={lbl.labelX}
+                                        y2={lbl.labelY}
+                                        stroke={lbl.color}
+                                        strokeWidth="1"
+                                        strokeDasharray="2 2"
+                                        opacity={0.75}
+                                      />
+                                    </g>
+                                  ) : null
+                                )}
+                              </svg>
+
+                              {/* Deported Non-Overlapping Clickable Dimension Badges */}
+                              {placedLabels.map((lbl) => {
+                                const meta = clickMetaMap[lbl.id];
+                                const isSure = Boolean(meta?.isSure);
+                                const badgeStyle = isSure
+                                  ? 'bg-emerald-600 text-white border-emerald-700 font-semibold shadow-sm hover:bg-emerald-700'
+                                  : lbl.kind === 'border'
+                                    ? 'bg-white/95 text-teal-900 border-teal-300 hover:border-emerald-500 hover:bg-emerald-50'
+                                    : lbl.kind === 'struct'
+                                      ? 'bg-sky-50/95 text-sky-900 border-sky-300 hover:border-emerald-500 hover:bg-sky-100'
+                                      : lbl.isOverlapping
+                                        ? 'bg-red-50/95 text-red-900 border-red-300 font-semibold hover:border-red-500'
+                                        : 'bg-emerald-50/95 text-emerald-900 border-emerald-300 hover:border-emerald-500 hover:bg-emerald-100';
+                                return (
+                                  <button
+                                    key={`cotes-lbl-${lbl.id}`}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (meta) openArrowEditor(meta);
+                                    }}
+                                    title="Cliquer pour modifier cette cote et la marquer « Sûr »"
+                                    className={`pointer-events-auto cursor-pointer absolute text-[10px] px-1.5 py-0.5 rounded shadow-xs font-mono whitespace-nowrap border z-30 transition-colors ${badgeStyle}`}
+                                    style={{
+                                      left: lbl.labelX,
+                                      top: lbl.labelY,
+                                      transform: 'translate(-50%, -50%)',
+                                    }}
+                                  >
+                                    {lbl.label}
+                                  </button>
+                                );
+                              })}
+
+                              {/* Inline Quick-Edit Popover when clicking an arrow or badge */}
+                              {editingArrowCote && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="pointer-events-auto absolute z-40 w-64 bg-white rounded-xl shadow-xl border border-emerald-300 p-3 space-y-2.5 text-xs"
+                                  style={{
+                                    left: Math.max(138, Math.min(canvasWpx - 138, editingArrowCote.anchorX)),
+                                    top: Math.max(95, Math.min(canvasHpx - 95, editingArrowCote.anchorY)),
+                                    transform: 'translate(-50%, -50%)',
+                                  }}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-stone-900 truncate">
+                                        {editingArrowCote.title}
+                                      </div>
+                                      {editingArrowCote.subtitle && (
+                                        <div className="text-[10px] text-stone-500 truncate">
+                                          {editingArrowCote.subtitle}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingArrowCote(null)}
+                                      className="p-0.5 text-stone-400 hover:text-stone-700 rounded cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+
+                                  {editingArrowCote.isLocked ? (
+                                    <div className="space-y-2">
+                                      <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">
+                                        Cet arbre est verrouillé. Déverrouillez-le pour modifier ses cotes.
+                                      </p>
+                                      <div className="flex gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingArrowCote(null)}
+                                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 font-medium cursor-pointer"
+                                        >
+                                          Fermer
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            await fb.update('trees', selectedTreeDetails.id, { isLocked: false });
+                                            setEditingArrowCote((prev) =>
+                                              prev ? { ...prev, isLocked: false } : null
+                                            );
+                                          }}
+                                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer"
+                                        >
+                                          Déverrouiller
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <form
+                                      onSubmit={(e) => {
+                                        e.preventDefault();
+                                        commitInlineArrowCote();
+                                      }}
+                                      className="space-y-2"
+                                    >
+                                      {editingArrowCote.kind === 'structDist' && !editingArrowCote.isLandmark && (
+                                        <select
+                                          value={editingArrowCote.mode || 'edge'}
+                                          onChange={(e) =>
+                                            setEditingArrowCote((prev) =>
+                                              prev
+                                                ? { ...prev, mode: e.target.value as 'edge' | 'center' }
+                                                : null
+                                            )
+                                          }
+                                          className="w-full px-2 py-1 rounded-lg border border-stone-200 bg-stone-50 text-[11px]"
+                                        >
+                                          <option value="edge">Depuis le bord / mur</option>
+                                          <option value="center">Depuis le centre</option>
+                                        </select>
+                                      )}
+
+                                      <div className="flex items-center gap-1.5">
+                                        <input
+                                          type="text"
+                                          inputMode="decimal"
+                                          autoFocus
+                                          onFocus={(e) => e.currentTarget.select()}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Escape') {
+                                              e.stopPropagation();
+                                              setEditingArrowCote(null);
+                                            }
+                                          }}
+                                          value={editingArrowCote.value}
+                                          onChange={(e) =>
+                                            setEditingArrowCote((prev) =>
+                                              prev ? { ...prev, value: e.target.value } : null
+                                            )
+                                          }
+                                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-emerald-300 font-mono text-sm font-semibold text-stone-900 focus:ring-2 focus:ring-emerald-500 outline-none"
+                                        />
+                                        <div className="flex rounded-lg border border-stone-200 overflow-hidden shrink-0">
+                                          {(['m', 'cm'] as const).map((u) => (
+                                            <button
+                                              key={u}
+                                              type="button"
+                                              onClick={() => {
+                                                setEditingArrowCote((prev) => {
+                                                  if (!prev || prev.unit === u) return prev;
+                                                  const cm = parseSurveyValueCm(prev.value, prev.unit);
+                                                  return {
+                                                    ...prev,
+                                                    unit: u,
+                                                    value: cm !== null ? formatInputForUnit(cm, u) : prev.value,
+                                                  };
+                                                });
+                                              }}
+                                              className={`px-2 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                                                editingArrowCote.unit === u
+                                                  ? 'bg-emerald-600 text-white'
+                                                  : 'bg-white text-stone-600 hover:bg-stone-100'
+                                              }`}
+                                            >
+                                              {u}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+
+                                      <label className="flex items-center gap-2 text-[11px] font-medium text-emerald-900 bg-emerald-50/70 px-2 py-1.5 rounded-lg border border-emerald-200/80 cursor-pointer select-none">
+                                        <input
+                                          type="checkbox"
+                                          checked={editingArrowCote.markSure}
+                                          onChange={(e) =>
+                                            setEditingArrowCote((prev) =>
+                                              prev ? { ...prev, markSure: e.target.checked } : null
+                                            )
+                                          }
+                                          className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+                                        />
+                                        <span>Marquer cette valeur comme « Sûre »</span>
+                                      </label>
+
+                                      <div className="flex items-center gap-1.5 pt-0.5">
+                                        {editingArrowCote.wasAlreadySure && (
+                                          <button
+                                            type="button"
+                                            onClick={removeInlineArrowSure}
+                                            className="px-2 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-medium cursor-pointer"
+                                            title="Retirer le statut Sûr de cette cote"
+                                          >
+                                            Retirer
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingArrowCote(null)}
+                                          className="px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 text-[11px] font-medium cursor-pointer"
+                                        >
+                                          Annuler
+                                        </button>
+                                        <button
+                                          type="submit"
+                                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                                        >
+                                          <Check className="w-3.5 h-3.5" />
+                                          <span>Recalculer</span>
+                                        </button>
+                                      </div>
+                                    </form>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
                         })()}
-                      </div>
-                    </div>
-                  </div>
-                )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
-            <p className="text-xs text-stone-400 mt-4 text-center">
-              La grille de fond représente des carrés de {gridSize}x{gridSize} cm. Cliquez sur le plan pour placer vos arbres ou éléments.
-            </p>
+            {(() => {
+              if (mousePos && !isMeasuring) {
+                const cmX = Math.round(mousePos.x / zoom);
+                const cmY = Math.round(mousePos.y / zoom);
+                const activeMeta = getActivePlacementMetrics();
+                const bounds = getTerrainBoundsAtPoint(cmX, cmY);
+                const bordG = Math.round(cmX - bounds.minX - activeMeta.radiusX);
+                const bordD = Math.round(bounds.maxX - (cmX + activeMeta.radiusX));
+                const bordH = Math.round(cmY - bounds.minY - activeMeta.radiusY);
+                const bordB = Math.round(bounds.maxY - (cmY + activeMeta.radiusY));
+                const prox =
+                  activeMeta.kind === 'tree'
+                    ? computeProximityAnalysis(
+                        cmX,
+                        cmY,
+                        activeMeta.radiusX,
+                        placedTrees,
+                        structuresInCurrentTerrain,
+                        encyclopedia,
+                        activeMeta.excludeId
+                      )
+                    : null;
+                const nearestTree = prox?.nearestTrees[0];
+                const nearestStructure = prox?.nearestStructure;
+                const hasOverlap = Boolean(prox && prox.overlappingTreeIds.size > 0);
+
+                return (
+                  <div
+                    className={`mt-3 px-3.5 py-2 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-x-4 gap-y-1 print:hidden ${
+                      hasOverlap
+                        ? 'bg-red-50/90 border-red-200 text-red-900'
+                        : 'bg-stone-50 border-stone-200 text-stone-700'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="font-semibold text-stone-900 font-mono">
+                        Centre : {cmX} cm, {cmY} cm
+                      </span>
+                      <span className="text-stone-500 font-mono">
+                        Bords : G {bordG} · D {bordD} · H {bordH} · B {bordB} cm
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      {nearestTree && (
+                        <>
+                          <span className="font-medium text-stone-800">
+                            Entraxe ({nearestTree.name}) :{' '}
+                            <strong className="font-mono">{formatMetersLabel(nearestTree.centerDist)}</strong>
+                          </span>
+                          <span
+                            className={`font-semibold font-mono ${
+                              nearestTree.isOverlapping ? 'text-red-700' : 'text-emerald-700'
+                            }`}
+                          >
+                            {nearestTree.isOverlapping
+                              ? `Chevauchement : ${nearestTree.edgeGap} cm`
+                              : `Marge couronnes : +${nearestTree.edgeGap} cm`}
+                          </span>
+                        </>
+                      )}
+                      {nearestStructure && (!nearestTree || nearestStructure.centerDist < nearestTree.centerDist) && (
+                        <span className="text-sky-700 font-medium">
+                          Repère {nearestStructure.name} : {formatMetersLabel(nearestStructure.centerDist)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              if (isMeasuring && measureStart && mousePos) {
+                const curX = Math.round(mousePos.x / zoom);
+                const curY = Math.round(mousePos.y / zoom);
+                const dist = Math.round(Math.hypot(curX - measureStart.x, curY - measureStart.y));
+                const dx = Math.round(Math.abs(curX - measureStart.x));
+                const dy = Math.round(Math.abs(curY - measureStart.y));
+                return (
+                  <div className="mt-3 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50/70 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2 print:hidden">
+                    <span className="font-semibold font-mono">
+                      Mesure en cours : {formatMetersLabel(dist)} (ΔX {dx} cm · ΔY {dy} cm)
+                    </span>
+                    <span className="text-blue-700">
+                      {activeSnapTarget
+                        ? `Aimanté sur : ${activeSnapTarget.label}`
+                        : `Curseur : ${curX} cm, ${curY} cm`}
+                    </span>
+                  </div>
+                );
+              }
+
+              return (
+                <p className="text-xs text-stone-400 mt-3 py-1.5 text-center print:hidden">
+                  La grille de fond représente des carrés de {gridSize}x{gridSize} cm. Cliquez sur le plan pour placer vos arbres ou éléments.
+                </p>
+              );
+            })()}
 
             <div className="mt-8 print:block hidden">
               <h3 className="text-lg font-medium text-stone-900 mb-4">Légende</h3>
@@ -2432,36 +4470,108 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           </div>
 
           <div className="space-y-6 print:hidden">
-            {/* Legend */}
-            {speciesLegend.length > 0 && (
-              <div className="bg-white p-6 rounded-2xl shadow-sm border border-stone-200/60">
-                <h3 className="text-sm font-medium text-stone-900 mb-4 uppercase tracking-wider">Légende des espèces</h3>
-                <div className="flex flex-wrap gap-3">
-                  {speciesLegend.map((species, idx) => {
-                    const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (species || '').toLowerCase().trim());
-                    const customColor = encEntry?.color || '#10b981';
-                    const IconComponent = ICON_MAP[encEntry?.icon || ''] || Trees;
+            {surveyTarget && (() => {
+              const targetTitle =
+                surveyTarget.kind === 'newTree'
+                  ? 'Assistant par cotes — Nouvel arbre'
+                  : surveyTarget.kind === 'newStructure'
+                    ? 'Assistant par cotes — Nouvel élément'
+                    : surveyTarget.kind === 'structure'
+                      ? 'Recaler l’élément par cotes'
+                      : 'Vérifier / Recaler l’arbre par cotes';
+              const targetSubtitle =
+                surveyTarget.kind === 'selectedTree'
+                  ? (() => {
+                      const t = trees?.find((x) => x.id === surveyTarget.treeId);
+                      return t ? `${t.species}${t.variety ? ` (${t.variety})` : ''}` : undefined;
+                    })()
+                  : surveyTarget.kind === 'structure'
+                    ? structures?.find((s) => s.id === surveyTarget.structureId)?.name
+                    : surveyTarget.kind === 'newTree' && newTree.species
+                      ? `${newTree.species}${newTree.variety ? ` (${newTree.variety})` : ''}`
+                      : undefined;
+              const isExisting =
+                surveyTarget.kind === 'selectedTree' ||
+                surveyTarget.kind === 'editTree' ||
+                surveyTarget.kind === 'structure';
 
-                    return (
-                      <div key={`legend-${species}-${idx}`} className="flex items-center gap-2 px-3 py-1.5 bg-stone-50 rounded-full border border-stone-100">
-                        <div className="w-4 h-4 rounded-full flex items-center justify-center" style={{ backgroundColor: customColor }}>
-                          {isEmoji(encEntry?.icon || '') ? (
-                            <span className="text-[10px]">{encEntry?.icon}</span>
-                          ) : (
-                            <IconComponent className="w-2.5 h-2.5 text-white" />
-                          )}
-                        </div>
-                        <span className="text-sm text-stone-700">{species}</span>
-                        <span className="text-xs text-stone-400 font-medium">
-                          ({treesInCurrentTerrain.filter(t => t.species === species).length})
-                        </span>
-                      </div>
+              return (
+                <OrchardSurveyPanel
+                  title={targetTitle}
+                  subtitle={targetSubtitle}
+                  unit={surveyUnit}
+                  onUnitChange={handleSurveyUnitSwitch}
+                  borderValues={surveyBorders}
+                  onBorderChange={(side, val) => {
+                    setSurveyBorders((prev) => ({ ...prev, [side]: val }));
+                    const cid = `border-${side}`;
+                    if (val.trim()) {
+                      setSurveySureIds((prev) => (prev.includes(cid) ? prev : [...prev, cid]));
+                    } else {
+                      setSurveySureIds((prev) => prev.filter((x) => x !== cid));
+                    }
+                  }}
+                  extraConstraints={surveyExtras}
+                  onAddExtra={(item) => {
+                    setSurveyExtras((prev) => [...prev, item]);
+                    setSurveySureIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
+                  }}
+                  onUpdateExtra={(id, patch) => {
+                    setSurveyExtras((prev) =>
+                      prev.map((item) =>
+                        item.id === id ? ({ ...item, ...patch } as SurveyExtraInput) : item
+                      )
                     );
-                  })}
-                </div>
-              </div>
-            )}
+                    if ('value' in patch) {
+                      const v = String(patch.value || '');
+                      if (v.trim()) {
+                        setSurveySureIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+                      } else {
+                        setSurveySureIds((prev) => prev.filter((x) => x !== id));
+                      }
+                    }
+                  }}
+                  onRemoveExtra={(id) => {
+                    setSurveyExtras((prev) => prev.filter((item) => item.id !== id));
+                    setSurveySureIds((prev) => prev.filter((x) => x !== id));
+                  }}
+                  onResetAll={() => {
+                    setSurveyBorders({ left: '', right: '', top: '', bottom: '' });
+                    setSurveyExtras([]);
+                    setSurveySureIds([]);
+                    setSurveyCandidateIdx(0);
+                  }}
+                  onPrefillCurrent={isExisting ? prefillSurveyFromCurrent : undefined}
+                  currentPosition={getSurveyCurrentPosition()}
+                  sureIds={surveySureSet}
+                  onToggleSure={toggleSurveySureId}
+                  recalculatedSurvey={recalculatedTreeSurvey}
+                  placedTrees={surveyTreeOptions}
+                  structures={surveyStructureOptions}
+                  solveResult={surveySolveResult}
+                  selectedCandidateIndex={surveyCandidateIdx}
+                  onSelectCandidateIndex={setSurveyCandidateIdx}
+                  onApply={handleApplySurveyPosition}
+                  onCancel={() => {
+                    setEditingArrowCote(null);
+                    setSurveyTarget(null);
+                  }}
+                  applyLabel={
+                    surveyTarget.kind === 'selectedTree' ||
+                    surveyTarget.kind === 'editTree' ||
+                    surveyTarget.kind === 'structure'
+                      ? 'Appliquer cette position précise'
+                      : 'Positionner ici'
+                  }
+                  isSubjectStructure={
+                    surveyTarget.kind === 'structure' || surveyTarget.kind === 'newStructure'
+                  }
+                />
+              );
+            })()}
 
+            {!surveyTarget && (
+              <>
             {isAddingTree && newTree.positionX !== undefined && (
               <div className="bg-white p-6 rounded-2xl shadow-sm border border-stone-200/60">
                 <h2 className="text-lg font-medium text-stone-900 mb-1 flex items-center gap-2">
@@ -2472,9 +4582,187 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   Sélection strictement liée au Catalogue des Plantes pour éviter tout doublon.
                 </p>
                 <form onSubmit={handleSaveTree} className="space-y-4">
-                  <div className="text-xs text-stone-600 bg-stone-50 px-3 py-2 rounded-lg border border-stone-200/70">
-                    Position sur le plan : <strong>{newTree.positionX}cm</strong>, <strong>{newTree.positionY}cm</strong> (cliquez sur le plan pour ajuster)
-                  </div>
+                  {(() => {
+                    const posX = Number(newTree.positionX) || 0;
+                    const posY = Number(newTree.positionY) || 0;
+                    const radius = getTreeRadiusCm(newTree, encyclopedia);
+                    const bounds = getTerrainBoundsAtPoint(posX, posY);
+                    const distG = Math.round(posX - bounds.minX);
+                    const distH = Math.round(posY - bounds.minY);
+                    const distD = Math.round(bounds.maxX - posX);
+                    const distB = Math.round(bounds.maxY - posY);
+                    const prox = computeProximityAnalysis(posX, posY, radius, placedTrees, structuresInCurrentTerrain, encyclopedia);
+                    const refOptions = [
+                      ...placedTrees.map((t: any) => ({
+                        key: `tree:${t.id}`,
+                        label: `${t.species}${t.variety ? ` (${t.variety})` : ''} — ${Math.round(t.positionX)}cm, ${Math.round(t.positionY)}cm`,
+                        x: Number(t.positionX),
+                        y: Number(t.positionY),
+                        suggestedDist: Math.round(getTreeRadiusCm(t, encyclopedia) + radius),
+                      })),
+                      ...structuresInCurrentTerrain.map((s: any) => ({
+                        key: `struct:${s.id}`,
+                        label: `[Repère] ${s.name}`,
+                        x: Number(s.positions?.[0]?.x || 0),
+                        y: Number(s.positions?.[0]?.y || 0),
+                        suggestedDist: Math.round(((Number(s.width) || 200) / 2) + radius),
+                      })),
+                    ];
+                    const selectedRef = refOptions.find((r) => r.key === relRefId) || refOptions[0];
+
+                    return (
+                      <div className="bg-stone-50 p-3 rounded-xl border border-stone-200/80 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
+                            <Ruler className="w-3.5 h-3.5 text-emerald-600" />
+                            Placement précis (cm)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openSurveyForTarget({ kind: 'newTree' })}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                          >
+                            <Compass className="w-3 h-3" />
+                            <span>Assistant par cotes</span>
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-medium text-stone-600 mb-0.5">
+                              Depuis bord gauche (X)
+                            </label>
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                step="1"
+                                value={distG}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  if (Number.isFinite(val)) {
+                                    setNewTree({ ...newTree, positionX: Math.round(bounds.minX + val) });
+                                  }
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-mono focus:ring-2 focus:ring-emerald-500 outline-none"
+                              />
+                              <span className="text-[10px] text-stone-400">cm</span>
+                            </div>
+                            <span className="text-[10px] text-stone-500 block mt-0.5">
+                              {(distG / 100).toFixed(2).replace('.', ',')} m · Bord D : {distD} cm
+                            </span>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-stone-600 mb-0.5">
+                              Depuis bord haut (Y)
+                            </label>
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                step="1"
+                                value={distH}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  if (Number.isFinite(val)) {
+                                    setNewTree({ ...newTree, positionY: Math.round(bounds.minY + val) });
+                                  }
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-mono focus:ring-2 focus:ring-emerald-500 outline-none"
+                              />
+                              <span className="text-[10px] text-stone-400">cm</span>
+                            </div>
+                            <span className="text-[10px] text-stone-500 block mt-0.5">
+                              {(distH / 100).toFixed(2).replace('.', ',')} m · Bord B : {distB} cm
+                            </span>
+                          </div>
+                        </div>
+
+                        {refOptions.length > 0 && (
+                          <div className="pt-1 border-t border-stone-200/70">
+                            <button
+                              type="button"
+                              onClick={() => setShowRelHelper((v) => !v)}
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline flex items-center gap-1 cursor-pointer"
+                            >
+                              <Crosshair className="w-3 h-3" />
+                              <span>{showRelHelper ? 'Masquer l’assistant par rapport à un voisin' : 'Placer à une distance exacte d’un arbre / repère'}</span>
+                            </button>
+                            {showRelHelper && selectedRef && (
+                              <div className="mt-2 p-2.5 bg-white rounded-lg border border-stone-200 space-y-2">
+                                <select
+                                  value={selectedRef.key}
+                                  onChange={(e) => {
+                                    const next = refOptions.find((r) => r.key === e.target.value);
+                                    setRelRefId(e.target.value);
+                                    if (next) setRelDistanceCm(next.suggestedDist);
+                                  }}
+                                  className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-stone-50"
+                                >
+                                  {refOptions.map((r) => (
+                                    <option key={r.key} value={r.key}>{r.label}</option>
+                                  ))}
+                                </select>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <select
+                                    value={relDirection}
+                                    onChange={(e) => setRelDirection(e.target.value as any)}
+                                    className="px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-stone-50"
+                                  >
+                                    <option value="right">À droite (+X)</option>
+                                    <option value="left">À gauche (-X)</option>
+                                    <option value="down">En bas (+Y)</option>
+                                    <option value="up">En haut (-Y)</option>
+                                  </select>
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="number"
+                                      min="10"
+                                      step="10"
+                                      value={relDistanceCm}
+                                      onChange={(e) => setRelDistanceCm(Number(e.target.value) || 0)}
+                                      className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs font-mono"
+                                      title="Entraxe souhaité en cm"
+                                    />
+                                    <span className="text-[10px] text-stone-400">cm</span>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const dx = relDirection === 'right' ? relDistanceCm : relDirection === 'left' ? -relDistanceCm : 0;
+                                    const dy = relDirection === 'down' ? relDistanceCm : relDirection === 'up' ? -relDistanceCm : 0;
+                                    setNewTree({
+                                      ...newTree,
+                                      positionX: Math.max(0, Math.round(selectedRef.x + dx)),
+                                      positionY: Math.max(0, Math.round(selectedRef.y + dy)),
+                                    });
+                                  }}
+                                  className="w-full py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium rounded-md transition-colors cursor-pointer"
+                                >
+                                  Appliquer cet entraxe ({formatMetersLabel(relDistanceCm)})
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {prox.nearestTrees[0] && (
+                          <div className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                            prox.nearestTrees[0].isOverlapping
+                              ? 'bg-red-50 border-red-200 text-red-800'
+                              : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                          }`}>
+                            <div>
+                              Plus proche : <strong>{prox.nearestTrees[0].name}</strong> · Entraxe <strong>{formatMetersLabel(prox.nearestTrees[0].centerDist)}</strong>
+                            </div>
+                            <div className="font-semibold">
+                              {prox.nearestTrees[0].isOverlapping
+                                ? `⚠ Chevauchement de couronnes : ${prox.nearestTrees[0].edgeGap} cm`
+                                : `Marge entre couronnes : +${prox.nearestTrees[0].edgeGap} cm`}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                   
                   <div>
                     <label className="block text-sm font-medium text-stone-700 mb-1">Espèce (du catalogue) *</label>
@@ -2770,6 +5058,82 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           />
                         </div>
                       </div>
+
+                      {editTreeData.positionX !== undefined && (() => {
+                        const posX = Number(editTreeData.positionX) || 0;
+                        const posY = Number(editTreeData.positionY) || 0;
+                        const bounds = getTerrainBoundsAtPoint(posX, posY);
+                        const distG = Math.round(posX - bounds.minX);
+                        const distH = Math.round(posY - bounds.minY);
+                        const radius = getTreeRadiusCm(editTreeData, encyclopedia);
+                        const prox = computeProximityAnalysis(posX, posY, radius, placedTrees, structuresInCurrentTerrain, encyclopedia, editingTreeId || selectedTreeId || undefined);
+
+                        return (
+                          <div className="bg-stone-50 p-3 rounded-xl border border-stone-200 space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-stone-700 flex items-center gap-1.5">
+                                <Ruler className="w-3.5 h-3.5 text-emerald-600" />
+                                Coordonnées exactes (cm)
+                              </span>
+                              {editTreeData.isLocked ? (
+                                <span className="text-[10px] text-amber-700 font-medium">Arbre figé</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => openSurveyForTarget({ kind: 'editTree' })}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                                >
+                                  <Compass className="w-3 h-3" />
+                                  <span>Recaler par cotes</span>
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] text-stone-500 mb-0.5">Bord gauche / X (cm)</label>
+                                <input
+                                  type="number"
+                                  disabled={Boolean(editTreeData.isLocked)}
+                                  value={distG}
+                                  onChange={e => {
+                                    const val = Number(e.target.value);
+                                    if (Number.isFinite(val)) {
+                                      setEditTreeData({ ...editTreeData, positionX: Math.round(bounds.minX + val) });
+                                    }
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-mono disabled:bg-stone-100"
+                                />
+                                <span className="text-[10px] text-stone-400">{(distG / 100).toFixed(2).replace('.', ',')} m</span>
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-stone-500 mb-0.5">Bord haut / Y (cm)</label>
+                                <input
+                                  type="number"
+                                  disabled={Boolean(editTreeData.isLocked)}
+                                  value={distH}
+                                  onChange={e => {
+                                    const val = Number(e.target.value);
+                                    if (Number.isFinite(val)) {
+                                      setEditTreeData({ ...editTreeData, positionY: Math.round(bounds.minY + val) });
+                                    }
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-mono disabled:bg-stone-100"
+                                />
+                                <span className="text-[10px] text-stone-400">{(distH / 100).toFixed(2).replace('.', ',')} m</span>
+                              </div>
+                            </div>
+                            {prox.nearestTrees[0] && (
+                              <div className={`text-[11px] px-2 py-1 rounded border ${
+                                prox.nearestTrees[0].isOverlapping
+                                  ? 'bg-red-50 border-red-200 text-red-800'
+                                  : 'bg-white border-stone-200 text-stone-700'
+                              }`}>
+                                Plus proche : <strong>{prox.nearestTrees[0].name}</strong> · Entraxe {formatMetersLabel(prox.nearestTrees[0].centerDist)} ({prox.nearestTrees[0].isOverlapping ? `chevauchement ${prox.nearestTrees[0].edgeGap} cm` : `+${prox.nearestTrees[0].edgeGap} cm`})
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       <div>
                         <label className="block text-xs font-medium text-stone-600 mb-1">Commentaires</label>
@@ -3263,14 +5627,108 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </span>
                           </div>
                         )}
-                        {selectedTreeDetails.positionX !== undefined && (
-                          <div className="flex justify-between py-2 border-b border-stone-100">
-                            <span className="text-stone-500">Position</span>
-                            <span className="font-medium text-stone-900">
-                              {selectedTreeDetails.positionX}cm, {selectedTreeDetails.positionY}cm
-                            </span>
-                          </div>
-                        )}
+                        {selectedTreeDetails.positionX !== undefined && (() => {
+                          const posX = Number(selectedTreeDetails.positionX) || 0;
+                          const posY = Number(selectedTreeDetails.positionY) || 0;
+                          const radius = getTreeRadiusCm(selectedTreeDetails, encyclopedia);
+                          const survey = computeTreeFullSurvey(
+                            posX,
+                            posY,
+                            radius,
+                            terrainGeometry,
+                            placedTrees,
+                            structuresInCurrentTerrain,
+                            encyclopedia,
+                            selectedTreeDetails.id
+                          );
+                          return (
+                            <div className="bg-stone-50/90 rounded-xl border border-stone-200/80 p-3 space-y-2.5 text-xs">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="font-semibold text-stone-800 flex items-center gap-1.5">
+                                  <Ruler className="w-3.5 h-3.5 text-emerald-600" />
+                                  Relevé des cotes actuelles
+                                </span>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowSelectedCotes((v) => !v)}
+                                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                                      showSelectedCotes
+                                        ? 'bg-teal-50 border-teal-300 text-teal-800'
+                                        : 'bg-white border-stone-200 text-stone-500 hover:bg-stone-100'
+                                    }`}
+                                    title="Afficher ou masquer les flèches de cotes sur le plan"
+                                  >
+                                    {showSelectedCotes ? 'Flèches : ON' : 'Flèches : OFF'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(selectedTreeDetails.isLocked)}
+                                    onClick={() =>
+                                      openSurveyForTarget({
+                                        kind: 'selectedTree',
+                                        treeId: selectedTreeDetails.id,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-stone-300 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+                                    title={
+                                      selectedTreeDetails.isLocked
+                                        ? "Déverrouillez l'arbre pour le recaler"
+                                        : 'Vérifier ou recalculer sa position à partir de nouvelles cotes'
+                                    }
+                                  >
+                                    <Compass className="w-3 h-3" />
+                                    <span>Vérifier / Recaler</span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono bg-white rounded-lg p-2 border border-stone-200/70">
+                                <div>G : <strong>{formatMetersLabel(survey.borders.left)}</strong></div>
+                                <div>D : <strong>{formatMetersLabel(survey.borders.right)}</strong></div>
+                                <div>H : <strong>{formatMetersLabel(survey.borders.top)}</strong></div>
+                                <div>B : <strong>{formatMetersLabel(survey.borders.bottom)}</strong></div>
+                              </div>
+
+                              {survey.structures.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="text-[10px] font-bold uppercase tracking-wider text-sky-800">
+                                    Éléments fixes proches
+                                  </div>
+                                  {survey.structures.map((st) => (
+                                    <div key={st.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="text-stone-700 truncate">{st.name}</span>
+                                      <span className="font-mono font-medium text-sky-800 shrink-0">
+                                        {st.isLandmark
+                                          ? `${formatMetersLabel(st.centerDistCm)}`
+                                          : `bord ${formatMetersLabel(st.edgeDistCm)}`}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {survey.trees.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">
+                                    Arbres voisins (entraxe)
+                                  </div>
+                                  {survey.trees.map((tr) => (
+                                    <div key={tr.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="text-stone-700 truncate">{tr.name}</span>
+                                      <span className="font-mono shrink-0">
+                                        <strong>{formatMetersLabel(tr.centerDistCm)}</strong>{' '}
+                                        <span className={tr.isOverlapping ? 'text-red-600 font-semibold' : 'text-emerald-700'}>
+                                          ({tr.isOverlapping ? `${tr.edgeGapCm}cm` : `+${tr.edgeGapCm}cm`})
+                                        </span>
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                         {selectedTreeDetails.comments && (
                           <div className="py-2">
                             <span className="text-stone-500 block mb-1">Commentaires</span>
@@ -3587,6 +6045,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   )}
                 </div>
               </div>
+            )}
+              </>
             )}
           </div>
         </div>
@@ -4238,6 +6698,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           />
         );
       })()}
+      <OrchardFieldPrintSheet
+        isOpen={showFieldPrintSheet}
+        onClose={() => setShowFieldPrintSheet(false)}
+        terrainName={selectedTerrain?.value || 'Terrain'}
+        terrainGeometry={terrainGeometry}
+        placedTrees={placedTrees}
+        structures={structuresInCurrentTerrain}
+        encyclopedia={encyclopedia || []}
+        toPlaceItems={fieldToPlaceItems}
+      />
     </div>
   );
 }

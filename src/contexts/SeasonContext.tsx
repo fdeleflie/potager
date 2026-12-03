@@ -228,26 +228,26 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
       return true;
     }
 
-    // If multiple seasons exist, check the date of the item to see if it matches the current season's years
+    // Order seasons chronologically (oldest first) so legacy items stay in their original season
+    // and never leak into newly created seasons that share a calendar year (e.g., 2025/2026 vs 2026/2027).
+    const chronologicalSeasons = [...seasons].sort(
+      (a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime()
+    );
+
     const itemDateStr = item.dateSown || item.dateTransplanted || item.datePlanted || item.date || item.createdAt;
     if (itemDateStr) {
       const yearMatch = String(itemDateStr).match(/\d{4}/);
       if (yearMatch) {
         const itemYear = yearMatch[0];
-        // If current season's name includes this year (e.g. "Saison 2025/2026" contains "2025" and "2026")
-        if (currentSeason && currentSeason.name.includes(itemYear)) {
-          return true;
-        }
-        // If another existing season explicitly matches this year, it belongs to that other season
-        const matchingOtherSeason = seasons.find(s => s.id !== currentSeasonId && s.name.includes(itemYear));
-        if (matchingOtherSeason) {
-          return false;
+        const earliestMatchingSeason = chronologicalSeasons.find(s => s.name.includes(itemYear));
+        if (earliestMatchingSeason) {
+          return earliestMatchingSeason.id === currentSeasonId;
         }
       }
     }
 
-    // Fallback: If no dates or unresolved, associate with the canonical/latest season
-    if (currentSeason && seasons.length > 0 && currentSeason.id === seasons[0].id) {
+    // Fallback: If no dates or unresolved, associate with the oldest/original season
+    if (currentSeason && chronologicalSeasons.length > 0 && currentSeason.id === chronologicalSeasons[0].id) {
       return true;
     }
 
