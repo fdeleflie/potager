@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, Save, Camera, Trash2, CalendarClock, Sparkles, CheckCircle2, CalendarRange, Star, HelpCircle } from 'lucide-react';
 import { PerpetualTask } from '../db';
-import { compressImage } from '../utils/image';
+import { compressImage } from '../utils/common';
 import { fb, useFirebaseData } from '../hooks/useFirebaseData';
 import { ConfirmModal } from './Modals';
 

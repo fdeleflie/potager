@@ -5,20 +5,20 @@ import { useFirebaseData, fb, syncPriorityCollections } from '../hooks/useFireba
 import { v4 as uuidv4 } from 'uuid';
 import { BookOpen, Plus, Save, Trash2, Search, Filter, Edit, X, Camera, CheckCircle2, XCircle, CalendarClock, CalendarPlus, Printer, RotateCcw, Calendar, AlignJustify, Table, CalendarDays, ExternalLink, Sparkles, RefreshCw, Zap, Copy, AlertTriangle, Eye, Tag, Settings, Thermometer, CloudRain, Droplets, Scissors, ArrowUpDown, History, ChevronDown, SlidersHorizontal, Wrench, Home, Check } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
-import { JournalPrintModal } from '../components/JournalPrintModal';
-import { compressImage } from '../utils/image';
+import { JournalPrintModal } from '../components/JournalModals';
+import { compressImage } from '../utils/common';
 import { shouldPublishNoteToJournal, getSortedUpdates, getNoteLatestDate, formatDateShortFR, parseSafeDate, toDateKey, matchesSingleDateFilter, matchesDateSearchQuery } from '../utils/notes';
 import { PerpetualTask, ConfigItem, EncyclopediaEntry } from '../db';
 import { PerpetualTaskModal, MONTH_NAMES, PERIOD_LABELS } from '../components/PerpetualTaskModal';
-import { JournalTableView } from '../components/JournalTableView';
-import { JournalCalendarView } from '../components/JournalCalendarView';
-import { JournalEditModal } from '../components/JournalEditModal';
+import { JournalTableView } from '../components/JournalViews';
+import { JournalCalendarView } from '../components/JournalViews';
+import { JournalEditModal } from '../components/JournalModals';
 import { NoteFollowUpModal } from '../components/NoteFollowUpModal';
-import { JournalDuplicatesModal, DuplicateGroup } from '../components/JournalDuplicatesModal';
-import { JournalRetrospective } from '../components/JournalRetrospective';
+import { JournalDuplicatesModal, DuplicateGroup } from '../components/JournalModals';
+import { JournalRetrospective } from '../components/JournalViews';
 import { WeatherReadingModal } from '../components/WeatherReadingModal';
 import { MultiplicationGuideModal } from '../components/MultiplicationGuideModal';
-import { JournalIntegrationModal } from '../components/JournalIntegrationModal';
+import { JournalIntegrationModal } from '../components/JournalModals';
 import { VoiceDictationControl } from '../components/VoiceDictationControl';
 import { matchUserPlantsWithMultiplications } from '../utils/multiplicationMatcher';
 import { 

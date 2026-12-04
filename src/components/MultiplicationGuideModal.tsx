@@ -37,7 +37,7 @@ import {
 } from '../data/multiplicationData';
 import { v4 as uuidv4 } from 'uuid';
 import { JOURNAL_MONTHS } from '../views/Journal';
-import { MultiplicationMethodDetailModal } from './MultiplicationMethodDetailModal';
+import { MultiplicationMethodDetailModal } from './MultiplicationModals';
 
 interface Props {
   isOpen: boolean;

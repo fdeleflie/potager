@@ -5,9 +5,9 @@ import {
   Info, PenLine
 } from 'lucide-react';
 import { Tree } from '../db';
-import { printElement } from '../utils/print';
+import { printElement } from '../utils/common';
 import { formatHarvestPeriodSummary } from '../views/HarvestCalendar';
-import { cleanDisplayName, isTechnicalId } from '../utils/varietyNormalizer';
+import { cleanDisplayName, isTechnicalId } from '../utils/varietyUtils';
 
 export interface HarvestVarietyGroupItem {
   key: string;

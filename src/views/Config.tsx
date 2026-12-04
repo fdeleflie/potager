@@ -5,7 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Settings, Plus, Trash2, Edit2, Palette, XCircle, CheckCircle2, Trees, BookOpen, Info, Activity, Calendar, RefreshCw, Sparkles, AlertCircle, AlertTriangle, Zap, ShieldCheck, Database, HardDrive, CheckCircle, ExternalLink, ArrowRight, Check, X, CheckSquare, Square, MapPin } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
 import { ICON_LIST, ICON_MAP, GARDEN_EMOJIS, GARDEN_EMOJI_CATEGORIES } from '../constants';
-import { getDistinctColor } from '../utils/colors';
+import { getDistinctColor } from '../utils/common';
 import { PLANT_CATALOG } from '../catalog';
 import { WeatherSettings } from './WeatherSettings';
 import { useSeason } from '../contexts/SeasonContext';
@@ -19,7 +19,7 @@ import {
   isCategoryEnabledForOrchardPlan
 } from '../utils/categories';
 import { DEFAULT_WEATHER_INDICATORS, PRESET_WEATHER_COLOR_PALETTES } from '../utils/weatherIndicators';
-import { getDistinctRootstocks, ensureRootstocksInitialized } from '../utils/varietyPlantings';
+import { getDistinctRootstocks, ensureRootstocksInitialized } from '../utils/varietyUtils';
 import { NewSeasonModal } from '../components/NewSeasonModal';
 
 export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) => void; initialTab?: string }) {

@@ -10,9 +10,9 @@ import {
 } from 'recharts';
 import { differenceInDays, parseISO } from 'date-fns';
 
-import { printElement } from '../utils/print';
+import { printElement } from '../utils/common';
 
-import { stringToColor } from '../utils/colors';
+import { stringToColor } from '../utils/common';
 import { ICON_MAP, GARDEN_EMOJIS, isEmoji } from '../constants';
 import { checkWeatherAlerts, WeatherAlert } from '../services/weatherService';
 import { getPerpetualTaskMonths } from '../components/PerpetualTaskModal';

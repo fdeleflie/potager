@@ -1,5 +1,5 @@
 import { getReferenceHarvestAndStorage, resolveVarietyHarvestAndStorage } from './harvestStorageData';
-import { areVarietiesEquivalent, normalizeSpeciesName } from './varietyNormalizer';
+import { areVarietiesEquivalent, normalizeSpeciesName } from './varietyUtils';
 
 export interface VarietyAttributeField {
   id: string;

@@ -1,32 +1,13 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { 
-  CalendarClock, Plus, Search, Filter, Trash2, Edit, Check, AlertCircle, Sparkles, 
-  ArrowRight, CalendarPlus, CheckCircle2, ChevronRight, Image as ImageIcon, X,
-  LayoutGrid, ListChecks, CalendarRange, Star, RefreshCw, Scissors, BookOpen,
-  ChevronDown, ChevronUp, Clock
-} from 'lucide-react';
+import { CalendarClock, Plus, Search, Filter, Trash2, Edit, Check, AlertCircle, Sparkles, ArrowRight, CalendarPlus, CheckCircle2, ChevronRight, Image as ImageIcon, X, LayoutGrid, ListChecks, CalendarRange, Star, RefreshCw, Scissors, BookOpen, ChevronDown, ChevronUp, Clock, Calendar, Leaf, Layers } from 'lucide-react';
 import { PerpetualTask, Task, Seedling, Tree, EncyclopediaEntry, JournalEntry, ConfigItem } from '../db';
 import { fb, useFirebaseData, syncPriorityCollections } from '../hooks/useFirebaseData';
-import { 
-  MONTH_NAMES, 
-  PERIOD_LABELS, 
-  PERIOD_SHORT_LABELS,
-  usePerpetualCategories, 
-  CATEGORY_CONFIG,
-  getPerpetualTaskMonths,
-  formatPerpetualPeriod
-} from './PerpetualTaskModal';
+import { MONTH_NAMES, PERIOD_LABELS, PERIOD_SHORT_LABELS, usePerpetualCategories, CATEGORY_CONFIG, getPerpetualTaskMonths, formatPerpetualPeriod } from './PerpetualTaskModal';
 import { ConfirmModal, AlertModal } from './Modals';
-import { PerpetualActionsView } from './PerpetualActionsView';
-import { PerpetualTimelineView } from './PerpetualTimelineView';
-import { AddMultiplicationModal } from './AddMultiplicationModal';
-import { BotanicalLibraryModal } from './BotanicalLibraryModal';
+import { AddMultiplicationModal } from './MultiplicationModals';
+import { BotanicalLibraryModal } from './MultiplicationModals';
 import { MultiplicationRule } from '../data/multiplicationData';
-import { 
-  matchUserPlantsWithMultiplications, 
-  detectMisclassifiedMultiplicationTasks,
-  EnrichedMultiplicationItem 
-} from '../utils/multiplicationMatcher';
+import { matchUserPlantsWithMultiplications, detectMisclassifiedMultiplicationTasks, EnrichedMultiplicationItem } from '../utils/multiplicationMatcher';
 
 interface PerpetualPlanningTabProps {
   currentYear: number;
@@ -1115,6 +1096,1022 @@ export function PerpetualPlanningTab({
           existingSeedlings={rawSeedlings || []}
         />
       )}
+    </div>
+  );
+}
+
+interface PerpetualActionsViewProps {
+  tasks: PerpetualTask[];
+  categories: Record<string, { label: string; icon: string; badgeClass: string }>;
+  currentMonthIndex: number;
+  currentYear: number;
+  onEditTask: (task: PerpetualTask) => void;
+  onDeleteTask: (task: PerpetualTask) => void;
+  onScheduleAsTask: (task: PerpetualTask, targetMonth?: number) => void;
+  onZoomPhoto: (url: string) => void;
+  onNewTask: () => void;
+}
+
+export function PerpetualActionsView({
+  tasks,
+  categories,
+  currentMonthIndex,
+  currentYear,
+  onEditTask,
+  onDeleteTask,
+  onScheduleAsTask,
+  onZoomPhoto,
+  onNewTask
+}: PerpetualActionsViewProps) {
+  const [timingFilter, setTimingFilter] = useState<'all' | 'current_month' | 'next_month'>('all');
+  const [expandedDescriptions, setExpandedDescriptions] = useState<Record<string, boolean>>({});
+
+  const today = new Date();
+  const currentDay = today.getDate();
+  const currentPeriod = currentDay <= 10 ? 'debut' : currentDay <= 20 ? 'mi' : 'fin';
+  const nextMonthIndex = (currentMonthIndex % 12) + 1;
+
+  // Counts for timing filters
+  const currentMonthTasksCount = useMemo(() => {
+    return tasks.filter(t => getPerpetualTaskMonths(t).includes(currentMonthIndex)).length;
+  }, [tasks, currentMonthIndex]);
+
+  const nextMonthTasksCount = useMemo(() => {
+    return tasks.filter(t => getPerpetualTaskMonths(t).includes(nextMonthIndex)).length;
+  }, [tasks, nextMonthIndex]);
+
+  // Group filtered actions by month for visual rhythm
+  const groupedByMonth = useMemo(() => {
+    const map = new Map<number, PerpetualTask[]>();
+    const periodOrder: Record<string, number> = { debut: 1, mi: 2, fin: 3, mois_entier: 4 };
+
+    tasks.forEach(task => {
+      const covered = getPerpetualTaskMonths(task);
+      covered.forEach(m => {
+        if (timingFilter === 'current_month' && m !== currentMonthIndex) return;
+        if (timingFilter === 'next_month' && m !== nextMonthIndex) return;
+
+        if (!map.has(m)) {
+          map.set(m, []);
+        }
+        map.get(m)!.push(task);
+      });
+    });
+
+    const sortedMap = new Map<number, PerpetualTask[]>(
+      Array.from(map.entries()).sort((a, b) => a[0] - b[0])
+    );
+
+    sortedMap.forEach((tasksInMonth, m) => {
+      tasksInMonth.sort((a, b) => {
+        const aIsOpt = a.optimalMonth === m ? 0 : 1;
+        const bIsOpt = b.optimalMonth === m ? 0 : 1;
+        if (aIsOpt !== bIsOpt) return aIsOpt - bIsOpt;
+
+        const aPeriod = m === a.endMonth && a.endPeriod ? a.endPeriod : a.period;
+        const bPeriod = m === b.endMonth && b.endPeriod ? b.endPeriod : b.period;
+        return (periodOrder[aPeriod] || 99) - (periodOrder[bPeriod] || 99);
+      });
+    });
+
+    return sortedMap;
+  }, [tasks, timingFilter, currentMonthIndex, nextMonthIndex]);
+
+  const totalDisplayedCount = useMemo(() => {
+    let count = 0;
+    groupedByMonth.forEach(list => { count += list.length; });
+    return count;
+  }, [groupedByMonth]);
+
+  const toggleExpand = (id: string) => {
+    setExpandedDescriptions(prev => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const getPeriodBadge = (period: string) => {
+    switch (period) {
+      case 'debut':
+        return { label: '1er - 10 du mois', badge: 'bg-amber-50 text-amber-700 border-amber-200' };
+      case 'mi':
+        return { label: '11 - 20 du mois', badge: 'bg-blue-50 text-blue-700 border-blue-200' };
+      case 'fin':
+        return { label: '21 - fin du mois', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
+      default:
+        return { label: 'Tout le mois', badge: 'bg-stone-100 text-stone-700 border-stone-200' };
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Sub-toolbar: Timing Filters & Summary */}
+      <div className="bg-white p-3 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 custom-scrollbar w-full sm:w-auto">
+          <span className="text-[11px] font-medium text-stone-400 mr-1 shrink-0">Focus temporel :</span>
+          
+          <button
+            type="button"
+            onClick={() => setTimingFilter('all')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-xl border transition-all shrink-0 flex items-center gap-1.5 ${
+              timingFilter === 'all'
+                ? 'bg-purple-600 text-white border-purple-600 shadow-2xs font-semibold'
+                : 'bg-stone-50 text-stone-600 border-stone-200 hover:bg-stone-100'
+            }`}
+          >
+            <span>Toutes les actions</span>
+            <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${timingFilter === 'all' ? 'bg-purple-800 text-white' : 'bg-stone-200 text-stone-700'}`}>
+              {tasks.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTimingFilter('current_month')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-xl border transition-all shrink-0 flex items-center gap-1.5 ${
+              timingFilter === 'current_month'
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs font-semibold'
+                : 'bg-emerald-50/70 text-emerald-800 border-emerald-200 hover:bg-emerald-100/70'
+            }`}
+          >
+            <span>⚡ Ce mois-ci ({MONTH_NAMES[currentMonthIndex - 1]})</span>
+            <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${timingFilter === 'current_month' ? 'bg-emerald-800 text-white' : 'bg-emerald-200 text-emerald-900'}`}>
+              {currentMonthTasksCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTimingFilter('next_month')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-xl border transition-all shrink-0 flex items-center gap-1.5 ${
+              timingFilter === 'next_month'
+                ? 'bg-blue-600 text-white border-blue-600 shadow-2xs font-semibold'
+                : 'bg-blue-50/70 text-blue-800 border-blue-200 hover:bg-blue-100/70'
+            }`}
+          >
+            <span>🔜 Mois prochain ({MONTH_NAMES[nextMonthIndex - 1]})</span>
+            <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${timingFilter === 'next_month' ? 'bg-blue-800 text-white' : 'bg-blue-200 text-blue-900'}`}>
+              {nextMonthTasksCount}
+            </span>
+          </button>
+        </div>
+
+        <div className="text-xs text-stone-500 shrink-0 self-end sm:self-center">
+          {totalDisplayedCount} {totalDisplayedCount > 1 ? 'actions affichées' : 'action affichée'}
+        </div>
+      </div>
+
+      {/* Empty State */}
+      {totalDisplayedCount === 0 && (
+        <div className="bg-white rounded-2xl border border-stone-200 p-8 text-center space-y-3 shadow-xs">
+          <div className="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center mx-auto border border-purple-100">
+            <Sparkles className="w-6 h-6" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-stone-800">Aucune action trouvée</h3>
+            <p className="text-xs text-stone-500 mt-1 max-w-sm mx-auto">
+              {timingFilter !== 'all' 
+                ? `Aucun geste perpétuel n'est programmé pour cette période. Vous pouvez en créer un ou afficher toutes les actions.`
+                : `Aucun geste perpétuel ne correspond aux filtres sélectionnés.`}
+            </p>
+          </div>
+          <div className="pt-2 flex items-center justify-center gap-2">
+            {timingFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setTimingFilter('all')}
+                className="px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-medium transition-colors"
+              >
+                Voir toutes les actions
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onNewTask}
+              className="px-3.5 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-medium transition-colors inline-flex items-center gap-1.5 shadow-2xs"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nouveau geste</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Actions List by Month */}
+      {Array.from(groupedByMonth.entries()).map(([monthNum, monthActions]) => {
+        const monthName = MONTH_NAMES[monthNum - 1];
+        const isCurrentMonth = monthNum === currentMonthIndex;
+
+        return (
+          <div 
+            key={monthNum}
+            className={`bg-white rounded-2xl border transition-all overflow-hidden ${
+              isCurrentMonth 
+                ? 'border-emerald-300 ring-2 ring-emerald-100 shadow-md' 
+                : 'border-stone-200/80 shadow-xs'
+            }`}
+          >
+            {/* Month Header Banner */}
+            <div className={`px-4 py-2.5 border-b flex items-center justify-between ${
+              isCurrentMonth ? 'bg-emerald-50/80 border-emerald-100' : 'bg-stone-50/80 border-stone-100'
+            }`}>
+              <div className="flex items-center gap-2">
+                <Calendar className={`w-4 h-4 ${isCurrentMonth ? 'text-emerald-700' : 'text-stone-500'}`} />
+                <h3 className="text-sm font-serif font-bold text-stone-900">
+                  {monthName}
+                </h3>
+                {isCurrentMonth && (
+                  <span className="text-[10px] bg-emerald-600 text-white font-semibold px-2 py-0.5 rounded-full shadow-2xs">
+                    Mois en cours
+                  </span>
+                )}
+              </div>
+
+              <span className="text-xs text-stone-500 font-medium">
+                {monthActions.length} {monthActions.length > 1 ? 'actions à mener' : 'action à mener'}
+              </span>
+            </div>
+
+            {/* Actions Table / List */}
+            <div className="divide-y divide-stone-100">
+              {monthActions.map(task => {
+                const catConfig = categories[task.category] || { label: 'Autre', icon: '📌', badgeClass: 'bg-stone-50 text-stone-700 border-stone-200' };
+                const periodFormatted = formatPerpetualPeriod(task);
+                const isOptimalMonth = task.optimalMonth === monthNum;
+
+                let periodInfo = getPeriodBadge(task.period);
+                if (periodFormatted.isMultiMonth) {
+                  if (monthNum === task.month) {
+                    periodInfo = { label: `Début (${getPeriodBadge(task.period).label})`, badge: getPeriodBadge(task.period).badge };
+                  } else if (monthNum === task.endMonth) {
+                    const endP = task.endPeriod || 'fin';
+                    periodInfo = { label: `Fin (${getPeriodBadge(endP).label})`, badge: getPeriodBadge(endP).badge };
+                  } else {
+                    periodInfo = { label: 'Période active', badge: 'bg-purple-50 text-purple-700 border-purple-200' };
+                  }
+                }
+
+                const isNow = isCurrentMonth && (
+                  !periodFormatted.isMultiMonth
+                    ? (task.period === currentPeriod || task.period === 'mois_entier')
+                    : (monthNum === task.month ? (task.period === currentPeriod || task.period === 'mois_entier') :
+                       monthNum === task.endMonth ? (task.endPeriod === currentPeriod || task.endPeriod === 'mois_entier') : true)
+                );
+                const isExpanded = !!expandedDescriptions[task.id];
+                const hasLongDesc = task.description && task.description.length > 130;
+
+                return (
+                  <div 
+                    key={`${monthNum}-${task.id}`}
+                    className={`p-4 transition-colors hover:bg-stone-50/60 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+                      isOptimalMonth ? 'bg-amber-50/30' : isNow ? 'bg-emerald-50/20' : ''
+                    }`}
+                  >
+                    {/* Left: Timing badge + Action detail */}
+                    <div className="flex-1 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {/* Timing pill */}
+                        <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border ${periodInfo.badge}`}>
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>{periodInfo.label}</span>
+                        </div>
+
+                        {/* Multi-month range pill */}
+                        {periodFormatted.isMultiMonth && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-purple-50 text-purple-800 border border-purple-200">
+                            <CalendarRange className="w-3.5 h-3.5 text-purple-600" />
+                            <span>{periodFormatted.summary}</span>
+                          </div>
+                        )}
+
+                        {/* Optimal period recommendation */}
+                        {isOptimalMonth && (
+                          <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300 ring-1 ring-amber-400/40">
+                            <Star className="w-3.5 h-3.5 text-amber-600 fill-amber-500" />
+                            <span>Moment idéal recommandé !</span>
+                          </div>
+                        )}
+
+                        {/* Category badge */}
+                        <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border ${catConfig.badgeClass}`}>
+                          <span>{catConfig.icon}</span>
+                          <span>{catConfig.label}</span>
+                        </span>
+
+                        {/* Plant badge */}
+                        {task.plant && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                            <Leaf className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>{task.plant}</span>
+                          </span>
+                        )}
+
+                        {/* Current Period Alert badge */}
+                        {isNow && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-600 text-white shadow-2xs animate-pulse">
+                            ⚡ À faire en ce moment !
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Title */}
+                      <div className="pt-0.5">
+                        <h4 className="text-base font-semibold text-stone-900 leading-snug">
+                          {task.title}
+                        </h4>
+                      </div>
+
+                      {/* Description / Instructions */}
+                      {task.description && (
+                        <div className="bg-stone-50 p-3 rounded-xl border border-stone-200/70 text-xs text-stone-700 leading-relaxed max-w-4xl">
+                          <p className={`whitespace-pre-wrap ${!isExpanded && hasLongDesc ? 'line-clamp-2' : ''}`}>
+                            {task.description}
+                          </p>
+                          {hasLongDesc && (
+                            <button
+                              type="button"
+                              onClick={() => toggleExpand(task.id)}
+                              className="mt-1 text-purple-700 hover:text-purple-800 font-semibold inline-flex items-center gap-0.5 text-[11px]"
+                            >
+                              {isExpanded ? (
+                                <>
+                                  <span>Voir moins</span>
+                                  <ChevronUp className="w-3 h-3" />
+                                </>
+                              ) : (
+                                <>
+                                  <span>Lire tout le mémo</span>
+                                  <ChevronDown className="w-3 h-3" />
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Bottom details: Photos & Origin */}
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        {task.photos && task.photos.length > 0 && (
+                          <div className="flex items-center gap-1.5">
+                            {task.photos.map((ph, idx) => (
+                              <img
+                                key={idx}
+                                src={ph}
+                                alt="Observation"
+                                onClick={() => onZoomPhoto(ph)}
+                                className="w-10 h-10 object-cover rounded-lg border border-stone-200 cursor-pointer hover:opacity-85 transition-opacity shadow-2xs"
+                                title="Cliquer pour agrandir la photo"
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                        {task.sourceNoteDate && (
+                          <div className="inline-flex items-center gap-1 text-[11px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>Validé par observation du {new Date(task.sourceNoteDate).toLocaleDateString('fr-FR')}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right: Quick Action Buttons */}
+                    <div className="flex md:flex-col items-center md:items-end justify-between md:justify-center gap-2 pt-2 md:pt-0 border-t md:border-t-0 border-stone-100 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onScheduleAsTask(task, monthNum)}
+                        className="px-3.5 py-2 bg-purple-600 hover:bg-purple-700 active:bg-purple-800 text-white rounded-xl text-xs font-semibold shadow-xs transition-all inline-flex items-center gap-1.5 hover:shadow-sm"
+                        title={`Créer une tâche dans le potager pour ${monthName} ${currentYear}`}
+                      >
+                        <CalendarPlus className="w-4 h-4" />
+                        <span>Planifier ({monthName.slice(0, 4)}.)</span>
+                      </button>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onEditTask(task)}
+                          className="px-2.5 py-1.5 text-xs text-stone-600 hover:text-purple-700 hover:bg-purple-50 rounded-lg transition-colors inline-flex items-center gap-1 border border-stone-200/80 bg-white"
+                          title="Modifier les détails de ce geste"
+                        >
+                          <Edit className="w-3.5 h-3.5" />
+                          <span>Modifier</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onDeleteTask(task)}
+                          className="p-1.5 text-stone-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-stone-200/80 bg-white"
+                          title="Supprimer ce geste"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+interface PerpetualTimelineViewProps {
+  tasks: (PerpetualTask & {
+    instructions?: {
+      harvest?: string;
+      substrate?: string;
+      care?: string;
+      followUp?: string;
+    };
+    rootingTimeWeeks?: number;
+    multiplicationMethod?: string;
+    isCustom?: boolean;
+    journalHistory?: any[];
+    successCount?: number;
+    failureCount?: number;
+  })[];
+  categories: Record<string, { label: string; icon: string; badgeClass: string }>;
+  currentMonthIndex: number;
+  currentYear: number;
+  onEditTask: (task: PerpetualTask) => void;
+  onDeleteTask: (task: PerpetualTask) => void;
+  onScheduleAsTask: (task: PerpetualTask, targetMonth?: number) => void;
+  onNewTask: () => void;
+}
+
+const MONTH_ABBR = [
+  'Jan', 'Fév', 'Mar', 'Avr', 'Mai', 'Juin', 
+  'Juil', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc'
+];
+
+/**
+ * Computes which quinzaines (1.0 = first half of month 1, 1.5 = second half of month 1, etc.)
+ * are active and optimal for a perpetual task.
+ */
+export function getPerpetualTaskQuinzaines(task: PerpetualTask): {
+  activeQuinzaines: Set<number>;
+  optimalQuinzaines: Set<number>;
+} {
+  const active = new Set<number>();
+  const optimal = new Set<number>();
+
+  const startM = Number(task.month) || 1;
+  const startP = task.period || 'mois_entier';
+  const endM = task.endMonth ? Number(task.endMonth) : startM;
+  const endP = task.endPeriod || (task.endMonth ? 'fin' : startP);
+  const coveredMonths = getPerpetualTaskMonths(task);
+
+  coveredMonths.forEach(m => {
+    const q1 = m; // 1ère quinzaine (1-15)
+    const q2 = m + 0.5; // 2ème quinzaine (16-31)
+
+    // Single month task
+    if (startM === endM) {
+      if (startP === 'debut') {
+        active.add(q1);
+      } else if (startP === 'fin') {
+        active.add(q2);
+      } else if (startP === 'mi') {
+        active.add(q1);
+        active.add(q2);
+      } else {
+        // mois_entier
+        active.add(q1);
+        active.add(q2);
+      }
+    } else {
+      // Multi-month task
+      if (m === startM) {
+        if (startP === 'debut' || startP === 'mois_entier') {
+          active.add(q1);
+          active.add(q2);
+        } else if (startP === 'mi') {
+          active.add(q1);
+          active.add(q2);
+        } else if (startP === 'fin') {
+          active.add(q2);
+        }
+      } else if (m === endM) {
+        if (endP === 'debut') {
+          active.add(q1);
+        } else if (endP === 'mi') {
+          active.add(q1);
+        } else {
+          // fin or mois_entier
+          active.add(q1);
+          active.add(q2);
+        }
+      } else {
+        // Intermediate month
+        active.add(q1);
+        active.add(q2);
+      }
+    }
+  });
+
+  // Optimal Period
+  if (task.optimalMonth && task.optimalMonth >= 1 && task.optimalMonth <= 12) {
+    const optM = Number(task.optimalMonth);
+    const optP = task.optimalPeriod || 'mois_entier';
+    const optQ1 = optM;
+    const optQ2 = optM + 0.5;
+
+    if (optP === 'debut') {
+      optimal.add(optQ1);
+      active.add(optQ1);
+    } else if (optP === 'fin') {
+      optimal.add(optQ2);
+      active.add(optQ2);
+    } else {
+      // mi or mois_entier
+      optimal.add(optQ1);
+      optimal.add(optQ2);
+      active.add(optQ1);
+      active.add(optQ2);
+    }
+  }
+
+  return { activeQuinzaines: active, optimalQuinzaines: optimal };
+}
+
+export function PerpetualTimelineView({
+  tasks,
+  categories,
+  currentMonthIndex,
+  currentYear,
+  onEditTask,
+  onDeleteTask,
+  onScheduleAsTask,
+  onNewTask
+}: PerpetualTimelineViewProps) {
+  const [groupByCategory, setGroupByCategory] = useState<boolean>(true);
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [search, setSearch] = useState<string>('');
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+
+  const toggleExpand = (taskId: string) => {
+    setExpandedTaskIds(prev => ({
+      ...prev,
+      [taskId]: !prev[taskId]
+    }));
+  };
+
+  // Filter tasks
+  const filteredTasks = useMemo(() => {
+    return tasks.filter(t => {
+      if (categoryFilter !== 'all' && t.category !== categoryFilter) {
+        return false;
+      }
+      if (search.trim()) {
+        const q = search.toLowerCase().trim();
+        const matchTitle = t.title?.toLowerCase().includes(q);
+        const matchPlant = t.plant?.toLowerCase().includes(q);
+        const matchDesc = t.description?.toLowerCase().includes(q);
+        if (!matchTitle && !matchPlant && !matchDesc) return false;
+      }
+      return true;
+    }).sort((a, b) => {
+      // Sort by start month, then by period
+      const aMonth = Number(a.optimalMonth || a.month);
+      const bMonth = Number(b.optimalMonth || b.month);
+      if (aMonth !== bMonth) return aMonth - bMonth;
+      return (a.title || '').localeCompare(b.title || '');
+    });
+  }, [tasks, categoryFilter, search]);
+
+  // Group by category if requested
+  const groupedTasks = useMemo(() => {
+    if (!groupByCategory) {
+      return [{ categoryKey: 'all', title: 'Tous les gestes', tasks: filteredTasks }];
+    }
+
+    const groups: { categoryKey: string; title: string; icon: string; tasks: typeof tasks }[] = [];
+    const map = new Map<string, typeof tasks>();
+
+    filteredTasks.forEach(t => {
+      const cat = t.category || 'other';
+      if (!map.has(cat)) {
+        map.set(cat, []);
+      }
+      map.get(cat)!.push(t);
+    });
+
+    Object.keys(categories).forEach(catKey => {
+      const catTasks = map.get(catKey);
+      if (catTasks && catTasks.length > 0) {
+        groups.push({
+          categoryKey: catKey,
+          title: categories[catKey]?.label || catKey,
+          icon: categories[catKey]?.icon || '🌱',
+          tasks: catTasks
+        });
+      }
+    });
+
+    // Any remaining categories
+    map.forEach((catTasks, catKey) => {
+      if (!groups.some(g => g.categoryKey === catKey)) {
+        groups.push({
+          categoryKey: catKey,
+          title: categories[catKey]?.label || catKey,
+          icon: categories[catKey]?.icon || '🌱',
+          tasks: catTasks
+        });
+      }
+    });
+
+    return groups;
+  }, [filteredTasks, groupByCategory, categories]);
+
+  // Render the interactive 12-month Quinzaine Timeline for a task
+  const renderTaskTimeline = (task: PerpetualTask) => {
+    const { activeQuinzaines, optimalQuinzaines } = getPerpetualTaskQuinzaines(task);
+    const cat = categories[task.category] || { icon: '🌱', label: task.category };
+
+    return (
+      <div className="flex-1 flex h-8 bg-stone-100/70 rounded-xl p-0.5 border border-stone-200/60 overflow-hidden shadow-2xs">
+        {MONTH_NAMES.map((monthName, mIdx) => {
+          const mNum = mIdx + 1; // 1 to 12
+          const q1 = mNum; // 1ère quinzaine (1-15)
+          const q2 = mNum + 0.5; // 2ème quinzaine (16-31)
+
+          const isQ1Active = activeQuinzaines.has(q1);
+          const isQ2Active = activeQuinzaines.has(q2);
+          const isQ1Optimal = optimalQuinzaines.has(q1);
+          const isQ2Optimal = optimalQuinzaines.has(q2);
+          const isCurrentMonth = mNum === currentMonthIndex;
+
+          return (
+            <div 
+              key={mIdx} 
+              className={`flex-1 flex border-r border-stone-200/50 last:border-r-0 relative group/month ${
+                isCurrentMonth ? 'bg-purple-50/30' : ''
+              }`}
+            >
+              {/* 1ère Quinzaine (1-15) */}
+              <div
+                title={`${monthName} (1-15 ${MONTH_ABBR[mIdx]}) : ${
+                  isQ1Optimal ? '⭐ Moment idéal' : isQ1Active ? 'Période recommandée' : 'Hors période'
+                }`}
+                onClick={() => onEditTask(task)}
+                className={`flex-1 h-full transition-all duration-150 relative flex items-center justify-center cursor-pointer border-r border-stone-200/30 ${
+                  isQ1Optimal
+                    ? 'bg-amber-400 hover:bg-amber-500 text-amber-950 font-bold shadow-2xs'
+                    : isQ1Active
+                      ? 'bg-purple-600 hover:bg-purple-700 text-white font-medium'
+                      : 'hover:bg-purple-100/40 text-transparent hover:text-stone-300'
+                }`}
+              >
+                {isQ1Optimal ? (
+                  <Star className="w-2.5 h-2.5 fill-amber-950 text-amber-950" />
+                ) : (
+                  <span className="text-[9px] select-none opacity-0 group-hover/month:opacity-80 transition-opacity">1</span>
+                )}
+              </div>
+
+              {/* 2ème Quinzaine (16-31) */}
+              <div
+                title={`${monthName} (16-31 ${MONTH_ABBR[mIdx]}) : ${
+                  isQ2Optimal ? '⭐ Moment idéal' : isQ2Active ? 'Période recommandée' : 'Hors période'
+                }`}
+                onClick={() => onEditTask(task)}
+                className={`flex-1 h-full transition-all duration-150 relative flex items-center justify-center cursor-pointer ${
+                  isQ2Optimal
+                    ? 'bg-amber-400 hover:bg-amber-500 text-amber-950 font-bold shadow-2xs'
+                    : isQ2Active
+                      ? 'bg-purple-600 hover:bg-purple-700 text-white font-medium'
+                      : 'hover:bg-purple-100/40 text-transparent hover:text-stone-300'
+                }`}
+              >
+                {isQ2Optimal ? (
+                  <Star className="w-2.5 h-2.5 fill-amber-950 text-amber-950" />
+                ) : (
+                  <span className="text-[9px] select-none opacity-0 group-hover/month:opacity-80 transition-opacity">2</span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4 animate-fade-in">
+      {/* Legend & Controls Bar */}
+      <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-stone-200/70 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-3 flex-wrap">
+          {/* Legend */}
+          <div className="flex items-center gap-3 bg-stone-50 px-3 py-1.5 rounded-xl border border-stone-200/60 font-medium text-stone-700">
+            <div className="flex items-center gap-1.5">
+              <span className="w-3.5 h-3.5 rounded bg-purple-600 inline-block shadow-2xs"></span>
+              <span>Période recommandée</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-3.5 h-3.5 rounded bg-amber-400 inline-flex items-center justify-center shadow-2xs">
+                <Star className="w-2.5 h-2.5 fill-amber-950 text-amber-950" />
+              </span>
+              <span className="font-semibold text-amber-900">Moment idéal (⭐)</span>
+            </div>
+            <div className="flex items-center gap-1 text-stone-400 hidden sm:flex">
+              <span className="font-mono text-[10px]">1 = 1-15 / 2 = 16-31</span>
+            </div>
+          </div>
+
+          {/* Grouping Toggle */}
+          <button
+            type="button"
+            onClick={() => setGroupByCategory(!groupByCategory)}
+            className={`px-3 py-1.5 rounded-xl border font-semibold transition flex items-center gap-1.5 cursor-pointer ${
+              groupByCategory
+                ? 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
+                : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-50'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-purple-600" />
+            <span>{groupByCategory ? 'Groupé par catégorie' : 'Vue liste continue'}</span>
+          </button>
+        </div>
+
+        {/* Quick filter by category */}
+        <div className="flex items-center gap-2">
+          <select
+            value={categoryFilter}
+            onChange={e => setCategoryFilter(e.target.value)}
+            className="px-2.5 py-1.5 rounded-xl border border-stone-200 bg-stone-50 font-medium text-stone-700 outline-none text-xs"
+          >
+            <option value="all">Toutes catégories ({tasks.length})</option>
+            {Object.entries(categories).map(([key, cfg]) => (
+              <option key={key} value={key}>{cfg.icon} {cfg.label}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Main Gantt Timeline Matrix (Matching HarvestCalendar view) */}
+      <div className="bg-white rounded-2xl shadow-sm border border-stone-200/80 overflow-hidden flex flex-col">
+        <div className="overflow-auto max-h-[calc(100vh-230px)] min-h-[420px] scroll-smooth custom-scrollbar">
+          <div className="min-w-[920px] px-4 sm:px-6 pb-6">
+            {/* Sticky Header with 12 Months & 24 Quinzaines Subdivisions */}
+            <div className="sticky top-0 z-30 bg-white/95 backdrop-blur-md pt-4 pb-3 mb-2 border-b border-stone-200 px-2 flex items-end gap-3 shadow-[0_2px_8px_-2px_rgba(0,0,0,0.06)]">
+              {/* Left Column Header */}
+              <div className="w-64 pr-2 flex items-center justify-between">
+                <span className="text-xs font-bold text-stone-700 uppercase tracking-wider">
+                  Action & Végétal
+                </span>
+                <span className="text-[10px] text-purple-700 font-semibold bg-purple-50 px-2 py-0.5 rounded-full border border-purple-200/60">
+                  {filteredTasks.length} action{filteredTasks.length > 1 ? 's' : ''}
+                </span>
+              </div>
+
+              {/* 12 Months with 24 Quinzaines Header */}
+              <div className="flex-1 flex gap-0.5">
+                {MONTH_ABBR.map((m, idx) => {
+                  const mNum = idx + 1;
+                  const isCurrent = mNum === currentMonthIndex;
+                  return (
+                    <div 
+                      key={idx} 
+                      className={`flex-1 flex flex-col items-center py-0.5 rounded-lg transition-colors ${
+                        isCurrent ? 'bg-purple-100/80 ring-1 ring-purple-300' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 mb-1">
+                        <span className={`text-xs font-bold uppercase tracking-wider ${
+                          isCurrent ? 'text-purple-950 font-extrabold' : 'text-stone-800'
+                        }`}>
+                          {m}
+                        </span>
+                        {isCurrent && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-purple-600 animate-pulse"></span>
+                        )}
+                      </div>
+                      <div className="w-full flex text-[9px] font-mono text-stone-500 border-t border-stone-200/80 pt-0.5">
+                        <span className="flex-1 text-center font-medium">1-15</span>
+                        <span className="flex-1 text-center font-medium">16-31</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Right actions spacer */}
+              <div className="w-24 shrink-0 text-right pr-2">
+                <span className="text-[10px] text-stone-400 font-semibold uppercase">Planifier</span>
+              </div>
+            </div>
+
+            {/* Matrix Body: Rows of Perpetual Tasks */}
+            {filteredTasks.length === 0 ? (
+              <div className="text-center py-16 text-stone-400 space-y-2">
+                <CalendarRange className="w-10 h-10 mx-auto text-stone-300" />
+                <p className="font-medium text-stone-600">Aucun geste perpétuel ne correspond à ce filtre.</p>
+                <button
+                  type="button"
+                  onClick={onNewTask}
+                  className="px-3.5 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  Ajouter un geste perpétuel
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {groupedTasks.map(group => (
+                  <div key={group.categoryKey} className="space-y-1">
+                    {/* Category Group Header if grouped */}
+                    {groupByCategory && group.categoryKey !== 'all' && (
+                      <div className="flex items-center gap-2 pt-2.5 pb-1 px-2 border-b border-stone-100 text-xs font-bold text-stone-700">
+                        <span className="text-sm">{(group as any).icon}</span>
+                        <span>{group.title}</span>
+                        <span className="text-[10px] font-normal text-stone-400">({group.tasks.length})</span>
+                      </div>
+                    )}
+
+                    <div className="divide-y divide-stone-100">
+                      {group.tasks.map(task => {
+                        const cat = categories[task.category] || { icon: '🌱', label: task.category };
+                        const periodInfo = formatPerpetualPeriod(task);
+                        const isExpanded = !!expandedTaskIds[task.id];
+                        const hasTechSteps = !!task.instructions;
+
+                        return (
+                          <div key={task.id} className="transition-colors group hover:bg-stone-50/70 rounded-xl">
+                            <div className="flex items-center py-2.5 px-2 gap-3">
+                              {/* Left Column: Task Info */}
+                              <div 
+                                className="w-64 pr-2 cursor-pointer"
+                                onClick={() => toggleExpand(task.id)}
+                              >
+                                <div className="flex items-center gap-2">
+                                  <div className="w-7 h-7 rounded-lg bg-purple-100 text-purple-800 flex items-center justify-center shrink-0 shadow-2xs font-semibold text-xs">
+                                    {cat.icon || '🌱'}
+                                  </div>
+                                  <div className="truncate flex-1">
+                                    <div className="font-semibold text-stone-900 text-xs truncate group-hover:text-purple-700 transition-colors flex items-center gap-1.5">
+                                      <span className="truncate">{task.title}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 text-[11px] text-stone-500 mt-0.5 truncate">
+                                      {task.plant && (
+                                        <span className="font-medium text-stone-700 truncate">
+                                          {task.plant}
+                                        </span>
+                                      )}
+                                      {task.plant && <span className="text-stone-300">•</span>}
+                                      <span className="text-[10px] text-stone-400 truncate" title={periodInfo.summary}>
+                                        {periodInfo.summary}
+                                      </span>
+                                    </div>
+                                    {periodInfo.optimalText && (
+                                      <div className="flex items-center gap-1 text-[10px] text-amber-700 font-semibold mt-0.5">
+                                        <Star className="w-2.5 h-2.5 fill-amber-500 text-amber-500 shrink-0" />
+                                        <span className="truncate">Idéal : {periodInfo.optimalText}</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Center Column: 12-Month Gantt Quinzaine Timeline */}
+                              {renderTaskTimeline(task)}
+
+                              {/* Right Column: Actions (Schedule in Tasks, Details, Edit, Delete) */}
+                              <div className="w-24 shrink-0 flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onScheduleAsTask(task);
+                                  }}
+                                  className="p-1.5 text-stone-500 hover:text-purple-700 hover:bg-purple-100/70 rounded-lg transition-colors cursor-pointer"
+                                  title="Planifier cette action dans vos tâches pour cette année"
+                                >
+                                  <CalendarPlus className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleExpand(task.id)}
+                                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                                    isExpanded ? 'bg-purple-100 text-purple-700 font-bold' : 'text-stone-400 hover:text-stone-700 hover:bg-stone-100'
+                                  }`}
+                                  title={isExpanded ? 'Masquer les détails' : 'Afficher les consignes & détails'}
+                                >
+                                  {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditTask(task);
+                                  }}
+                                  className="p-1.5 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg transition-colors cursor-pointer"
+                                  title="Modifier ce geste"
+                                >
+                                  <Edit className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onDeleteTask(task);
+                                  }}
+                                  className="p-1.5 text-stone-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer opacity-0 group-hover:opacity-100"
+                                  title="Supprimer ce geste"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Inline Expandable Details Box */}
+                            {isExpanded && (
+                              <div className="mx-2 mb-3 p-3.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-3 text-xs animate-fade-in">
+                                {task.description && (
+                                  <p className="text-stone-700 leading-relaxed whitespace-pre-wrap">
+                                    {task.description}
+                                  </p>
+                                )}
+
+                                {/* Technical multiplication steps */}
+                                {hasTechSteps && task.instructions && (
+                                  <div className="space-y-2 pt-1 border-t border-stone-200/60">
+                                    <div className="flex items-center justify-between text-[11px] font-bold text-stone-800">
+                                      <span className="flex items-center gap-1.5">
+                                        <Scissors className="w-3.5 h-3.5 text-teal-600" />
+                                        <span>Guide pas-à-pas de multiplication :</span>
+                                      </span>
+                                      {task.rootingTimeWeeks && (
+                                        <span className="text-stone-500 font-normal flex items-center gap-1">
+                                          <Clock className="w-3 h-3 text-stone-400" />
+                                          <span>Enracinement : ~{task.rootingTimeWeeks} semaines</span>
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                                      {task.instructions.harvest && (
+                                        <div className="p-2 bg-white rounded-lg border border-stone-200/70">
+                                          <strong className="text-stone-800 block mb-0.5">1. Prélèvement :</strong>
+                                          <p className="text-stone-600 leading-relaxed">{task.instructions.harvest}</p>
+                                        </div>
+                                      )}
+                                      {task.instructions.substrate && (
+                                        <div className="p-2 bg-white rounded-lg border border-stone-200/70">
+                                          <strong className="text-stone-800 block mb-0.5">2. Substrat & Godet :</strong>
+                                          <p className="text-stone-600 leading-relaxed">{task.instructions.substrate}</p>
+                                        </div>
+                                      )}
+                                      {task.instructions.care && (
+                                        <div className="p-2 bg-white rounded-lg border border-stone-200/70">
+                                          <strong className="text-stone-800 block mb-0.5">3. Soins & Humidité :</strong>
+                                          <p className="text-stone-600 leading-relaxed">{task.instructions.care}</p>
+                                        </div>
+                                      )}
+                                      {task.instructions.followUp && (
+                                        <div className="p-2 bg-white rounded-lg border border-stone-200/70">
+                                          <strong className="text-stone-800 block mb-0.5">4. Repiquage :</strong>
+                                          <p className="text-stone-600 leading-relaxed">{task.instructions.followUp}</p>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Historical Notes from Journal */}
+                                {task.journalHistory && task.journalHistory.length > 0 && (
+                                  <div className="pt-2 border-t border-stone-200/60">
+                                    <div className="flex items-center gap-2 mb-1.5 text-[11px] font-bold text-amber-950">
+                                      <BookOpen className="w-3.5 h-3.5 text-amber-600" />
+                                      <span>Vos essais notés dans le Journal ({task.journalHistory.length})</span>
+                                      {task.successCount && task.successCount > 0 && (
+                                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                          {task.successCount} réussite{task.successCount > 1 ? 's' : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                                      {task.journalHistory.slice(0, 3).map((entry: any) => (
+                                        <div key={entry.id} className="p-2 bg-white rounded-lg border border-stone-200/70 text-[11px]">
+                                          <span className="font-semibold text-stone-700">📅 {entry.date} : </span>
+                                          <span className="text-stone-600">{entry.content}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

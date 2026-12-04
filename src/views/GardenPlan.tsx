@@ -6,8 +6,8 @@ import { Map as MapIcon, Sprout, Leaf, Flower2, Trees, Apple, Grape, Carrot, Che
 import { ConfirmModal, PromptModal } from '../components/Modals';
 import { ICON_MAP, GARDEN_EMOJIS, isEmoji } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
-import { printElement } from '../utils/print';
-import { getDistinctColor } from '../utils/colors';
+import { printElement } from '../utils/common';
+import { getDistinctColor } from '../utils/common';
 import { NewSeasonModal } from '../components/NewSeasonModal';
 
 // Default spacing in cm for various vegetables

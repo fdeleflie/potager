@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, CloudRain, Thermometer, Save, Camera, Sparkles, CheckCircle2, Droplets, Wind, Sun, MapPin } from 'lucide-react';
-import { compressImage } from '../utils/image';
+import { compressImage } from '../utils/common';
 import { fb, useFirebaseData } from '../hooks/useFirebaseData';
 import { getCurrentWeather } from '../services/weatherService';
 import { 

@@ -4,8 +4,8 @@ import {
   Sun, Droplets, Move, ThumbsUp, ThumbsDown, Info, 
   Filter, Check, Sparkles, MapPin, Leaf, Layers, Calendar, Clock
 } from 'lucide-react';
-import { ExportPlantItem, ExportHealthItem } from '../utils/catalogExport';
-import { printElement } from '../utils/print';
+import { ExportPlantItem, ExportHealthItem } from '../utils/harvestStorageData';
+import { printElement } from '../utils/common';
 import { ICON_MAP, isEmoji } from '../constants';
 import { 
   HarvestStorageScheduleItem, 
@@ -15,7 +15,7 @@ import {
   sortScheduleByPeriod, 
   sortScheduleByVariety 
 } from '../utils/harvestStorageData';
-import { getVarietyPlantings } from '../utils/varietyPlantings';
+import { getVarietyPlantings } from '../utils/varietyUtils';
 
 export interface PlantCatalogPrintModalProps {
   isOpen: boolean;

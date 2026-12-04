@@ -5,10 +5,10 @@ import { v4 as uuidv4 } from 'uuid';
 import { ArrowLeft, Edit, Archive, Trash2, Plus, Camera, CheckCircle2, XCircle, Printer, Split, ShoppingBag, BookOpen, History } from 'lucide-react';
 import { ConfirmModal, PromptModal, SellModal, HarvestModal } from '../components/Modals';
 import { NoteFollowUpModal } from '../components/NoteFollowUpModal';
-import { getSeedlingDisplayPhoto, compressImage } from '../utils/image';
-import { printElement } from '../utils/print';
+import { getSeedlingDisplayPhoto, compressImage } from '../utils/common';
+import { printElement } from '../utils/common';
 import { shouldPublishNoteToJournal, isSystemLogNote, getSortedUpdates, getNoteLatestDate, formatDateShortFR, parseSafeDate } from '../utils/notes';
-import { getDistinctRootstocks } from '../utils/varietyPlantings';
+import { getDistinctRootstocks } from '../utils/varietyUtils';
 
 export function SeedlingDetail({ setCurrentView, seedlingId, onBack }: { setCurrentView: (v: string) => void, seedlingId: string, onBack?: () => void }) {
   const { data: rawSeedlings, error: seedlingsError } = useFirebaseData<any>('seedlings');

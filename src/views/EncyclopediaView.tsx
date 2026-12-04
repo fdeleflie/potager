@@ -12,11 +12,11 @@ import {
   Clock, Globe, RotateCcw, MessageSquare, Settings
 } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
-import { DuplicateDetectorModal } from '../components/DuplicateDetectorModal';
-import { DeletePlantModal } from '../components/DeletePlantModal';
-import { PlantCatalogExportModal } from '../components/PlantCatalogExportModal';
+import { DuplicateDetectorModal } from '../components/PlantCatalogModals';
+import { DeletePlantModal } from '../components/PlantCatalogModals';
+import { PlantCatalogExportModal } from '../components/PlantCatalogModals';
 import { PlantCatalogPrintModal } from '../components/PlantCatalogPrintModal';
-import { ExportPlantItem, ExportHealthItem } from '../utils/catalogExport';
+import { ExportPlantItem, ExportHealthItem } from '../utils/harvestStorageData';
 import { 
   HarvestStorageScheduleItem, 
   resolveVarietyHarvestAndStorage, 
@@ -25,7 +25,7 @@ import {
   MONTH_ABBR_FR,
   MONTH_NAMES_FR
 } from '../utils/harvestStorageData';
-import { detectSimilarVarieties } from '../utils/fuzzyMatching';
+import { detectSimilarVarieties } from '../utils/varietyUtils';
 import { GARDEN_EMOJI_CATEGORIES, ICON_LIST, GARDEN_EMOJIS, ICON_MAP, isEmoji } from '../constants';
 import { 
   getCanonicalCategory, 
@@ -36,7 +36,7 @@ import {
   isPlantEnabledForOrchardPlan,
   isPlantOrchardPlacementByDefault
 } from '../utils/categories';
-import { isTechnicalId } from '../utils/varietyNormalizer';
+import { isTechnicalId } from '../utils/varietyUtils';
 import { formatDateShortFR, toDateKey } from '../utils/notes';
 import {
   VarietyPlantingEntry,
@@ -48,7 +48,7 @@ import {
   resizePlantingsToQuantity,
   buildPlantingsPayload,
   ensureRootstocksInitialized
-} from '../utils/varietyPlantings';
+} from '../utils/varietyUtils';
 import {
   VarietyAttributeField,
   autofillVarietyHybrid,

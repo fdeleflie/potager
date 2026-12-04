@@ -23,7 +23,7 @@ import {
   isFruitCategory,
   isFruitSpecies,
   cleanDisplayName
-} from '../utils/varietyNormalizer';
+} from '../utils/varietyUtils';
 import { PLANT_CATALOG } from '../catalog';
 import { ICON_MAP, isEmoji } from '../constants';
 

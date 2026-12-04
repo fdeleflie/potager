@@ -42,9 +42,9 @@ import {
 } from '../data/multiplicationData';
 import { v4 as uuidv4 } from 'uuid';
 import { JOURNAL_MONTHS } from '../views/Journal';
-import { AddMultiplicationModal } from './AddMultiplicationModal';
-import { BotanicalLibraryModal } from './BotanicalLibraryModal';
-import { MultiplicationMethodDetailModal } from './MultiplicationMethodDetailModal';
+import { AddMultiplicationModal } from './MultiplicationModals';
+import { BotanicalLibraryModal } from './MultiplicationModals';
+import { MultiplicationMethodDetailModal } from './MultiplicationModals';
 
 interface MultiplicationsPlanningTabProps {
   setCurrentView?: (v: string) => void;

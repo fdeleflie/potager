@@ -4,7 +4,7 @@ import {
   Search, Filter, Edit2, Check, Sparkles, Leaf, Trees, 
   ChevronDown, RotateCcw, Info, Globe
 } from 'lucide-react';
-import { printElement } from '../utils/print';
+import { printElement } from '../utils/common';
 import { fb } from '../hooks/useFirebaseData';
 import { 
   HarvestStorageScheduleItem, 
@@ -15,7 +15,7 @@ import {
   KNOWN_HARVEST_STORAGE_DATA
 } from '../utils/harvestStorageData';
 import { ICON_MAP, isEmoji } from '../constants';
-import { normalizeSpeciesName, normalizeVarietyKey } from '../utils/varietyNormalizer';
+import { normalizeSpeciesName, normalizeVarietyKey } from '../utils/varietyUtils';
 
 export interface HarvestStoragePlanningModalProps {
   isOpen: boolean;

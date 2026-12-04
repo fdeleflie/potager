@@ -15,7 +15,7 @@ import {
   Sparkles,
   CalendarRange
 } from 'lucide-react';
-import { printElement } from '../utils/print';
+import { printElement } from '../utils/common';
 import { useSeason } from '../contexts/SeasonContext';
 import { PerpetualPlanningTab } from '../components/PerpetualPlanningTab';
 import { MultiplicationsPlanningTab } from '../components/MultiplicationsPlanningTab';

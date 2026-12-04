@@ -15,15 +15,15 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
 import { NoteFollowUpModal } from '../components/NoteFollowUpModal';
-import { OrchardSurveyPanel, SurveyExtraInput } from '../components/OrchardSurveyPanel';
-import { FieldToPlaceItem, OrchardFieldPrintSheet } from '../components/OrchardFieldPrintSheet';
+import { OrchardSurveyPanel, SurveyExtraInput } from '../components/OrchardPanels';
+import { FieldToPlaceItem, OrchardFieldPrintSheet } from '../components/OrchardPanels';
 import { ICON_MAP, ICON_LIST, GARDEN_EMOJIS, isEmoji, GARDEN_EMOJI_CATEGORIES } from '../constants';
-import { printElement } from '../utils/print';
-import { getDistinctColor } from '../utils/colors';
-import { compressImage } from '../utils/image';
+import { printElement } from '../utils/common';
+import { getDistinctColor } from '../utils/common';
+import { compressImage } from '../utils/common';
 import { getCanonicalCategory, normalizeCategoryKey, isPlantEnabledForOrchardPlan } from '../utils/categories';
-import { computeVarietySimilarity } from '../utils/fuzzyMatching';
-import { getVarietyPlantings } from '../utils/varietyPlantings';
+import { computeVarietySimilarity } from '../utils/varietyUtils';
+import { getVarietyPlantings } from '../utils/varietyUtils';
 import { getSortedUpdates, getNoteLatestDate, formatDateShortFR, parseSafeDate } from '../utils/notes';
 import {
   analyzeAllOrchardPollination,
