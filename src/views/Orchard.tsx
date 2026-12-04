@@ -26,6 +26,10 @@ import { computeVarietySimilarity } from '../utils/fuzzyMatching';
 import { getVarietyPlantings } from '../utils/varietyPlantings';
 import { getSortedUpdates, getNoteLatestDate, formatDateShortFR, parseSafeDate } from '../utils/notes';
 import {
+  analyzeAllOrchardPollination,
+  analyzeOrchardPollinationForTree,
+} from '../utils/harvestStorageData';
+import {
   AlignmentGuide,
   CoteCalloutInput,
   ObstacleBoxPx,
@@ -118,6 +122,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [showCoordinates, setShowCoordinates] = useState<boolean>(false);
   const [showSelectedCotes, setShowSelectedCotes] = useState<boolean>(true);
+  const [showPollinationLayer, setShowPollinationLayer] = useState<boolean>(false);
+  const [pollinationScope, setPollinationScope] = useState<'selected' | 'all'>('selected');
+  const [hoveredPollinationId, setHoveredPollinationId] = useState<string | null>(null);
   const [showFieldPrintSheet, setShowFieldPrintSheet] = useState<boolean>(false);
   const [activeEmojiCategory, setActiveEmojiCategory] = useState(GARDEN_EMOJI_CATEGORIES[0].id);
   const [printScale, setPrintScale] = useState<number>(100);
@@ -1899,6 +1906,46 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     [selectedTreeDetails, encyclopedia, config]
   );
 
+  const selectedTreePollinationAnalysis = useMemo(() => {
+    if (!selectedTreeDetails || selectedTreeDetails.positionX === undefined) return null;
+    return analyzeOrchardPollinationForTree(
+      selectedTreeDetails,
+      placedTrees,
+      config,
+      encyclopedia
+    );
+  }, [selectedTreeDetails, placedTrees, config, encyclopedia]);
+
+  const allPollinationEdges = useMemo(() => {
+    if (!showPollinationLayer || pollinationScope !== 'all') return [];
+    return analyzeAllOrchardPollination(placedTrees, config, encyclopedia);
+  }, [showPollinationLayer, pollinationScope, placedTrees, config, encyclopedia]);
+
+  const pollinationPartnerMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { direction: 'mutual' | 'incoming' | 'outgoing' | 'incompatible'; qualityLabel: string; distanceCm: number }
+    >();
+    if (!showPollinationLayer || pollinationScope !== 'selected' || !selectedTreePollinationAnalysis) {
+      return map;
+    }
+    selectedTreePollinationAnalysis.allCompatibleLinks.forEach((lnk) => {
+      map.set(lnk.otherTreeId, {
+        direction: lnk.direction,
+        qualityLabel: lnk.distanceQualityLabel,
+        distanceCm: lnk.distanceCm,
+      });
+    });
+    selectedTreePollinationAnalysis.sameFamilyIncompatibles.forEach((lnk) => {
+      map.set(lnk.otherTreeId, {
+        direction: 'incompatible',
+        qualityLabel: lnk.reason,
+        distanceCm: lnk.distanceCm,
+      });
+    });
+    return map;
+  }, [showPollinationLayer, pollinationScope, selectedTreePollinationAnalysis]);
+
   // Catalog varieties (in categories enabled for orchard plan) still remaining to be positioned
   const remainingToPlaceItems = useMemo(() => {
     const allPlacedTrees = (trees || []).filter(
@@ -2596,6 +2643,34 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 >
                   <Crosshair className="w-4 h-4" />
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !showPollinationLayer;
+                    setShowPollinationLayer(next);
+                    if (next) {
+                      setIsMeasuring(false);
+                      setMeasureStart(null);
+                      setActiveSnapTarget(null);
+                      setSurveyTarget(null);
+                      setEditingArrowCote(null);
+                      setIsEditingTree(false);
+                    }
+                  }}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
+                    showPollinationLayer
+                      ? 'bg-pink-50 border-pink-300 text-pink-700 shadow-xs'
+                      : 'bg-white border-stone-200 text-stone-600 hover:bg-pink-50/40 hover:text-pink-700'
+                  }`}
+                  title={
+                    showPollinationLayer
+                      ? 'Masquer le calque de pollinisation'
+                      : 'Afficher le calque de pollinisation (qui pollinise qui selon la distance)'
+                  }
+                >
+                  <Flower2 className="w-4 h-4" />
+                  <span>Pollinisation</span>
+                </button>
                 <label className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-stone-100 text-stone-600 hover:bg-stone-200 cursor-pointer transition-all">
                   <ImageIcon className="w-4 h-4" />
                   {selectedTerrain?.attributes?.backgroundImage ? 'Changer le fond' : 'Ajouter un fond'}
@@ -2680,6 +2755,81 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   >
                     Terminer
                   </button>
+                </div>
+              </div>
+            )}
+
+            {showPollinationLayer && (
+              <div className="mb-3 px-4 py-2.5 bg-pink-50/80 border border-pink-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-stone-800">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex items-center gap-1.5 font-semibold text-pink-800">
+                    <Flower2 className="w-4 h-4 text-pink-600 shrink-0" />
+                    <span>Calque Pollinisation</span>
+                  </div>
+                  <div className="flex items-center bg-white rounded-lg border border-pink-200 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setPollinationScope('selected')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                        pollinationScope === 'selected'
+                          ? 'bg-pink-600 text-white'
+                          : 'text-stone-600 hover:bg-pink-50'
+                      }`}
+                    >
+                      Arbre sélectionné
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPollinationScope('all')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                        pollinationScope === 'all'
+                          ? 'bg-pink-600 text-white'
+                          : 'text-stone-600 hover:bg-pink-50'
+                      }`}
+                    >
+                      Tout le verger
+                    </button>
+                  </div>
+                  {pollinationScope === 'selected' && !selectedTreeDetails && (
+                    <span className="text-pink-800 font-medium">
+                      Cliquez sur un arbre du plan pour voir qui le pollinise et qui il pollinise.
+                    </span>
+                  )}
+                  {pollinationScope === 'selected' && selectedTreeDetails && selectedTreePollinationAnalysis && (
+                    <span className="text-stone-700">
+                      <strong>
+                        {selectedTreeDetails.species}
+                        {selectedTreeDetails.variety ? ` (${selectedTreeDetails.variety})` : ''}
+                      </strong>{' '}
+                      · {selectedTreePollinationAnalysis.targetProfile.fertilityLabel} ·{' '}
+                      {selectedTreePollinationAnalysis.pollinatedBy.length} pollinisateur
+                      {selectedTreePollinationAnalysis.pollinatedBy.length > 1 ? 's' : ''} compatible
+                      {selectedTreePollinationAnalysis.pollinatedBy.length > 1 ? 's' : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-stone-600">
+                  <div className="flex items-center gap-1.5" title="Plus l’arbre est proche de la distance optimale, plus le trait est épais">
+                    <span className="inline-block w-5 h-[5px] rounded-full bg-emerald-600" />
+                    <span>Optimal (≤15m)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-block w-5 h-[3px] rounded-full bg-teal-600 opacity-85" />
+                    <span>Bon (15–30m)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-block w-5 h-[1.5px] rounded-full bg-amber-600 opacity-70" />
+                    <span>Limite (30–50m)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-block w-5 border-t border-dashed border-slate-400" />
+                    <span>Trop loin (&gt;50m)</span>
+                  </div>
+                  <span className="hidden xl:inline text-stone-400">|</span>
+                  <span className="text-purple-700 font-medium">Violet : Pollinise l’arbre</span>
+                  <span className="text-sky-700 font-medium">Bleu : Pollinisé par l’arbre</span>
+                  <span className="text-emerald-700 font-medium">Vert (↔) : Mutuel</span>
                 </div>
               </div>
             )}
@@ -2925,7 +3075,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           <span className="text-xs font-medium text-white drop-shadow-md px-1 text-center leading-tight">{structure.name}</span>
                         )}
 
-                        {showCoordinates && (
+                        {showCoordinates && !showPollinationLayer && (
                           <div className="absolute -bottom-5 left-1/2 -translate-x-1/2 bg-stone-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-stone-600">
                             {Math.round(p.x)}, {Math.round(p.y)}
                           </div>
@@ -2973,18 +3123,34 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
                         const left = (tree.positionX * zoom) - radius;
                         const top = (tree.positionY * zoom) - radius;
+                        const partnerInfo = pollinationPartnerMap.get(tree.id);
+                        const isPollinationDimmed =
+                          showPollinationLayer &&
+                          pollinationScope === 'selected' &&
+                          Boolean(selectedTreeDetails) &&
+                          !isSelected &&
+                          !partnerInfo;
+                        const partnerRingClass =
+                          partnerInfo && partnerInfo.direction !== 'incompatible'
+                            ? partnerInfo.direction === 'incoming'
+                              ? 'ring-2 ring-purple-500 ring-offset-1 z-10'
+                              : partnerInfo.direction === 'outgoing'
+                                ? 'ring-2 ring-sky-500 ring-offset-1 z-10'
+                                : 'ring-2 ring-emerald-500 ring-offset-1 z-10'
+                            : '';
                         
                         return (
                           <div
                             key={tree.id}
                             onMouseDown={(e) => handleTreeMouseDown(e, tree.id)}
                             onClick={(e) => handleTreeClick(e, tree.id)}
-                            className={`absolute rounded-full flex items-center justify-center shadow-md cursor-pointer hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-all group ${isSelected ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-110' : ''} ${isOverlappingWithGhost ? 'ring-2 ring-red-500 ring-offset-1 z-20 animate-pulse' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
+                            className={`absolute rounded-full flex items-center justify-center shadow-md cursor-pointer hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-all group ${isSelected ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-110' : partnerRingClass} ${isOverlappingWithGhost ? 'ring-2 ring-red-500 ring-offset-1 z-20 animate-pulse' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
                             style={{
                               left,
                               top,
                               width: spacing * zoom,
                               height: spacing * zoom,
+                              opacity: isPollinationDimmed ? 0.38 : 1,
                               backgroundColor: isOverlappingWithGhost ? 'rgba(239, 68, 68, 0.22)' : `${customColor}30`,
                               border: isOverlappingWithGhost
                                 ? '2px dashed #ef4444'
@@ -2995,7 +3161,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             }}
                             title={`${tree.species} - ${tree.variety || 'Sans variété'}\nStatut: ${isLegacyTree ? `Ancienne fiche (${linkInfo.reason})` : 'Lié au Catalogue des Plantes'}\nEspacement: ${spacing}cm\nPosition: ${tree.positionX}cm, ${tree.positionY}cm\n${tree.isLocked ? 'Verrouillé' : 'Cliquez pour sélectionner'}`}
                           >
-                            {showCoordinates && (
+                            {showCoordinates && !showPollinationLayer && (
                               <div className="absolute -bottom-5 left-1/2 -translate-x-1/2 bg-emerald-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-emerald-600">
                                 {Math.round(tree.positionX)}, {Math.round(tree.positionY)}
                               </div>
@@ -3094,7 +3260,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       )}
 
                       {/* Live Trunk-to-Trunk Neighbor Distance Lines */}
-                      {ghostOrigin && activeProximity && activeProximity.nearestTrees.length > 0 && !isMeasuring && (
+                      {ghostOrigin && activeProximity && activeProximity.nearestTrees.length > 0 && !isMeasuring && !showPollinationLayer && (
                         <div className="absolute inset-0 pointer-events-none z-20">
                           <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
                             {activeProximity.nearestTrees.map((n) => (
@@ -3132,7 +3298,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       )}
 
                       {/* Saved Persistent Measurements */}
-                      {savedMeasurements.length > 0 && (
+                      {savedMeasurements.length > 0 && !showPollinationLayer && (
                         <div className="absolute inset-0 pointer-events-none z-25">
                           <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
                             {savedMeasurements.map((m) => (
@@ -3548,8 +3714,329 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         );
                       })()}
 
-                      {/* Selected Tree Cotes Dimension Arrows (always visible when tree selected, including during recalibration) */}
+                      {/* Pollination Overlay Layer ("Qui pollinise qui" with distance-decaying thickness) */}
+                      {showPollinationLayer && !isMeasuring && !isAddingTree && !draggingTreeId && (
+                        (() => {
+                          const buildCurve = (
+                            x1: number,
+                            y1: number,
+                            x2: number,
+                            y2: number,
+                            curveOffsetPx: number
+                          ) => {
+                            const dx = x2 - x1;
+                            const dy = y2 - y1;
+                            const len = Math.hypot(dx, dy) || 1;
+                            const nx = -dy / len;
+                            const ny = dx / len;
+                            const mx = (x1 + x2) / 2 + nx * curveOffsetPx;
+                            const my = (y1 + y2) / 2 + ny * curveOffsetPx;
+                            const labelX = 0.25 * x1 + 0.5 * mx + 0.25 * x2;
+                            const labelY = 0.25 * y1 + 0.5 * my + 0.25 * y2;
+                            return { d: `M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}`, labelX, labelY };
+                          };
+
+                          const getLinkColor = (
+                            direction: 'mutual' | 'incoming' | 'outgoing' | 'directed' | 'incompatible',
+                            quality: 'optimal' | 'good' | 'weak' | 'too_far'
+                          ) => {
+                            if (quality === 'too_far') return '#94a3b8';
+                            if (quality === 'weak') return '#d97706';
+                            if (direction === 'incoming') return '#9333ea'; // Purple: pollinates selected
+                            if (direction === 'outgoing' || direction === 'directed') return '#0284c7'; // Sky: selected pollinates other / directed
+                            return quality === 'optimal' ? '#059669' : '#0d9488'; // Emerald/Teal: mutual
+                          };
+
+                          const getMarkerId = (color: string) => {
+                            if (color === '#9333ea') return 'pollen-arrow-purple';
+                            if (color === '#0284c7') return 'pollen-arrow-sky';
+                            if (color === '#d97706') return 'pollen-arrow-amber';
+                            if (color === '#94a3b8') return 'pollen-arrow-slate';
+                            if (color === '#0d9488') return 'pollen-arrow-teal';
+                            return 'pollen-arrow-emerald';
+                          };
+
+                          if (
+                            pollinationScope === 'selected' &&
+                            selectedTreeDetails &&
+                            selectedTreeDetails.positionX !== undefined &&
+                            selectedTreePollinationAnalysis
+                          ) {
+                            const sx = (Number(selectedTreeDetails.positionX) || 0) * zoom;
+                            const sy = (Number(selectedTreeDetails.positionY) || 0) * zoom;
+                            const { targetProfile, allCompatibleLinks, sameFamilyIncompatibles } =
+                              selectedTreePollinationAnalysis;
+                            const optRadiusPx = targetProfile.optimalDistanceCm * zoom;
+                            const goodRadiusPx = targetProfile.goodDistanceCm * zoom;
+
+                            return (
+                              <div className="absolute inset-0 pointer-events-none z-20">
+                                <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                                  <defs>
+                                    {[
+                                      { id: 'pollen-arrow-emerald', fill: '#059669' },
+                                      { id: 'pollen-arrow-teal', fill: '#0d9488' },
+                                      { id: 'pollen-arrow-amber', fill: '#d97706' },
+                                      { id: 'pollen-arrow-slate', fill: '#94a3b8' },
+                                      { id: 'pollen-arrow-purple', fill: '#9333ea' },
+                                      { id: 'pollen-arrow-sky', fill: '#0284c7' },
+                                    ].map((m) => (
+                                      <marker
+                                        key={m.id}
+                                        id={m.id}
+                                        viewBox="0 0 10 10"
+                                        refX="8"
+                                        refY="5"
+                                        markerWidth="4.5"
+                                        markerHeight="4.5"
+                                        orient="auto-start-reverse"
+                                      >
+                                        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill={m.fill} />
+                                      </marker>
+                                    ))}
+                                  </defs>
+
+                                  {/* Reference concentric optimal & good pollination circles */}
+                                  <circle
+                                    cx={sx}
+                                    cy={sy}
+                                    r={optRadiusPx}
+                                    fill="#10b981"
+                                    fillOpacity={0.04}
+                                    stroke="#10b981"
+                                    strokeWidth="1.25"
+                                    strokeDasharray="6 4"
+                                    opacity={0.55}
+                                  />
+                                  <circle
+                                    cx={sx}
+                                    cy={sy}
+                                    r={goodRadiusPx}
+                                    fill="none"
+                                    stroke="#0d9488"
+                                    strokeWidth="1"
+                                    strokeDasharray="3 5"
+                                    opacity={0.32}
+                                  />
+
+                                  {/* Subtle dotted grey arcs for same-species non-compatible neighbors */}
+                                  {sameFamilyIncompatibles.map((lnk, idx) => {
+                                    const ox = (Number(lnk.otherTree.positionX) || 0) * zoom;
+                                    const oy = (Number(lnk.otherTree.positionY) || 0) * zoom;
+                                    const curve = buildCurve(ox, oy, sx, sy, idx % 2 === 0 ? 16 : -16);
+                                    return (
+                                      <path
+                                        key={`pollen-incomp-${lnk.otherTreeId}`}
+                                        d={curve.d}
+                                        fill="none"
+                                        stroke="#fda4af"
+                                        strokeWidth="1.2"
+                                        strokeDasharray="2 4"
+                                        opacity={0.65}
+                                      />
+                                    );
+                                  })}
+
+                                  {/* Compatible pollination links with thickness decaying by distance */}
+                                  {allCompatibleLinks.map((lnk, idx) => {
+                                    const ox = (Number(lnk.otherTree.positionX) || 0) * zoom;
+                                    const oy = (Number(lnk.otherTree.positionY) || 0) * zoom;
+                                    // Orient path so markerEnd always points in pollination flow direction
+                                    const fromX = lnk.direction === 'outgoing' ? sx : ox;
+                                    const fromY = lnk.direction === 'outgoing' ? sy : oy;
+                                    const toX = lnk.direction === 'outgoing' ? ox : sx;
+                                    const toY = lnk.direction === 'outgoing' ? oy : sy;
+                                    const sign = idx % 2 === 0 ? 1 : -1;
+                                    const curve = buildCurve(fromX, fromY, toX, toY, sign * (18 + (idx % 3) * 8));
+                                    const color = getLinkColor(lnk.direction, lnk.distanceQuality);
+                                    const marker = `url(#${getMarkerId(color)})`;
+                                    const isHovered = hoveredPollinationId === lnk.otherTreeId;
+                                    const strokeW = isHovered ? lnk.strokeWidthPx + 1.5 : lnk.strokeWidthPx;
+
+                                    return (
+                                      <g key={`pollen-link-${lnk.otherTreeId}`}>
+                                        <path
+                                          d={curve.d}
+                                          fill="none"
+                                          stroke={color}
+                                          strokeWidth={strokeW}
+                                          strokeLinecap="round"
+                                          strokeDasharray={
+                                            lnk.distanceQuality === 'too_far'
+                                              ? '4 4'
+                                              : lnk.timingOverlap === 'adjacent'
+                                                ? '8 3'
+                                                : undefined
+                                          }
+                                          opacity={isHovered ? 1 : lnk.opacity}
+                                          markerStart={lnk.direction === 'mutual' ? marker : undefined}
+                                          markerEnd={marker}
+                                        />
+                                      </g>
+                                    );
+                                  })}
+                                </svg>
+
+                                {/* Distance & direction labels on pollination arcs */}
+                                {allCompatibleLinks.map((lnk, idx) => {
+                                  const ox = (Number(lnk.otherTree.positionX) || 0) * zoom;
+                                  const oy = (Number(lnk.otherTree.positionY) || 0) * zoom;
+                                  const fromX = lnk.direction === 'outgoing' ? sx : ox;
+                                  const fromY = lnk.direction === 'outgoing' ? sy : oy;
+                                  const toX = lnk.direction === 'outgoing' ? ox : sx;
+                                  const toY = lnk.direction === 'outgoing' ? oy : sy;
+                                  const sign = idx % 2 === 0 ? 1 : -1;
+                                  const curve = buildCurve(fromX, fromY, toX, toY, sign * (18 + (idx % 3) * 8));
+                                  const shortVar =
+                                    lnk.otherTree.variety ||
+                                    lnk.otherTree.species ||
+                                    'Arbre';
+                                  const trimmedVar =
+                                    shortVar.length > 15 ? `${shortVar.slice(0, 14)}…` : shortVar;
+                                  const badgeText =
+                                    lnk.direction === 'mutual'
+                                      ? `↔ ${trimmedVar}`
+                                      : lnk.direction === 'incoming'
+                                        ? `${trimmedVar} →`
+                                        : `→ ${trimmedVar}`;
+                                  const badgeColorClass =
+                                    lnk.distanceQuality === 'too_far'
+                                      ? 'bg-slate-100/95 text-slate-700 border-slate-300'
+                                      : lnk.distanceQuality === 'weak'
+                                        ? 'bg-amber-50/95 text-amber-900 border-amber-300'
+                                        : lnk.direction === 'incoming'
+                                          ? 'bg-purple-50/95 text-purple-900 border-purple-300'
+                                          : lnk.direction === 'outgoing'
+                                            ? 'bg-sky-50/95 text-sky-900 border-sky-300'
+                                            : 'bg-emerald-50/95 text-emerald-900 border-emerald-300';
+
+                                  return (
+                                    <button
+                                      key={`pollen-lbl-${lnk.otherTreeId}`}
+                                      type="button"
+                                      onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                      onMouseLeave={() => setHoveredPollinationId(null)}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedTreeId(lnk.otherTreeId);
+                                      }}
+                                      title={`${lnk.reason} · ${formatMetersLabel(lnk.distanceCm)} (${lnk.distanceQualityLabel}) — Cliquer pour inspecter cet arbre`}
+                                      className={`pointer-events-auto cursor-pointer absolute text-[10px] px-1.5 py-0.5 rounded-md border shadow-xs font-medium whitespace-nowrap z-25 transition-transform hover:scale-105 ${badgeColorClass}`}
+                                      style={{
+                                        left: curve.labelX,
+                                        top: curve.labelY,
+                                        transform: 'translate(-50%, -50%)',
+                                      }}
+                                    >
+                                      <span className="font-semibold">{badgeText}</span>
+                                      <span className="font-mono ml-1 opacity-80">
+                                        · {formatMetersLabel(lnk.distanceCm)}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+
+                                {/* Optimal zone caption on circle */}
+                                {optRadiusPx > 35 && (
+                                  <div
+                                    className="absolute text-[9px] font-semibold text-emerald-700 bg-white/85 px-1.5 py-0.5 rounded border border-emerald-200 pointer-events-none"
+                                    style={{
+                                      left: sx,
+                                      top: Math.max(12, sy - optRadiusPx),
+                                      transform: 'translate(-50%, -50%)',
+                                    }}
+                                  >
+                                    Zone optimale ({formatMetersLabel(targetProfile.optimalDistanceCm)})
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          if (pollinationScope === 'all') {
+                            return (
+                              <div className="absolute inset-0 pointer-events-none z-20">
+                                <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                                  <defs>
+                                    {[
+                                      { id: 'pollen-all-emerald', fill: '#059669' },
+                                      { id: 'pollen-all-teal', fill: '#0d9488' },
+                                      { id: 'pollen-all-amber', fill: '#d97706' },
+                                      { id: 'pollen-all-slate', fill: '#94a3b8' },
+                                      { id: 'pollen-all-sky', fill: '#0284c7' },
+                                    ].map((m) => (
+                                      <marker
+                                        key={m.id}
+                                        id={m.id}
+                                        viewBox="0 0 10 10"
+                                        refX="8"
+                                        refY="5"
+                                        markerWidth="4.5"
+                                        markerHeight="4.5"
+                                        orient="auto-start-reverse"
+                                      >
+                                        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill={m.fill} />
+                                      </marker>
+                                    ))}
+                                  </defs>
+
+                                  {allPollinationEdges.map((edge, idx) => {
+                                    const x1 = (Number(edge.fromTree.positionX) || 0) * zoom;
+                                    const y1 = (Number(edge.fromTree.positionY) || 0) * zoom;
+                                    const x2 = (Number(edge.toTree.positionX) || 0) * zoom;
+                                    const y2 = (Number(edge.toTree.positionY) || 0) * zoom;
+                                    const sign = idx % 2 === 0 ? 1 : -1;
+                                    const curve = buildCurve(x1, y1, x2, y2, sign * 12);
+                                    const color = getLinkColor(
+                                      edge.direction === 'directed' ? 'directed' : 'mutual',
+                                      edge.distanceQuality
+                                    );
+                                    const markerId =
+                                      color === '#0284c7'
+                                        ? 'pollen-all-sky'
+                                        : color === '#d97706'
+                                          ? 'pollen-all-amber'
+                                          : color === '#94a3b8'
+                                            ? 'pollen-all-slate'
+                                            : color === '#0d9488'
+                                              ? 'pollen-all-teal'
+                                              : 'pollen-all-emerald';
+                                    const isSelectedConnected =
+                                      selectedTreeId &&
+                                      (edge.fromTree.id === selectedTreeId || edge.toTree.id === selectedTreeId);
+                                    return (
+                                      <path
+                                        key={`all-pollen-${edge.fromTree.id}-${edge.toTree.id}`}
+                                        d={curve.d}
+                                        fill="none"
+                                        stroke={color}
+                                        strokeWidth={isSelectedConnected ? edge.strokeWidthPx + 1 : edge.strokeWidthPx}
+                                        strokeLinecap="round"
+                                        strokeDasharray={edge.distanceQuality === 'too_far' ? '4 4' : undefined}
+                                        opacity={
+                                          selectedTreeId
+                                            ? isSelectedConnected
+                                              ? Math.min(1, edge.opacity + 0.1)
+                                              : edge.opacity * 0.35
+                                            : edge.opacity
+                                        }
+                                        markerStart={edge.direction === 'mutual' ? `url(#${markerId})` : undefined}
+                                        markerEnd={`url(#${markerId})`}
+                                      />
+                                    );
+                                  })}
+                                </svg>
+                              </div>
+                            );
+                          }
+
+                          return null;
+                        })()
+                      )}
+
+                      {/* Selected Tree Cotes Dimension Arrows (hidden in Pollination layer mode so only pollination is visible) */}
                       {showSelectedCotes &&
+                        !showPollinationLayer &&
                         selectedTreeDetails &&
                         selectedTreeDetails.positionX !== undefined &&
                         !isMeasuring &&
@@ -4349,6 +4836,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               </div>
             </div>
             {(() => {
+              if (showPollinationLayer && !isAddingTree && !draggingTreeId) {
+                return (
+                  <div className="mt-3 px-3.5 py-2 rounded-xl border border-pink-200 bg-pink-50/60 text-xs text-pink-900 flex flex-wrap items-center justify-between gap-2 print:hidden">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <Flower2 className="w-3.5 h-3.5 text-pink-600 shrink-0" />
+                      <span>
+                        {selectedTreeDetails && selectedTreePollinationAnalysis
+                          ? `${selectedTreeDetails.species}${selectedTreeDetails.variety ? ` (${selectedTreeDetails.variety})` : ''} — ${selectedTreePollinationAnalysis.targetProfile.fertilityLabel} · Floraison : ${selectedTreePollinationAnalysis.targetProfile.bloomLabel}`
+                          : 'Filtre Pollinisation actif : cliquez sur un arbre pour afficher uniquement ses pollinisateurs.'}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowPollinationLayer(false)}
+                      className="text-[11px] font-semibold text-pink-700 hover:underline cursor-pointer"
+                    >
+                      Quitter le filtre
+                    </button>
+                  </div>
+                );
+              }
+
               if (mousePos && !isMeasuring) {
                 const cmX = Math.round(mousePos.x / zoom);
                 const cmY = Math.round(mousePos.y / zoom);
@@ -5223,6 +5732,234 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </button>
                       </div>
                     </form>
+                  ) : showPollinationLayer ? (
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2 pb-3 border-b border-pink-100">
+                        <div className="min-w-0">
+                          <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-pink-700 mb-1">
+                            <Flower2 className="w-3.5 h-3.5 text-pink-600" />
+                            <span>Fiche Pollinisation</span>
+                          </div>
+                          <h2 className="text-xl font-medium text-stone-900 break-words">
+                            {selectedTreeDetails.species}
+                          </h2>
+                          {selectedTreeDetails.variety ? (
+                            <p className="text-stone-600 font-medium text-sm break-words">
+                              {selectedTreeDetails.variety}
+                            </p>
+                          ) : (
+                            <p className="text-amber-700 italic text-xs">
+                              Variété non renseignée (compatibilité estimée par espèce)
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTreeId(null)}
+                          className="p-1 rounded-lg text-stone-400 hover:text-stone-600 hover:bg-stone-100 transition-colors shrink-0 cursor-pointer"
+                          title="Fermer la sélection"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {selectedTreePollinationAnalysis ? (() => {
+                        const {
+                          targetProfile,
+                          pollinatedBy,
+                          pollinates,
+                          sameFamilyIncompatibles,
+                        } = selectedTreePollinationAnalysis;
+                        const isMissingPollinator =
+                          targetProfile.needsCrossPollinator &&
+                          pollinatedBy.filter((p) => p.distanceQuality !== 'too_far').length === 0;
+
+                        return (
+                          <div className="space-y-3 text-xs">
+                            <div className="bg-pink-50/70 rounded-xl p-3 border border-pink-200/80 space-y-2">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                                    targetProfile.fertility === 'triploid_sterile_pollen'
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : targetProfile.fertility === 'self_sterile' ||
+                                          targetProfile.fertility === 'female_needs_male'
+                                        ? 'bg-purple-100 text-purple-900'
+                                        : 'bg-emerald-100 text-emerald-900'
+                                  }`}
+                                >
+                                  {targetProfile.fertilityLabel}
+                                </span>
+                                <span className="text-[11px] text-stone-700">
+                                  Floraison : <strong>{targetProfile.bloomLabel}</strong>
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-stone-600">
+                                Groupe botanique : <strong className="text-stone-800">{targetProfile.botanicalGroupLabel}</strong>
+                              </div>
+                              {targetProfile.notes && (
+                                <p className="text-[11px] text-stone-700 leading-snug pt-0.5">
+                                  {targetProfile.notes}
+                                </p>
+                              )}
+                            </div>
+
+                            {isMissingPollinator && (
+                              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] space-y-1">
+                                <div className="font-semibold flex items-center gap-1.5">
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                  <span>Aucun pollinisateur compatible à bonne distance sur ce terrain</span>
+                                </div>
+                                {targetProfile.goodPollinatorSuggestions.length > 0 && (
+                                  <div className="text-amber-800">
+                                    Conseillés : {targetProfile.goodPollinatorSuggestions.join(', ')}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="space-y-1.5">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-purple-900">
+                                Qui le pollinise ({pollinatedBy.length})
+                              </div>
+                              {pollinatedBy.length === 0 ? (
+                                <p className="text-[11px] text-stone-500 italic">
+                                  {targetProfile.fertility === 'self_fertile'
+                                    ? 'Autofertile (fructifie seul, aucun compagnon indispensable).'
+                                    : targetProfile.fertility === 'male_pollinator'
+                                      ? 'Pied mâle pollinisateur.'
+                                      : 'Aucun partenaire compatible trouvé sur ce terrain.'}
+                                </p>
+                              ) : (
+                                <div className="space-y-1">
+                                  {pollinatedBy.map((lnk) => (
+                                    <button
+                                      key={`poll-only-pby-${lnk.otherTreeId}`}
+                                      type="button"
+                                      onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
+                                      className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white hover:bg-pink-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                    >
+                                      <span className="truncate font-medium text-stone-800">
+                                        <span className="mr-1 font-bold text-purple-700">
+                                          {lnk.direction === 'mutual' ? '↔' : '→'}
+                                        </span>
+                                        {lnk.otherTree.variety || lnk.otherTree.species}
+                                      </span>
+                                      <span className="flex items-center gap-1.5 shrink-0">
+                                        <span className="font-mono text-[11px] text-stone-700">
+                                          {formatMetersLabel(lnk.distanceCm)}
+                                        </span>
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                            lnk.distanceQuality === 'optimal'
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : lnk.distanceQuality === 'good'
+                                                ? 'bg-teal-100 text-teal-800'
+                                                : lnk.distanceQuality === 'weak'
+                                                  ? 'bg-amber-100 text-amber-800'
+                                                  : 'bg-slate-100 text-slate-600'
+                                          }`}
+                                        >
+                                          {lnk.distanceQualityLabel}
+                                        </span>
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">
+                                Qui il pollinise ({pollinates.length})
+                              </div>
+                              {!targetProfile.canGivePollen ? (
+                                <p className="text-[11px] text-amber-800 italic">
+                                  {targetProfile.fertility === 'triploid_sterile_pollen'
+                                    ? 'Pollen stérile (triploïde) : ne peut pas polliniser les autres variétés.'
+                                    : 'Pied femelle : ne fournit pas de pollen aux autres arbres.'}
+                                </p>
+                              ) : pollinates.length === 0 ? (
+                                <p className="text-[11px] text-stone-500 italic">
+                                  Aucun autre arbre compatible sur ce terrain.
+                                </p>
+                              ) : (
+                                <div className="space-y-1">
+                                  {pollinates.map((lnk) => (
+                                    <button
+                                      key={`poll-only-pout-${lnk.otherTreeId}`}
+                                      type="button"
+                                      onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
+                                      className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                    >
+                                      <span className="truncate font-medium text-stone-800">
+                                        <span className="mr-1 font-bold text-sky-700">
+                                          {lnk.direction === 'mutual' ? '↔' : '→'}
+                                        </span>
+                                        {lnk.otherTree.variety || lnk.otherTree.species}
+                                      </span>
+                                      <span className="flex items-center gap-1.5 shrink-0">
+                                        <span className="font-mono text-[11px] text-stone-700">
+                                          {formatMetersLabel(lnk.distanceCm)}
+                                        </span>
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                            lnk.distanceQuality === 'optimal'
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : lnk.distanceQuality === 'good'
+                                                ? 'bg-teal-100 text-teal-800'
+                                                : lnk.distanceQuality === 'weak'
+                                                  ? 'bg-amber-100 text-amber-800'
+                                                  : 'bg-slate-100 text-slate-600'
+                                          }`}
+                                        >
+                                          {lnk.distanceQualityLabel}
+                                        </span>
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {sameFamilyIncompatibles.length > 0 && (
+                              <div className="pt-2 border-t border-pink-100 space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                                  Même famille non compatibles ({sameFamilyIncompatibles.length})
+                                </div>
+                                {sameFamilyIncompatibles.map((lnk) => (
+                                  <div
+                                    key={`poll-only-pincomp-${lnk.otherTreeId}`}
+                                    className="flex items-center justify-between gap-2 text-[11px] text-stone-600"
+                                  >
+                                    <span className="truncate">
+                                      {lnk.otherTree.variety || lnk.otherTree.species} ({formatMetersLabel(lnk.distanceCm)})
+                                    </span>
+                                    <span className="text-[10px] text-rose-700 font-medium shrink-0">
+                                      {lnk.reason}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })() : (
+                        <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-600">
+                          Positionnez cet arbre sur le plan pour analyser ses distances et partenaires de pollinisation.
+                        </div>
+                      )}
+
+                      <div className="pt-2 border-t border-stone-100">
+                        <button
+                          type="button"
+                          onClick={() => setShowPollinationLayer(false)}
+                          className="w-full py-2 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-medium transition-colors cursor-pointer"
+                        >
+                          Quitter le filtre Pollinisation (fiche complète &amp; cotes)
+                        </button>
+                      </div>
+                    </div>
                   ) : (
                     <>
                       {totalRemainingPlantsToPlace > 0 && (
@@ -5729,6 +6466,211 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </div>
                           );
                         })()}
+
+                        {/* Pollination — Who pollinates whom */}
+                        {selectedTreePollinationAnalysis && (() => {
+                          const {
+                            targetProfile,
+                            pollinatedBy,
+                            pollinates,
+                            sameFamilyIncompatibles,
+                          } = selectedTreePollinationAnalysis;
+                          const isMissingPollinator =
+                            targetProfile.needsCrossPollinator &&
+                            pollinatedBy.filter((p) => p.distanceQuality !== 'too_far').length === 0;
+
+                          return (
+                            <div className="bg-pink-50/60 rounded-xl border border-pink-200/80 p-3 space-y-2.5 text-xs">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="font-semibold text-pink-900 flex items-center gap-1.5">
+                                  <Flower2 className="w-3.5 h-3.5 text-pink-600" />
+                                  Pollinisation (qui pollinise qui)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPollinationScope('selected');
+                                    setShowPollinationLayer((v) => !v);
+                                  }}
+                                  className={`px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                    showPollinationLayer
+                                      ? 'bg-pink-600 border-pink-600 text-white'
+                                      : 'bg-white border-pink-200 text-pink-700 hover:bg-pink-100'
+                                  }`}
+                                >
+                                  {showPollinationLayer ? 'Calque : ON' : 'Voir sur le plan'}
+                                </button>
+                              </div>
+
+                              <div className="bg-white rounded-lg p-2 border border-pink-100 space-y-1">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                                      targetProfile.fertility === 'triploid_sterile_pollen'
+                                        ? 'bg-amber-100 text-amber-900'
+                                        : targetProfile.fertility === 'self_sterile' ||
+                                            targetProfile.fertility === 'female_needs_male'
+                                          ? 'bg-purple-100 text-purple-900'
+                                          : 'bg-emerald-100 text-emerald-900'
+                                    }`}
+                                  >
+                                    {targetProfile.fertilityLabel}
+                                  </span>
+                                  <span className="text-[11px] text-stone-600">
+                                    Floraison : <strong>{targetProfile.bloomLabel}</strong>
+                                  </span>
+                                </div>
+                                {targetProfile.notes && (
+                                  <p className="text-[11px] text-stone-600 leading-snug pt-0.5">
+                                    {targetProfile.notes}
+                                  </p>
+                                )}
+                              </div>
+
+                              {isMissingPollinator && (
+                                <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] space-y-1">
+                                  <div className="font-semibold flex items-center gap-1">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                    <span>Aucun pollinisateur compatible à bonne distance sur ce terrain</span>
+                                  </div>
+                                  {targetProfile.goodPollinatorSuggestions.length > 0 && (
+                                    <div className="text-amber-800">
+                                      Conseillés : {targetProfile.goodPollinatorSuggestions.join(', ')}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Section 1: Who pollinates this tree */}
+                              <div className="space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-purple-900">
+                                  Qui le pollinise ({pollinatedBy.length})
+                                </div>
+                                {pollinatedBy.length === 0 ? (
+                                  <p className="text-[11px] text-stone-500 italic">
+                                    {targetProfile.fertility === 'self_fertile'
+                                      ? 'Autofertile (fructifie seul, aucun compagnon indispensable).'
+                                      : targetProfile.fertility === 'male_pollinator'
+                                        ? 'Pied mâle pollinisateur.'
+                                        : 'Aucun partenaire compatible trouvé sur ce terrain.'}
+                                  </p>
+                                ) : (
+                                  <div className="space-y-1">
+                                    {pollinatedBy.map((lnk) => (
+                                      <button
+                                        key={`pby-${lnk.otherTreeId}`}
+                                        type="button"
+                                        onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
+                                        className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white hover:bg-pink-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                      >
+                                        <span className="truncate font-medium text-stone-800">
+                                          <span className="mr-1 font-bold text-purple-700">
+                                            {lnk.direction === 'mutual' ? '↔' : '→'}
+                                          </span>
+                                          {lnk.otherTree.variety || lnk.otherTree.species}
+                                        </span>
+                                        <span className="flex items-center gap-1.5 shrink-0">
+                                          <span className="font-mono text-[11px] text-stone-700">
+                                            {formatMetersLabel(lnk.distanceCm)}
+                                          </span>
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                              lnk.distanceQuality === 'optimal'
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : lnk.distanceQuality === 'good'
+                                                  ? 'bg-teal-100 text-teal-800'
+                                                  : lnk.distanceQuality === 'weak'
+                                                    ? 'bg-amber-100 text-amber-800'
+                                                    : 'bg-slate-100 text-slate-600'
+                                            }`}
+                                          >
+                                            {lnk.distanceQualityLabel}
+                                          </span>
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Section 2: Whom this tree pollinates */}
+                              <div className="space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">
+                                  Qui il pollinise ({pollinates.length})
+                                </div>
+                                {!targetProfile.canGivePollen ? (
+                                  <p className="text-[11px] text-amber-800 italic">
+                                    {targetProfile.fertility === 'triploid_sterile_pollen'
+                                      ? 'Pollen stérile (triploïde) : ne peut pas polliniser les autres variétés.'
+                                      : 'Pied femelle : ne fournit pas de pollen aux autres arbres.'}
+                                  </p>
+                                ) : pollinates.length === 0 ? (
+                                  <p className="text-[11px] text-stone-500 italic">
+                                    Aucun autre arbre compatible sur ce terrain.
+                                  </p>
+                                ) : (
+                                  <div className="space-y-1">
+                                    {pollinates.map((lnk) => (
+                                      <button
+                                        key={`pout-${lnk.otherTreeId}`}
+                                        type="button"
+                                        onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
+                                        className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white hover:bg-sky-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                      >
+                                        <span className="truncate font-medium text-stone-800">
+                                          <span className="mr-1 font-bold text-sky-700">
+                                            {lnk.direction === 'mutual' ? '↔' : '→'}
+                                          </span>
+                                          {lnk.otherTree.variety || lnk.otherTree.species}
+                                        </span>
+                                        <span className="flex items-center gap-1.5 shrink-0">
+                                          <span className="font-mono text-[11px] text-stone-700">
+                                            {formatMetersLabel(lnk.distanceCm)}
+                                          </span>
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                              lnk.distanceQuality === 'optimal'
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : lnk.distanceQuality === 'good'
+                                                  ? 'bg-teal-100 text-teal-800'
+                                                  : lnk.distanceQuality === 'weak'
+                                                    ? 'bg-amber-100 text-amber-800'
+                                                    : 'bg-slate-100 text-slate-600'
+                                            }`}
+                                          >
+                                            {lnk.distanceQualityLabel}
+                                          </span>
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Section 3: Same-species non-compatible */}
+                              {sameFamilyIncompatibles.length > 0 && (
+                                <div className="pt-1 border-t border-pink-200/70 space-y-1">
+                                  <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                                    Même famille non compatibles ({sameFamilyIncompatibles.length})
+                                  </div>
+                                  {sameFamilyIncompatibles.map((lnk) => (
+                                    <div
+                                      key={`pincomp-${lnk.otherTreeId}`}
+                                      className="flex items-center justify-between gap-2 text-[11px] text-stone-600"
+                                    >
+                                      <span className="truncate">
+                                        {lnk.otherTree.variety || lnk.otherTree.species} ({formatMetersLabel(lnk.distanceCm)})
+                                      </span>
+                                      <span className="text-[10px] text-rose-700 font-medium shrink-0">
+                                        {lnk.reason}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                         {selectedTreeDetails.comments && (
                           <div className="py-2">
                             <span className="text-stone-500 block mb-1">Commentaires</span>
@@ -5740,7 +6682,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   )}
                 </div>
 
-                {/* Notes Section */}
+                {/* Notes Section (hidden in Pollination-only view) */}
+                {!showPollinationLayer && (
                 <div className="space-y-4">
                   <div className="flex items-center justify-between">
                     <h3 className="font-serif font-medium text-lg text-stone-900">Notes & Suivi</h3>
@@ -5895,6 +6838,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     )}
                   </div>
                 </div>
+                )}
               </>
             )}
 
