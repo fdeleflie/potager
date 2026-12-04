@@ -33,7 +33,8 @@ import {
   deduplicateCategories, 
   normalizeCategoryKey, 
   DEFAULT_PLANT_CATEGORIES,
-  isPlantEnabledForOrchardPlan
+  isPlantEnabledForOrchardPlan,
+  isPlantOrchardPlacementByDefault
 } from '../utils/categories';
 import { isTechnicalId } from '../utils/varietyNormalizer';
 import { formatDateShortFR, toDateKey } from '../utils/notes';
@@ -250,6 +251,9 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       const trackPlantingDate = typeof enc?.trackPlantingDate === 'boolean'
         ? enc.trackPlantingDate
         : (typeof conf?.trackPlantingDate === 'boolean' ? conf.trackPlantingDate : undefined);
+      const allowOrchardPlacement = typeof enc?.allowOrchardPlacement === 'boolean'
+        ? enc.allowOrchardPlacement
+        : (typeof conf?.allowOrchardPlacement === 'boolean' ? conf.allowOrchardPlacement : undefined);
       const isPlantingTracked = isPlantTrackedForPlanting({
         trackPlantingDate,
         category: primaryCategory,
@@ -277,6 +281,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         badCompanions: enc?.badCompanions || [],
         tips: enc?.tips || '',
         trackPlantingDate,
+        allowOrchardPlacement,
         isPlantingTracked,
         color,
         icon
@@ -1086,7 +1091,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         ...veg,
         category: canonicalCats[0] || 'Légume',
         categories: canonicalCats,
-        trackPlantingDate: typeof veg.trackPlantingDate === 'boolean' ? veg.trackPlantingDate : undefined
+        trackPlantingDate: typeof veg.trackPlantingDate === 'boolean' ? veg.trackPlantingDate : undefined,
+        allowOrchardPlacement: typeof veg.allowOrchardPlacement === 'boolean' ? veg.allowOrchardPlacement : undefined
       });
     } else {
       const initialCats = selectedCategories.length > 0
@@ -1107,6 +1113,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         badCompanions: [],
         tips: '',
         trackPlantingDate: undefined,
+        allowOrchardPlacement: undefined,
         pricePerKg: undefined,
         color: '#10b981',
         icon: isFruit ? 'Trees' : 'Sprout'
@@ -1172,6 +1179,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       badCompanions: editForm.badCompanions || [],
       tips: editForm.tips || '',
       trackPlantingDate: typeof editForm.trackPlantingDate === 'boolean' ? editForm.trackPlantingDate : undefined,
+      allowOrchardPlacement: typeof editForm.allowOrchardPlacement === 'boolean' ? editForm.allowOrchardPlacement : undefined,
       color: editForm.color || '#10b981',
       icon: editForm.icon || (primaryCategory === 'Arbre fruitier' ? 'Trees' : 'Sprout'),
       updatedAt: new Date().toISOString()
@@ -1186,8 +1194,11 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
 
     if (editForm.configId) {
       const confItem = config?.find((c: any) => c.id === editForm.configId);
-      if (confItem && confItem.trackPlantingDate !== undefined) {
-        await fb.update('config', editForm.configId, { trackPlantingDate: undefined });
+      if (confItem && (confItem.trackPlantingDate !== undefined || confItem.allowOrchardPlacement !== undefined)) {
+        await fb.update('config', editForm.configId, {
+          trackPlantingDate: undefined,
+          allowOrchardPlacement: undefined
+        });
       }
     }
 
@@ -1250,6 +1261,35 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       effectiveNext
         ? `Suivi des dates de plantation activé pour « ${plant.name} ».`
         : `Suivi des dates de plantation désactivé pour « ${plant.name} ».`
+    );
+    setTimeout(() => setSuccessToast(null), 4000);
+  };
+
+  const handleTogglePlantOrchardPlacement = async (plant: any, nextValue: boolean | undefined) => {
+    if (!plant) return;
+    if (plant.encyclopediaId) {
+      await fb.update('encyclopedia', plant.encyclopediaId, { allowOrchardPlacement: nextValue });
+    }
+    if (plant.configId) {
+      if (!plant.encyclopediaId || config?.find((c: any) => c.id === plant.configId)?.allowOrchardPlacement !== undefined) {
+        await fb.update('config', plant.configId, {
+          allowOrchardPlacement: !plant.encyclopediaId ? nextValue : undefined
+        });
+      }
+    }
+
+    const effectiveNext = isPlantEnabledForOrchardPlan(
+      {
+        category: plant.category,
+        categories: plant.categories,
+        allowOrchardPlacement: nextValue
+      },
+      config
+    );
+    setSuccessToast(
+      effectiveNext
+        ? `Placement sur le plan (Verger) activé pour « ${plant.name} ».`
+        : `Placement sur le plan (Verger) désactivé pour « ${plant.name} ».`
     );
     setTimeout(() => setSuccessToast(null), 4000);
   };
@@ -2889,6 +2929,78 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                       </div>
                     );
                   })()}
+
+                  {/* Orchard Plan Placement preference (per-plant override) */}
+                  {(() => {
+                    const formCats = editForm.categories && editForm.categories.length > 0
+                      ? editForm.categories
+                      : (editForm.category ? [editForm.category] : ['Légume']);
+                    const defaultPlanEnabled = isPlantOrchardPlacementByDefault({ categories: formCats }, config);
+                    const currentPlanMode: 'auto' | 'include' | 'exclude' =
+                      editForm.allowOrchardPlacement === true
+                        ? 'include'
+                        : editForm.allowOrchardPlacement === false
+                          ? 'exclude'
+                          : 'auto';
+                    const effectivePlanEnabled =
+                      currentPlanMode === 'include' || (currentPlanMode === 'auto' && defaultPlanEnabled);
+
+                    return (
+                      <div className="space-y-2 p-3 bg-stone-50/80 border border-stone-200/90 rounded-2xl">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="text-xs font-bold text-stone-700 uppercase tracking-wider flex items-center gap-1.5">
+                            <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                            Placement sur le plan (Verger)
+                          </label>
+                          <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                            effectivePlanEnabled
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-stone-100 text-stone-600 border-stone-200'
+                          }`}>
+                            {effectivePlanEnabled ? 'Plaçable sur le plan' : 'Masqué du plan'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-stone-500 leading-snug">
+                          Actif par défaut pour les arbres fruitiers et petits fruits. Autorisez-le ici pour placer une espèce d'une autre catégorie (ex : projet ou haie) sur le plan du verger.
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditForm({ ...editForm, allowOrchardPlacement: undefined })}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                              currentPlanMode === 'auto'
+                                ? 'bg-stone-800 text-white border-stone-800 shadow-2xs font-semibold'
+                                : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-100'
+                            }`}
+                          >
+                            Par défaut ({defaultPlanEnabled ? 'Actif' : 'Inactif'})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditForm({ ...editForm, allowOrchardPlacement: true })}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                              currentPlanMode === 'include'
+                                ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs font-semibold'
+                                : 'bg-white text-emerald-800 border-emerald-200 hover:bg-emerald-50'
+                            }`}
+                          >
+                            Autoriser sur le plan
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditForm({ ...editForm, allowOrchardPlacement: false })}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                              currentPlanMode === 'exclude'
+                                ? 'bg-rose-600 text-white border-rose-600 shadow-2xs font-semibold'
+                                : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-100'
+                            }`}
+                          >
+                            Exclure du plan
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -3555,11 +3667,42 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                               : 'Suivi désactivé (géré dans Mes Semis) — cliquer pour suivre la date de plantation (ex : asperges, artichauts, fraisiers)'
                           }
                         >
-                          <Calendar className={`w-3.5 h-3.5 ${selectedVeg.isPlantingTracked ? 'text-emerald-600' : 'text-stone-400'}`} />
+                          <span className="inline-flex items-center gap-1.5">
+                            <Calendar className={`w-3.5 h-3.5 ${selectedVeg.isPlantingTracked ? 'text-emerald-600' : 'text-stone-400'}`} />
+                            <span>
+                              {selectedVeg.isPlantingTracked
+                                ? (selectedVeg.trackPlantingDate === true ? 'Suivi dates : Inclus manuellement' : 'Suivi dates : Actif')
+                                : '+ Inclure suivi date de plantation'}
+                            </span>
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const defaultPlanEnabled = isPlantOrchardPlacementByDefault(selectedVeg, config);
+                            if (isSelectedVegOrchardEnabled) {
+                              handleTogglePlantOrchardPlacement(selectedVeg, defaultPlanEnabled ? false : undefined);
+                            } else {
+                              handleTogglePlantOrchardPlacement(selectedVeg, defaultPlanEnabled ? undefined : true);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
+                            isSelectedVegOrchardEnabled
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                              : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                          }`}
+                          title={
+                            isSelectedVegOrchardEnabled
+                              ? 'Placement sur le plan du verger actif — cliquer pour désactiver'
+                              : 'Cette catégorie n’est pas affichée sur le plan du verger par défaut — cliquer pour autoriser le placement de cette plante sur le plan'
+                          }
+                        >
+                          <MapPin className={`w-3.5 h-3.5 ${isSelectedVegOrchardEnabled ? 'text-emerald-600' : 'text-amber-600'}`} />
                           <span>
-                            {selectedVeg.isPlantingTracked
-                              ? (selectedVeg.trackPlantingDate === true ? 'Suivi dates : Inclus manuellement' : 'Suivi dates : Actif')
-                              : '+ Inclure suivi date de plantation'}
+                            {isSelectedVegOrchardEnabled
+                              ? (selectedVeg.allowOrchardPlacement === true ? 'Plan verger : Activé manuellement' : 'Plan verger : Actif')
+                              : '+ Activer placement sur plan'}
                           </span>
                         </button>
                       </div>
@@ -3591,12 +3734,27 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
-                            <div className="p-1.5 bg-emerald-100 text-emerald-700 rounded-lg">
+                            <div className={`p-1.5 rounded-lg ${isSelectedVegOrchardEnabled ? 'bg-emerald-100 text-emerald-700' : 'bg-stone-200/70 text-stone-500'}`}>
                               <MapPin className="w-3.5 h-3.5" />
                             </div>
-                            <div>
-                              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600">Sur le plan</p>
-                              <p className="text-sm font-bold text-emerald-900">{planCount}</p>
+                            <div className="min-w-0">
+                              <p className={`text-[10px] font-bold uppercase tracking-wider ${isSelectedVegOrchardEnabled ? 'text-emerald-600' : 'text-stone-400'}`}>Sur le plan</p>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className={`text-sm font-bold ${isSelectedVegOrchardEnabled ? 'text-emerald-900' : 'text-stone-500'}`}>{planCount}</p>
+                                {!isSelectedVegOrchardEnabled && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const defaultPlanEnabled = isPlantOrchardPlacementByDefault(selectedVeg, config);
+                                      handleTogglePlantOrchardPlacement(selectedVeg, defaultPlanEnabled ? undefined : true);
+                                    }}
+                                    className="text-[10px] font-semibold text-amber-800 bg-amber-100 hover:bg-amber-200 px-1.5 py-0.5 rounded border border-amber-200 transition-colors cursor-pointer"
+                                    title="Cette plante appartient à une catégorie non affichée sur le plan par défaut. Cliquez pour activer le placement sur le plan."
+                                  >
+                                    Non actif · Activer
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           </div>
                         </div>

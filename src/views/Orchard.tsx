@@ -330,7 +330,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       const canonicalCats = rawCats.map((c: string) => getCanonicalCategory(c, config));
       const cat = canonicalCats[0] || 'Légume';
 
-      if (isPlantEnabledForOrchardPlan({ category: cat, categories: canonicalCats }, config)) {
+      const allowOrchardPlacement = typeof e.allowOrchardPlacement === 'boolean' ? e.allowOrchardPlacement : undefined;
+
+      if (isPlantEnabledForOrchardPlan({ category: cat, categories: canonicalCats, allowOrchardPlacement }, config)) {
         const name = (e.name || '').trim();
         if (name) {
           speciesMap.set(name.toLowerCase(), {
@@ -347,10 +349,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       }
     });
 
-    // 2. From Config vegetables not yet in Encyclopedia (only if category is enabled for plan placement)
+    // 2. From Config vegetables not yet in Encyclopedia (only if category or plant is enabled for plan placement)
     config?.filter((c: any) => c.type === 'vegetable').forEach((c: any) => {
       const cat = getCanonicalCategory(c.attributes?.category || 'Légume', config);
-      if (isPlantEnabledForOrchardPlan({ category: cat }, config)) {
+      const allowOrchardPlacement = typeof c.allowOrchardPlacement === 'boolean' ? c.allowOrchardPlacement : undefined;
+      if (isPlantEnabledForOrchardPlan({ category: cat, allowOrchardPlacement }, config)) {
         const name = (c.value || '').trim();
         if (name && !speciesMap.has(name.toLowerCase())) {
           speciesMap.set(name.toLowerCase(), {
@@ -393,6 +396,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           name: matchedConfigVeg.value,
           category: matchedConfigVeg.attributes?.category || 'Légume',
           categories: [matchedConfigVeg.attributes?.category || 'Légume'],
+          allowOrchardPlacement: typeof matchedConfigVeg.allowOrchardPlacement === 'boolean' ? matchedConfigVeg.allowOrchardPlacement : undefined,
         }
       : null);
 
@@ -412,7 +416,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       : [catalogEntry.category || 'Légume'];
     const canonicalCats = rawCats.map((c: string) => getCanonicalCategory(c, config));
     const isCategoryAllowed = isPlantEnabledForOrchardPlan(
-      { category: canonicalCats[0], categories: canonicalCats },
+      {
+        category: canonicalCats[0],
+        categories: canonicalCats,
+        allowOrchardPlacement: typeof catalogEntry.allowOrchardPlacement === 'boolean' ? catalogEntry.allowOrchardPlacement : undefined,
+      },
       config
     );
 
@@ -421,7 +429,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (!isCategoryAllowed) {
       return {
         status: 'category_disabled' as const,
-        reason: `Catégorie « ${canonicalCats[0]} » désactivée pour le placement sur plan (Configuration > Catégories).`,
+        reason: `Placement sur plan désactivé pour « ${catalogEntry.name} » ou sa catégorie « ${canonicalCats[0]} ».`,
         matchedEnc: catalogEntry,
         matchedVar: null,
         catalogVarieties,

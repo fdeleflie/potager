@@ -204,9 +204,10 @@ export function isCategoryEnabledForOrchardPlan(
 }
 
 /**
- * Checks whether a plant belongs to at least one category configured for placement on the orchard plan.
+ * Checks whether a plant belongs to at least one category enabled by default/config for the orchard plan
+ * (ignoring any per-plant override).
  */
-export function isPlantEnabledForOrchardPlan(
+export function isPlantOrchardPlacementByDefault(
   plant?: { category?: string; categories?: string[] } | null,
   config?: any[] | null
 ): boolean {
@@ -219,4 +220,20 @@ export function isPlantEnabledForOrchardPlan(
       : [];
   return cats.some((cat) => isCategoryEnabledForOrchardPlan(cat, config));
 }
+
+/**
+ * Checks whether a plant is enabled for placement on the orchard plan,
+ * honoring an explicit per-plant `allowOrchardPlacement` override before falling back to category rules.
+ */
+export function isPlantEnabledForOrchardPlan(
+  plant?: { category?: string; categories?: string[]; allowOrchardPlacement?: boolean } | null,
+  config?: any[] | null
+): boolean {
+  if (!plant) return false;
+  if (typeof plant.allowOrchardPlacement === 'boolean') {
+    return plant.allowOrchardPlacement;
+  }
+  return isPlantOrchardPlacementByDefault(plant, config);
+}
+
 

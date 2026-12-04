@@ -179,6 +179,7 @@ export interface EncyclopediaEntry {
   badCompanions: string[];
   tips: string;
   trackPlantingDate?: boolean;
+  allowOrchardPlacement?: boolean;
   updatedAt: string;
   pricePerKg?: number;
   color?: string;
