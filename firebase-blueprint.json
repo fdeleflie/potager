@@ -178,8 +178,10 @@
         "positions": { "type": "array", "items": { "$ref": "#/entities/Position" } },
         "width": { "type": "number" },
         "height": { "type": "number" },
+        "rotation": { "type": "number" },
         "color": { "type": "string" },
-        "icon": { "type": "string" }
+        "icon": { "type": "string" },
+        "isBackground": { "type": "boolean" }
       },
       "required": ["id", "userId", "name", "type", "positions"]
     },

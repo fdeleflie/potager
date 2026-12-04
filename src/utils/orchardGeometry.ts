@@ -47,6 +47,47 @@ export function getTreeRadiusCm(tree: any, encyclopedia?: any[]): number {
   return spacing / 2;
 }
 
+export function getRotatedHalfExtents(
+  width: number,
+  height: number,
+  rotationDeg = 0
+): { halfW: number; halfH: number } {
+  if (!rotationDeg) {
+    return { halfW: (width || 0) / 2, halfH: (height || 0) / 2 };
+  }
+  const rad = (rotationDeg * Math.PI) / 180;
+  const c = Math.abs(Math.cos(rad));
+  const s = Math.abs(Math.sin(rad));
+  return {
+    halfW: ((width || 0) * c + (height || 0) * s) / 2,
+    halfH: ((width || 0) * s + (height || 0) * c) / 2,
+  };
+}
+
+export function getRotatedRectCorners(
+  cx: number,
+  cy: number,
+  width: number,
+  height: number,
+  rotationDeg = 0
+): Array<{ x: number; y: number; suffix: string }> {
+  const hw = (width || 200) / 2;
+  const hh = (height || 200) / 2;
+  const rad = (rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rot = (dx: number, dy: number) => ({
+    x: Math.round(cx + dx * cos - dy * sin),
+    y: Math.round(cy + dx * sin + dy * cos),
+  });
+  return [
+    { ...rot(-hw, -hh), suffix: 'coin HG' },
+    { ...rot(hw, -hh), suffix: 'coin HD' },
+    { ...rot(-hw, hh), suffix: 'coin BG' },
+    { ...rot(hw, hh), suffix: 'coin BD' },
+  ];
+}
+
 export function getOrchardSnapPoints(trees: any[], structures: any[]): SnapPoint[] {
   const points: SnapPoint[] = [];
 
@@ -77,23 +118,49 @@ export function getOrchardSnapPoints(trees: any[], structures: any[]): SnapPoint
     });
 
     if (s.type !== 'landmark') {
-      const hw = (Number(s.width) || 200) / 2;
-      const hh = (Number(s.height) || 200) / 2;
-      const corners = [
-        { dx: -hw, dy: -hh, suffix: 'coin HG' },
-        { dx: hw, dy: -hh, suffix: 'coin HD' },
-        { dx: -hw, dy: hh, suffix: 'coin BG' },
-        { dx: hw, dy: hh, suffix: 'coin BD' },
-      ];
+      const w = Number(s.width) || 200;
+      const h = Number(s.height) || 200;
+      const rotation = Number(s.rotation) || 0;
+      const corners = getRotatedRectCorners(cx, cy, w, h, rotation);
       corners.forEach((c, idx) => {
         points.push({
           id: `${s.id}-corner-${idx}`,
-          x: Math.round(cx + c.dx),
-          y: Math.round(cy + c.dy),
+          x: c.x,
+          y: c.y,
           kind: 'corner',
           label: `${name} (${c.suffix})`,
         });
       });
+
+      if (s.type === 'fence' || Math.max(w, h) >= Math.min(w, h) * 3) {
+        const rad = (rotation * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const isHorizontalLocal = w >= h;
+        const halfSpan = (isHorizontalLocal ? w : h) / 2;
+        const end1 = isHorizontalLocal
+          ? { x: Math.round(cx - halfSpan * cos), y: Math.round(cy - halfSpan * sin) }
+          : { x: Math.round(cx + halfSpan * sin), y: Math.round(cy - halfSpan * cos) };
+        const end2 = isHorizontalLocal
+          ? { x: Math.round(cx + halfSpan * cos), y: Math.round(cy + halfSpan * sin) }
+          : { x: Math.round(cx - halfSpan * sin), y: Math.round(cy + halfSpan * cos) };
+        points.push(
+          {
+            id: `${s.id}-end-1`,
+            x: end1.x,
+            y: end1.y,
+            kind: 'corner',
+            label: `${name} (extrémité 1)`,
+          },
+          {
+            id: `${s.id}-end-2`,
+            x: end2.x,
+            y: end2.y,
+            kind: 'corner',
+            label: `${name} (extrémité 2)`,
+          }
+        );
+      }
     }
   });
 
@@ -266,17 +333,22 @@ export function computeProximityAnalysis(
       if (p?.x === undefined || p?.y === undefined) return;
       const sx = Number(p.x);
       const sy = Number(p.y);
-      const centerDist = Math.round(Math.hypot(sx - cmX, sy - cmY));
-      const sRadius = s.type === 'landmark' ? 20 : Math.min(Number(s.width) || 200, Number(s.height) || 200) / 2;
-      const edgeGap = Math.round(centerDist - sRadius - currentRadiusCm);
-      if (!nearestStructure || centerDist < nearestStructure.centerDist) {
+      const sw = Number(s.width) || 200;
+      const sh = Number(s.height) || 200;
+      const sRot = Number(s.rotation) || 0;
+      const isLandmark = s.type === 'landmark';
+      const mode = isLandmark ? 'center' : 'edge';
+      const edgePt = getNearestPointOnStructureEdge(cmX, cmY, sx, sy, sw, sh, mode, sRot);
+      const edgeDist = Math.round(getStructureDistanceFromPoint(cmX, cmY, sx, sy, sw, sh, mode, sRot));
+      const edgeGap = Math.round(edgeDist - currentRadiusCm);
+      if (!nearestStructure || edgeDist < nearestStructure.centerDist) {
         nearestStructure = {
           id: s.id,
           name: s.name || 'Repère',
           kind: 'structure',
-          x: sx,
-          y: sy,
-          centerDist,
+          x: edgePt.x,
+          y: edgePt.y,
+          centerDist: edgeDist,
           edgeGap,
           isOverlapping: edgeGap < 0,
         };
@@ -427,16 +499,29 @@ export function getStructureDistanceFromPoint(
   sy: number,
   width: number,
   height: number,
-  mode: 'edge' | 'center'
+  mode: 'edge' | 'center',
+  rotationDeg = 0
 ): number {
   if (mode === 'center') {
     return Math.hypot(x - sx, y - sy);
   }
   const hw = (width || 200) / 2;
   const hh = (height || 200) / 2;
-  const dx = Math.max(sx - hw - x, 0, x - (sx + hw));
-  const dy = Math.max(sy - hh - y, 0, y - (sy + hh));
-  return Math.hypot(dx, dy);
+  if (!rotationDeg) {
+    const dx = Math.max(sx - hw - x, 0, x - (sx + hw));
+    const dy = Math.max(sy - hh - y, 0, y - (sy + hh));
+    return Math.hypot(dx, dy);
+  }
+  const rad = (rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = x - sx;
+  const dy = y - sy;
+  const lx = dx * cos + dy * sin;
+  const ly = -dx * sin + dy * cos;
+  const cx = Math.max(-hw, Math.min(hw, lx));
+  const cy = Math.max(-hh, Math.min(hh, ly));
+  return Math.hypot(lx - cx, ly - cy);
 }
 
 export function getNearestPointOnStructureEdge(
@@ -446,14 +531,30 @@ export function getNearestPointOnStructureEdge(
   sy: number,
   width: number,
   height: number,
-  mode: 'edge' | 'center'
+  mode: 'edge' | 'center',
+  rotationDeg = 0
 ): { x: number; y: number } {
   if (mode === 'center') return { x: sx, y: sy };
   const hw = (width || 200) / 2;
   const hh = (height || 200) / 2;
+  if (!rotationDeg) {
+    return {
+      x: Math.max(sx - hw, Math.min(sx + hw, x)),
+      y: Math.max(sy - hh, Math.min(sy + hh, y)),
+    };
+  }
+  const rad = (rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = x - sx;
+  const dy = y - sy;
+  const lx = dx * cos + dy * sin;
+  const ly = -dx * sin + dy * cos;
+  const cx = Math.max(-hw, Math.min(hw, lx));
+  const cy = Math.max(-hh, Math.min(hh, ly));
   return {
-    x: Math.max(sx - hw, Math.min(sx + hw, x)),
-    y: Math.max(sy - hh, Math.min(sy + hh, y)),
+    x: sx + cx * cos - cy * sin,
+    y: sy + cx * sin + cy * cos,
   };
 }
 
@@ -471,6 +572,7 @@ export type SurveyConstraint =
       y: number;
       width: number;
       height: number;
+      rotation?: number;
       isLandmark: boolean;
       mode: 'edge' | 'center';
       distanceCm: number;
@@ -551,7 +653,8 @@ function evaluateConstraintAt(
         c.y,
         c.width,
         c.height,
-        c.isLandmark ? 'center' : c.mode
+        c.isLandmark ? 'center' : c.mode,
+        c.rotation || 0
       );
       return {
         error: Math.abs(actual - c.distanceCm),
@@ -653,6 +756,8 @@ export function solveSurveyPosition(
   const ySpecs: number[] = [];
   const radialSpecs: Array<{ x: number; y: number; r: number }> = [];
 
+  const structOffsetSeeds: Array<{ x: number; y: number }> = [];
+
   for (const c of constraints) {
     if (c.kind === 'border') {
       if (c.side === 'left') {
@@ -679,6 +784,34 @@ export function solveSurveyPosition(
           ? c.distanceCm
           : c.distanceCm + Math.min(c.width || 200, c.height || 200) / 2;
       radialSpecs.push({ x: c.x, y: c.y, r: effectiveR });
+
+      if (!c.isLandmark && c.mode === 'edge') {
+        const hw = (c.width || 200) / 2;
+        const hh = (c.height || 200) / 2;
+        const rad = ((c.rotation || 0) * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const offsetLong = hw + c.distanceCm;
+        const offsetShort = hh + c.distanceCm;
+        for (const t of [-0.75, -0.4, 0, 0.4, 0.75]) {
+          for (const side of [-1, 1]) {
+            const lx = t * hw;
+            const ly = side * offsetShort;
+            structOffsetSeeds.push({
+              x: c.x + lx * cos - ly * sin,
+              y: c.y + lx * sin + ly * cos,
+            });
+          }
+          for (const side of [-1, 1]) {
+            const lx = side * offsetLong;
+            const ly = t * hh;
+            structOffsetSeeds.push({
+              x: c.x + lx * cos - ly * sin,
+              y: c.y + lx * sin + ly * cos,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -797,6 +930,7 @@ export function solveSurveyPosition(
   if (anchorHint) {
     seeds.push({ x: anchorHint.x, y: anchorHint.y });
   }
+  structOffsetSeeds.forEach((pt) => seeds.push(pt));
 
   for (const x of xSpecs) {
     for (const y of ySpecs) {
@@ -994,12 +1128,13 @@ export function computeTreeFullSurvey(
     const sy = Number(pos.y);
     const w = Number(s.width) || 200;
     const h = Number(s.height) || 200;
+    const rot = Number(s.rotation) || 0;
     const isLandmark = s.type === 'landmark';
     const mode = isLandmark ? 'center' : 'edge';
     const edgeDistCm = Math.round(
-      getStructureDistanceFromPoint(cmX, cmY, sx, sy, w, h, mode)
+      getStructureDistanceFromPoint(cmX, cmY, sx, sy, w, h, mode, rot)
     );
-    const targetPt = getNearestPointOnStructureEdge(cmX, cmY, sx, sy, w, h, mode);
+    const targetPt = getNearestPointOnStructureEdge(cmX, cmY, sx, sy, w, h, mode, rot);
     const centerDistCm = Math.round(Math.hypot(cmX - sx, cmY - sy));
     structList.push({
       id: s.id,

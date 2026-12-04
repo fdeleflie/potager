@@ -10,7 +10,7 @@ import {
   Home, Square, Save, X, Palette, ZoomIn, ZoomOut, Magnet, Lock, Unlock,
   MousePointer2, MapPin, Grid3X3, Ruler, MapPinOff, Search, Sparkles,
   BookOpen, ChevronDown, ChevronUp, Check, ExternalLink, Filter, Layers, Info, History,
-  AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList
+  AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList, RotateCw
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
@@ -46,6 +46,7 @@ import {
   formatMetersLabel,
   getNearestPointOnStructureEdge,
   getOrchardSnapPoints,
+  getRotatedHalfExtents,
   getTerrainBoundsAt,
   getTreeRadiusCm,
   solveSurveyPosition,
@@ -163,12 +164,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [expandedSpecies, setExpandedSpecies] = useState<Record<string, boolean>>({});
 
   const [isAddingStructure, setIsAddingStructure] = useState(false);
-  const [newStructure, setNewStructure] = useState<{ name: string, type: string, color: string, width: number, height: number, icon?: string }>({
+  const [structurePlacementMode, setStructurePlacementMode] = useState<'point' | 'twoPoints'>('point');
+  const [structureLineStart, setStructureLineStart] = useState<{ x: number; y: number } | null>(null);
+  const [redrawingStructureId, setRedrawingStructureId] = useState<string | null>(null);
+  const [newStructure, setNewStructure] = useState<{ name: string, type: string, color: string, width: number, height: number, rotation: number, icon?: string }>({
     name: '',
     type: 'building',
     color: '#78716c',
     width: 200,
     height: 200,
+    rotation: 0,
     icon: 'Home'
   });
 
@@ -735,6 +740,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           y: Number(s.positions[0].y),
           width: Number(s.width) || 200,
           height: Number(s.height) || 200,
+          rotation: Number(s.rotation) || 0,
           isLandmark: s.type === 'landmark',
         })),
     [structuresInCurrentTerrain, surveyExcludedId]
@@ -780,6 +786,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             y: s.y,
             width: s.width,
             height: s.height,
+            rotation: s.rotation,
             isLandmark: s.isLandmark,
             mode: item.mode,
             distanceCm: cm,
@@ -836,18 +843,22 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (!surveyTarget) return { halfW: 0, halfH: 0 };
     if (surveyTarget.kind === 'newStructure') {
       const isL = newStructure.type === 'landmark';
-      return {
-        halfW: isL ? 0 : (Number(newStructure.width) || 200) / 2,
-        halfH: isL ? 0 : (Number(newStructure.height) || 200) / 2,
-      };
+      if (isL) return { halfW: 0, halfH: 0 };
+      return getRotatedHalfExtents(
+        Number(newStructure.width) || 200,
+        Number(newStructure.height) || 200,
+        Number(newStructure.rotation) || 0
+      );
     }
     if (surveyTarget.kind === 'structure') {
       const st = structures?.find((s) => s.id === surveyTarget.structureId);
       const isL = st?.type === 'landmark';
-      return {
-        halfW: isL ? 0 : (Number(st?.width) || 200) / 2,
-        halfH: isL ? 0 : (Number(st?.height) || 200) / 2,
-      };
+      if (isL) return { halfW: 0, halfH: 0 };
+      return getRotatedHalfExtents(
+        Number(st?.width) || 200,
+        Number(st?.height) || 200,
+        Number(st?.rotation) || 0
+      );
     }
     return { halfW: 0, halfH: 0 };
   }, [surveyTarget, newStructure, structures]);
@@ -1176,15 +1187,23 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       await fb.add('structures', {
         id: uuidv4(),
         terrainId: selectedTerrainId,
-        name: newStructure.name || (newStructure.type === 'landmark' ? 'Repère' : 'Élément fixe'),
+        name:
+          newStructure.name ||
+          (newStructure.type === 'landmark'
+            ? 'Repère'
+            : newStructure.type === 'fence'
+              ? 'Clôture'
+              : 'Élément fixe'),
         type: newStructure.type,
         positions: [{ x, y }],
         width: newStructure.width,
         height: newStructure.height,
+        rotation: newStructure.type === 'landmark' ? 0 : (Number(newStructure.rotation) || 0),
         color: newStructure.color,
         icon: newStructure.icon,
       } as any);
       setIsAddingStructure(false);
+      setStructureLineStart(null);
       setMousePos(null);
       setSurveyTarget(null);
     }
@@ -1247,6 +1266,77 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
 
+    const isTwoPointStructureDraw =
+      Boolean(redrawingStructureId) ||
+      (isAddingStructure && newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints');
+
+    if (isTwoPointStructureDraw) {
+      const snapTarget = findNearestSnapPoint(
+        rawCmX,
+        rawCmY,
+        snapPoints,
+        Math.max(16, 20 / Math.max(0.1, zoom)),
+        redrawingStructureId || undefined
+      );
+      const ptX = snapTarget
+        ? snapTarget.x
+        : snapToGrid
+          ? Math.round(rawCmX / snapStep) * snapStep
+          : Math.round(rawCmX);
+      const ptY = snapTarget
+        ? snapTarget.y
+        : snapToGrid
+          ? Math.round(rawCmY / snapStep) * snapStep
+          : Math.round(rawCmY);
+
+      if (!structureLineStart) {
+        setStructureLineStart({ x: ptX, y: ptY });
+        return;
+      }
+
+      const dx = ptX - structureLineStart.x;
+      const dy = ptY - structureLineStart.y;
+      const len = Math.round(Math.hypot(dx, dy));
+      if (len < 5) return;
+
+      const cx = Math.round((structureLineStart.x + ptX) / 2);
+      const cy = Math.round((structureLineStart.y + ptY) / 2);
+      const angleDeg = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI) * 10) / 10;
+
+      if (redrawingStructureId) {
+        await fb.update('structures', redrawingStructureId, {
+          positions: [{ x: cx, y: cy }],
+          width: len,
+          rotation: angleDeg,
+        });
+        setRedrawingStructureId(null);
+        setStructureLineStart(null);
+        setActiveSnapTarget(null);
+        setMousePos(null);
+        return;
+      }
+
+      await fb.add('structures', {
+        id: uuidv4(),
+        terrainId: selectedTerrainId,
+        name:
+          newStructure.name ||
+          (newStructure.type === 'fence' ? 'Clôture' : 'Élément fixe'),
+        type: newStructure.type,
+        positions: [{ x: cx, y: cy }],
+        width: len,
+        height: Math.max(5, Number(newStructure.height) || 15),
+        rotation: angleDeg,
+        color: newStructure.color,
+        icon: newStructure.icon,
+      } as any);
+      setIsAddingStructure(false);
+      setStructureLineStart(null);
+      setActiveSnapTarget(null);
+      setMousePos(null);
+      return;
+    }
+
     const isStructureOp = isAddingStructure;
     const aligned = isStructureOp
       ? {
@@ -1273,15 +1363,23 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       await fb.add("structures", {
         id: uuidv4(),
         terrainId: selectedTerrainId,
-        name: newStructure.name || (newStructure.type === 'landmark' ? 'Repère' : 'Élément fixe'),
+        name:
+          newStructure.name ||
+          (newStructure.type === 'landmark'
+            ? 'Repère'
+            : newStructure.type === 'fence'
+              ? 'Clôture'
+              : 'Élément fixe'),
         type: newStructure.type,
         positions: [{ x: cmX, y: cmY }],
         width: newStructure.width,
         height: newStructure.height,
+        rotation: newStructure.type === 'landmark' ? 0 : (Number(newStructure.rotation) || 0),
         color: newStructure.color,
         icon: newStructure.icon
       } as any);
       setIsAddingStructure(false);
+      setStructureLineStart(null);
       setMousePos(null);
       return;
     }
@@ -1425,19 +1523,35 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     }
     if (draggingStructureId) {
       const structure = structures?.find(s => s.id === draggingStructureId);
+      const { halfW, halfH } =
+        structure?.type === 'landmark'
+          ? { halfW: 0, halfH: 0 }
+          : getRotatedHalfExtents(
+              Number(structure?.width) || 200,
+              Number(structure?.height) || 200,
+              Number(structure?.rotation) || 0
+            );
       return {
         kind: 'structure' as const,
         excludeId: draggingStructureId,
-        radiusX: (Number(structure?.width) || 200) / 2,
-        radiusY: (Number(structure?.height) || 200) / 2,
+        radiusX: halfW,
+        radiusY: halfH,
       };
     }
     if (isAddingStructure) {
+      const { halfW, halfH } =
+        newStructure.type === 'landmark'
+          ? { halfW: 0, halfH: 0 }
+          : getRotatedHalfExtents(
+              Number(newStructure.width) || 200,
+              Number(newStructure.height) || 200,
+              Number(newStructure.rotation) || 0
+            );
       return {
         kind: 'structure' as const,
         excludeId: undefined,
-        radiusX: (Number(newStructure.width) || 200) / 2,
-        radiusY: (Number(newStructure.height) || 200) / 2,
+        radiusX: halfW,
+        radiusY: halfH,
       };
     }
     const treeRef = (isMovingTree || isCopyingTree) && selectedTreeId
@@ -1459,7 +1573,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const mouseY = e.clientY - rect.top;
 
     // Auto-scroll logic
-    if (draggingTreeId || draggingStructureId || isAddingStructure || isAddingTree || isMovingTree || isCopyingTree) {
+    if (draggingTreeId || draggingStructureId || isAddingStructure || redrawingStructureId || isAddingTree || isMovingTree || isCopyingTree) {
       const scrollThreshold = 50;
       const scrollSpeed = 10;
       const parent = containerRef.current.parentElement;
@@ -1544,16 +1658,38 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
 
-    if (toolMode === 'add' || isAddingTree || isAddingStructure || isMovingTree || isCopyingTree) {
-      setActiveSnapTarget(null);
+    if (toolMode === 'add' || isAddingTree || isAddingStructure || redrawingStructureId || isMovingTree || isCopyingTree) {
       const rawCmX = mouseX / zoom;
       const rawCmY = mouseY / zoom;
-      if (isAddingStructure) {
+      const isTwoPointDraw =
+        Boolean(redrawingStructureId) ||
+        (isAddingStructure && newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints');
+
+      if (isTwoPointDraw) {
+        const snapTarget = findNearestSnapPoint(
+          rawCmX,
+          rawCmY,
+          snapPoints,
+          Math.max(16, 20 / Math.max(0.1, zoom)),
+          redrawingStructureId || undefined
+        );
+        setActiveSnapTarget(snapTarget);
+        setActiveAlignGuides([]);
+        if (snapTarget) {
+          setMousePos({ x: snapTarget.x * zoom, y: snapTarget.y * zoom });
+        } else {
+          const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
+          const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+          setMousePos({ x: cmX * zoom, y: cmY * zoom });
+        }
+      } else if (isAddingStructure) {
+        setActiveSnapTarget(null);
         const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
         const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
         setActiveAlignGuides([]);
         setMousePos({ x: cmX * zoom, y: cmY * zoom });
       } else {
+        setActiveSnapTarget(null);
         const aligned = computeAlignmentAndSnap(
           rawCmX,
           rawCmY,
@@ -1647,7 +1783,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleTreeMouseDown = (e: React.MouseEvent, treeId: string) => {
     e.stopPropagation();
-    if (isMeasuring || isMovingTree || isCopyingTree || isAddingStructure) return;
+    if (isMeasuring || isMovingTree || isCopyingTree || isAddingStructure || Boolean(redrawingStructureId)) return;
     
     // Only start dragging if plan is not locked and tree is not locked
     const tree = trees?.find(t => t.id === treeId);
@@ -1687,6 +1823,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   };
 
   const handleStructureClick = (e: React.MouseEvent, structureId: string) => {
+    if (isAddingStructure || Boolean(redrawingStructureId)) {
+      return;
+    }
     e.stopPropagation();
     if (isMeasuring) {
       if (activeSnapTarget) {
@@ -2252,6 +2391,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       setEditingStructureId(null);
                       openSurveyForTarget({ kind: 'structure', structureId: structure.id });
                     }}
+                    onRedrawDiagonal={
+                      structure.type === 'landmark'
+                        ? undefined
+                        : () => {
+                            setEditingStructureId(null);
+                            setIsAddingStructure(false);
+                            setRedrawingStructureId(structure.id);
+                            setStructureLineStart(null);
+                          }
+                    }
                   />
                 );
               })()}
@@ -2708,7 +2857,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 )}
                 <button
                   onClick={() => {
-                    setIsAddingStructure(!isAddingStructure);
+                    const next = !isAddingStructure;
+                    setIsAddingStructure(next);
+                    setRedrawingStructureId(null);
+                    setStructureLineStart(null);
+                    setActiveSnapTarget(null);
                     setIsAddingTree(false);
                     setSelectedTreeId(null);
                   }}
@@ -2834,122 +2987,301 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               </div>
             )}
 
-            {isAddingStructure && (
-              <div className="mb-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-4">
-                <div className="flex justify-between items-center">
-                  <h4 className="text-sm font-medium text-emerald-800">Ajouter un repère ou bâtiment</h4>
-                  <div className="flex gap-2">
-                    <button 
-                      onClick={() => setNewStructure({...newStructure, type: 'building', icon: 'Home', color: '#78716c'})}
-                      className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs transition-all ${newStructure.type === 'building' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+            {redrawingStructureId && (() => {
+              const targetStruct = structures?.find((s: any) => s.id === redrawingStructureId);
+              return (
+                <div className="mb-3 px-4 py-2.5 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                  <div className="flex items-center gap-2">
+                    <RotateCw className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      <strong>Redessiner « {targetStruct?.name || 'Élément'} » en diagonale :</strong>{' '}
+                      {structureLineStart
+                        ? 'Cliquez maintenant sur le point d’arrivée (aimanté aux repères et à la grille).'
+                        : 'Cliquez sur le point de départ sur le plan.'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {structureLineStart && (
+                      <button
+                        type="button"
+                        onClick={() => setStructureLineStart(null)}
+                        className="px-2.5 py-1 bg-white border border-amber-300 rounded-lg text-amber-900 hover:bg-amber-100 font-medium cursor-pointer"
+                      >
+                        Reprendre le 1er point
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRedrawingStructureId(null);
+                        setStructureLineStart(null);
+                        setActiveSnapTarget(null);
+                      }}
+                      className="px-2.5 py-1 bg-amber-600 text-white rounded-lg hover:bg-amber-700 font-medium cursor-pointer"
                     >
-                      <Home className="w-3.5 h-3.5" /> Bâtiment
-                    </button>
-                    <button 
-                      onClick={() => setNewStructure({...newStructure, type: 'landmark', icon: 'MapPin', color: 'transparent'})}
-                      className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs transition-all ${newStructure.type === 'landmark' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
-                    >
-                      <MapIcon className="w-3.5 h-3.5" /> Repère visuel
+                      Annuler
                     </button>
                   </div>
                 </div>
+              );
+            })()}
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  {newStructure.type === 'landmark' ? (
-                    <div className="md:col-span-2">
-                      <label className="block text-xs font-medium text-stone-600 mb-2">Icône du repère</label>
-                      <div className="flex flex-wrap gap-2">
-                        {[
-                          { id: 'Home', icon: Home, label: 'Maison' },
-                          { id: 'Square', icon: Square, label: 'Cabanon' },
-                          { id: 'Trees', icon: Trees, label: 'Bosquet' },
-                          { id: 'Flower2', icon: Flower2, label: 'Puits' },
-                          { id: 'MapIcon', icon: MapIcon, label: 'Portail' },
-                          { id: 'ImageIcon', icon: ImageIcon, label: 'Mur' },
-                          { id: 'Shrub', icon: Shrub, label: 'Haie' },
-                          { id: 'Palmtree', icon: Palmtree, label: 'Point d\'eau' }
-                        ].map(item => {
-                          const Icon = item.icon;
-                          return (
-                            <button
-                              key={item.id}
-                              onClick={() => setNewStructure({...newStructure, icon: item.id})}
-                              className={`p-2 rounded-lg border flex flex-col items-center gap-1 transition-all ${newStructure.icon === item.id ? 'bg-emerald-100 border-emerald-300 text-emerald-700' : 'bg-white border-stone-200 text-stone-400 hover:bg-stone-50'}`}
-                              title={item.label}
-                            >
-                              <Icon className="w-5 h-5" />
-                              <span className="text-[10px]">{item.label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+            {isAddingStructure && (() => {
+              const isLinearType = newStructure.type === 'fence';
+              return (
+                <div className="mb-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-4">
+                  <div className="flex flex-wrap justify-between items-center gap-2">
+                    <h4 className="text-sm font-medium text-emerald-800">Ajouter un élément fixe</h4>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setStructurePlacementMode('point');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'building',
+                            icon: 'Home',
+                            color: newStructure.type === 'landmark' ? '#78716c' : newStructure.color,
+                            width: newStructure.type === 'fence' ? 200 : newStructure.width,
+                            height: newStructure.type === 'fence' ? 200 : newStructure.height,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'building' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                      >
+                        <Home className="w-3.5 h-3.5" /> Bâtiment
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setStructurePlacementMode('twoPoints');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'fence',
+                            icon: 'Square',
+                            color: '#44403c',
+                            width: 400,
+                            height: 15,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'fence' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                      >
+                        <Ruler className="w-3.5 h-3.5" /> Clôture / Mur
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setStructurePlacementMode('point');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'landmark',
+                            icon: 'MapPin',
+                            color: 'transparent',
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'landmark' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                      >
+                        <MapIcon className="w-3.5 h-3.5" /> Repère visuel
+                      </button>
                     </div>
-                  ) : (
-                    <div>
-                      <label className="block text-xs font-medium text-stone-600 mb-1">Couleur</label>
-                      <div className="flex flex-wrap gap-2">
-                        {['#78716c', '#44403c', '#0c4a6e', '#1e3a8a', '#701a75', '#831843'].map(c => (
-                          <button 
-                            key={c}
-                            onClick={() => setNewStructure({...newStructure, color: c})}
-                            className={`w-6 h-6 rounded-full border-2 ${newStructure.color === c ? 'border-emerald-500 scale-110' : 'border-transparent'}`}
-                            style={{ backgroundColor: c }}
-                          />
-                        ))}
-                      </div>
+                  </div>
+
+                  {newStructure.type !== 'landmark' && (
+                    <div className="flex flex-wrap items-center gap-2 bg-white/80 p-2 rounded-lg border border-emerald-200/80">
+                      <span className="text-xs font-medium text-stone-700 mr-1">Mode de pose :</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructurePlacementMode('twoPoints');
+                          setStructureLineStart(null);
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                          structurePlacementMode === 'twoPoints'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                        }`}
+                      >
+                        Tracer en diagonale (2 clics)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructurePlacementMode('point');
+                          setStructureLineStart(null);
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                          structurePlacementMode === 'point'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                        }`}
+                      >
+                        Placement simple (1 clic + angle)
+                      </button>
                     </div>
                   )}
 
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-xs font-medium text-stone-600 mb-1">Largeur (cm)</label>
-                        <input 
-                          type="number" 
-                          value={newStructure.width} 
-                          onChange={e => setNewStructure({...newStructure, width: Number(e.target.value)})}
-                          className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm"
-                        />
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {newStructure.type === 'landmark' ? (
+                      <div className="md:col-span-2">
+                        <label className="block text-xs font-medium text-stone-600 mb-2">Icône du repère</label>
+                        <div className="flex flex-wrap gap-2">
+                          {[
+                            { id: 'Home', icon: Home, label: 'Maison' },
+                            { id: 'Square', icon: Square, label: 'Cabanon' },
+                            { id: 'Trees', icon: Trees, label: 'Bosquet' },
+                            { id: 'Flower2', icon: Flower2, label: 'Puits' },
+                            { id: 'MapIcon', icon: MapIcon, label: 'Portail' },
+                            { id: 'ImageIcon', icon: ImageIcon, label: 'Mur' },
+                            { id: 'Shrub', icon: Shrub, label: 'Haie' },
+                            { id: 'Palmtree', icon: Palmtree, label: 'Point d\'eau' }
+                          ].map(item => {
+                            const Icon = item.icon;
+                            return (
+                              <button
+                                key={item.id}
+                                onClick={() => setNewStructure({...newStructure, icon: item.id})}
+                                className={`p-2 rounded-lg border flex flex-col items-center gap-1 transition-all ${newStructure.icon === item.id ? 'bg-emerald-100 border-emerald-300 text-emerald-700' : 'bg-white border-stone-200 text-stone-400 hover:bg-stone-50'}`}
+                                title={item.label}
+                              >
+                                <Icon className="w-5 h-5" />
+                                <span className="text-[10px]">{item.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
+                    ) : (
                       <div>
-                        <label className="block text-xs font-medium text-stone-600 mb-1">Longueur (cm)</label>
-                        <input 
-                          type="number" 
-                          value={newStructure.height} 
-                          onChange={e => setNewStructure({...newStructure, height: Number(e.target.value)})}
-                          className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm"
+                        <label className="block text-xs font-medium text-stone-600 mb-1">Couleur</label>
+                        <div className="flex flex-wrap gap-2">
+                          {['#78716c', '#44403c', '#0c4a6e', '#1e3a8a', '#701a75', '#831843', '#059669', '#b45309'].map(c => (
+                            <button
+                              key={c}
+                              type="button"
+                              onClick={() => setNewStructure({...newStructure, color: c})}
+                              className={`w-6 h-6 rounded-full border-2 ${newStructure.color === c ? 'border-emerald-500 scale-110' : 'border-transparent'}`}
+                              style={{ backgroundColor: c }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-3 md:col-span-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {!(newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints') && (
+                          <div>
+                            <label className="block text-xs font-medium text-stone-600 mb-1">
+                              {isLinearType ? 'Longueur (cm)' : 'Largeur (cm)'}
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              value={newStructure.width}
+                              onChange={e => setNewStructure({...newStructure, width: Number(e.target.value)})}
+                              className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
+                            />
+                          </div>
+                        )}
+                        <div>
+                          <label className="block text-xs font-medium text-stone-600 mb-1">
+                            {isLinearType || structurePlacementMode === 'twoPoints' ? 'Épaisseur (cm)' : 'Hauteur (cm)'}
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            value={newStructure.height}
+                            onChange={e => setNewStructure({...newStructure, height: Number(e.target.value)})}
+                            className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
+                          />
+                        </div>
+                        {newStructure.type !== 'landmark' && structurePlacementMode === 'point' && (
+                          <div>
+                            <label className="block text-xs font-medium text-stone-600 mb-1">Angle (°)</label>
+                            <input
+                              type="number"
+                              min="-180"
+                              max="180"
+                              step="0.5"
+                              value={newStructure.rotation}
+                              onChange={e => setNewStructure({...newStructure, rotation: parseFloat(e.target.value) || 0})}
+                              className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white font-mono"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {newStructure.type !== 'landmark' && structurePlacementMode === 'point' && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-stone-500 mr-1">Angle rapide :</span>
+                          {[-45, -30, 0, 30, 45, 90].map((deg) => (
+                            <button
+                              key={deg}
+                              type="button"
+                              onClick={() => setNewStructure({ ...newStructure, rotation: deg })}
+                              className={`px-2 py-0.5 rounded text-[11px] font-medium border cursor-pointer ${
+                                Math.abs((newStructure.rotation || 0) - deg) < 0.2
+                                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                                  : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-100'
+                              }`}
+                            >
+                              {deg > 0 ? `+${deg}°` : `${deg}°`}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-xs font-medium text-stone-600 mb-1">Nom de l'élément</label>
+                        <input
+                          type="text"
+                          placeholder={isLinearType ? 'Ex: Clôture Est, Haie...' : 'Ex: Maison, Portail...'}
+                          value={newStructure.name}
+                          onChange={e => setNewStructure({...newStructure, name: e.target.value})}
+                          className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
                         />
                       </div>
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-stone-600 mb-1">Nom de l'élément</label>
-                      <input 
-                        type="text" 
-                        placeholder="Ex: Maison, Portail..."
-                        value={newStructure.name} 
-                        onChange={e => setNewStructure({...newStructure, name: e.target.value})}
-                        className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm"
-                      />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-stone-600 italic flex items-center gap-2">
+                      <MousePointer2 className="w-4 h-4 shrink-0" />
+                      {newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints'
+                        ? structureLineStart
+                          ? 'Cliquez maintenant sur le point d’arrivée de la clôture / élément sur le plan.'
+                          : 'Cliquez sur le point de départ, puis sur le point d’arrivée pour tracer en diagonale (aimanté aux repères et à la grille).'
+                        : 'Cliquez sur le plan pour placer l’élément.'}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      {structurePlacementMode === 'twoPoints' && structureLineStart && (
+                        <button
+                          type="button"
+                          onClick={() => setStructureLineStart(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 text-xs font-medium hover:bg-emerald-100 cursor-pointer"
+                        >
+                          Annuler le 1er point
+                        </button>
+                      )}
+                      {structurePlacementMode === 'point' && (
+                        <button
+                          type="button"
+                          onClick={() => openSurveyForTarget({ kind: 'newStructure' })}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          <Compass className="w-3.5 h-3.5" />
+                          <span>Placer par cotes (bords)</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
-                
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs text-stone-500 italic flex items-center gap-2">
-                    <MousePointer2 className="w-4 h-4" />
-                    Cliquez sur le plan pour placer l'élément.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => openSurveyForTarget({ kind: 'newStructure' })}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors cursor-pointer"
-                  >
-                    <Compass className="w-3.5 h-3.5" />
-                    <span>Placer par cotes (bords)</span>
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="print:block hidden mb-8">
               <h1 className="text-2xl font-serif font-bold text-stone-900 mb-2">Plan du Verger: {selectedTerrain?.value}</h1>
@@ -3023,31 +3355,36 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   return structure.positions.map((p, idx) => {
                     const width = (structure.width || 200) * zoom;
                     const height = (structure.height || 200) * zoom;
+                    const isLandmark = structure.type === 'landmark';
+                    const rotation = isLandmark ? 0 : (Number(structure.rotation) || 0);
+                    const isThin = !isLandmark && height < 22;
+                    const hitWidth = isLandmark ? width : Math.max(18, width);
+                    const hitHeight = isLandmark ? height : Math.max(18, height);
+                    const visualHeight = isLandmark ? height : Math.max(5, height);
                     const isDragging = draggingStructureId === structure.id;
-                    const Icon = (structure.type === 'landmark' && structure.icon && ICON_MAP[structure.icon as keyof typeof ICON_MAP]) ? ICON_MAP[structure.icon as keyof typeof ICON_MAP] : null;
-                    
-                    const left = isDragging && mousePos 
-                      ? mousePos.x - (width / 2)
-                      : (p.x * zoom) - (width / 2);
-                    const top = isDragging && mousePos
-                      ? mousePos.y - (height / 2)
-                      : (p.y * zoom) - (height / 2);
-                    
+                    const Icon = (isLandmark && structure.icon && ICON_MAP[structure.icon as keyof typeof ICON_MAP]) ? ICON_MAP[structure.icon as keyof typeof ICON_MAP] : null;
+
+                    const centerX = isDragging && mousePos ? mousePos.x : p.x * zoom;
+                    const centerY = isDragging && mousePos ? mousePos.y : p.y * zoom;
+                    const left = centerX - hitWidth / 2;
+                    const top = centerY - hitHeight / 2;
+
                     return (
                       <div
                         key={`${structure.id}-${idx}`}
                         onMouseDown={(e) => {
+                          if (isAddingStructure || Boolean(redrawingStructureId)) return;
                           e.stopPropagation();
                           if (e.button !== 0) return; // Only left click
                           if (isMeasuring || isPlanLocked || !containerRef.current) return;
-                          
+
                           const rect = containerRef.current.getBoundingClientRect();
                           const mouseX = e.clientX - rect.left;
                           const mouseY = e.clientY - rect.top;
-                          
+
                           const elementCenterX = p.x * zoom;
                           const elementCenterY = p.y * zoom;
-                          
+
                           setDragOffset({
                             x: mouseX - elementCenterX,
                             y: mouseY - elementCenterY
@@ -3057,26 +3394,59 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           setIsActuallyDragging(false);
                         }}
                         onClick={(e) => handleStructureClick(e, structure.id)}
-                        className={`absolute flex items-center justify-center shadow-sm cursor-move hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-shadow group ${isDragging ? 'z-30 ring-2 ring-emerald-500 opacity-70' : ''}`}
+                        className={`absolute flex items-center justify-center cursor-move hover:z-10 group ${isDragging ? 'z-30 opacity-70' : ''}`}
                         style={{
                           left,
                           top,
-                          width,
-                          height,
-                          backgroundColor: structure.type === 'landmark' ? 'transparent' : `${structure.color || '#78716c'}80`,
-                          border: structure.type === 'landmark' ? 'none' : `2px solid ${structure.color || '#78716c'}`,
-                          borderRadius: '8px'
+                          width: hitWidth,
+                          height: hitHeight,
+                          transform: rotation ? `rotate(${rotation}deg)` : undefined,
+                          transformOrigin: 'center center',
                         }}
-                        title={`${structure.name}\n${structure.width}x${structure.height}cm\nGlissez pour déplacer, Cliquez pour retirer`}
+                        title={`${structure.name}\n${structure.width}x${structure.height}cm${rotation ? ` · ${rotation}°` : ''}\nGlissez pour déplacer, Cliquez pour modifier`}
                       >
-                        {Icon ? (
-                          <Icon className="w-1/2 h-1/2 text-stone-600 opacity-80" />
+                        {isLandmark ? (
+                          Icon ? (
+                            <Icon className="w-1/2 h-1/2 text-stone-600 opacity-80" />
+                          ) : (
+                            <span className="text-xs font-medium text-stone-700 px-1 text-center leading-tight">{structure.name}</span>
+                          )
                         ) : (
-                          <span className="text-xs font-medium text-white drop-shadow-md px-1 text-center leading-tight">{structure.name}</span>
+                          <div
+                            className={`relative flex items-center justify-center shadow-sm transition-shadow group-hover:ring-2 group-hover:ring-emerald-400 ${isDragging ? 'ring-2 ring-emerald-500' : ''}`}
+                            style={{
+                              width,
+                              height: visualHeight,
+                              backgroundColor: `${structure.color || '#78716c'}85`,
+                              border: `${isThin ? 1.5 : 2}px solid ${structure.color || '#78716c'}`,
+                              borderRadius: isThin ? '4px' : '8px',
+                            }}
+                          >
+                            {isThin ? (
+                              structure.name && (
+                                <span
+                                  className="absolute -top-5 left-1/2 -translate-x-1/2 bg-stone-800/85 text-white text-[10px] font-medium px-1.5 py-0.5 rounded shadow-sm whitespace-nowrap pointer-events-none"
+                                >
+                                  {structure.name}
+                                </span>
+                              )
+                            ) : (
+                              <span className="text-xs font-medium text-white drop-shadow-md px-1 text-center leading-tight">
+                                {structure.name}
+                              </span>
+                            )}
+                          </div>
                         )}
 
                         {showCoordinates && !showPollinationLayer && (
-                          <div className="absolute -bottom-5 left-1/2 -translate-x-1/2 bg-stone-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-stone-600">
+                          <div
+                            className="absolute -bottom-5 left-1/2 bg-stone-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-stone-600"
+                            style={{
+                              transform: rotation
+                                ? `translateX(-50%) rotate(${-rotation}deg)`
+                                : 'translateX(-50%)',
+                            }}
+                          >
                             {Math.round(p.x)}, {Math.round(p.y)}
                           </div>
                         )}
@@ -3349,8 +3719,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </div>
                       )}
 
-                      {/* Active Snapped Ruler Tool */}
-                      {isMeasuring && activeSnapTarget && (
+                      {/* Active Snapped Ruler or Diagonal Structure Tool */}
+                      {(isMeasuring ||
+                        Boolean(redrawingStructureId) ||
+                        (isAddingStructure && newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints')) &&
+                        activeSnapTarget && (
                         <div
                           className="absolute pointer-events-none z-30"
                           style={{
@@ -3366,6 +3739,63 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           </div>
                         </div>
                       )}
+
+                      {((isAddingStructure && newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints') ||
+                        Boolean(redrawingStructureId)) &&
+                        structureLineStart &&
+                        mousePos && (() => {
+                          const curX = Math.round(mousePos.x / zoom);
+                          const curY = Math.round(mousePos.y / zoom);
+                          const dx = curX - structureLineStart.x;
+                          const dy = curY - structureLineStart.y;
+                          const len = Math.round(Math.hypot(dx, dy));
+                          const angleDeg = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI) * 10) / 10;
+                          const redrawStruct = redrawingStructureId
+                            ? structures?.find((s: any) => s.id === redrawingStructureId)
+                            : null;
+                          const thicknessCm = redrawStruct
+                            ? Math.max(5, Number(redrawStruct.height) || 15)
+                            : Math.max(5, Number(newStructure.height) || 15);
+                          const lineColor = redrawStruct?.color || newStructure.color || '#44403c';
+
+                          return (
+                            <div className="absolute pointer-events-none z-30" style={{ left: 0, top: 0, width: '100%', height: '100%' }}>
+                              <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
+                                <line
+                                  x1={structureLineStart.x * zoom}
+                                  y1={structureLineStart.y * zoom}
+                                  x2={mousePos.x}
+                                  y2={mousePos.y}
+                                  stroke={lineColor}
+                                  strokeWidth={Math.max(4, thicknessCm * zoom)}
+                                  strokeOpacity={0.55}
+                                  strokeLinecap="round"
+                                />
+                                <line
+                                  x1={structureLineStart.x * zoom}
+                                  y1={structureLineStart.y * zoom}
+                                  x2={mousePos.x}
+                                  y2={mousePos.y}
+                                  stroke="#059669"
+                                  strokeWidth="1.5"
+                                  strokeDasharray="5 4"
+                                />
+                                <circle cx={structureLineStart.x * zoom} cy={structureLineStart.y * zoom} r="5" fill="#059669" stroke="#ffffff" strokeWidth="1.5" />
+                                <circle cx={mousePos.x} cy={mousePos.y} r="5" fill="#059669" stroke="#ffffff" strokeWidth="1.5" />
+                              </svg>
+                              <div
+                                className="absolute bg-stone-900 text-white text-[10px] px-2 py-1 rounded shadow-md font-mono whitespace-nowrap"
+                                style={{
+                                  left: (structureLineStart.x * zoom + mousePos.x) / 2,
+                                  top: (structureLineStart.y * zoom + mousePos.y) / 2 - 22,
+                                  transform: 'translate(-50%, -50%)',
+                                }}
+                              >
+                                {formatMetersLabel(len)} · {angleDeg}°
+                              </div>
+                            </div>
+                          );
+                        })()}
 
                       {isMeasuring && measureStart && mousePos && (() => {
                         const curX = Math.round(mousePos.x / zoom);
@@ -3403,7 +3833,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       })()}
 
                       {/* Render ghost element */}
-                      {mousePos && !isMeasuring && (() => {
+                      {mousePos &&
+                        !isMeasuring &&
+                        !redrawingStructureId &&
+                        !(isAddingStructure && newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints') && (() => {
                         const hasOverlap = Boolean(activeProximity && activeProximity.overlappingTreeIds.size > 0);
 
                         return (
@@ -3426,24 +3859,36 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 };
                               })() : draggingStructureId ? (() => {
                                 const structure = structures?.find(s => s.id === draggingStructureId);
+                                const wPx = (structure?.width || 200) * zoom;
+                                const hPx = Math.max(5, (structure?.height || 200) * zoom);
+                                const rot = structure?.type === 'landmark' ? 0 : (Number(structure?.rotation) || 0);
                                 return {
-                                  left: mousePos.x - ((structure?.width || 200) * zoom) / 2,
-                                  top: mousePos.y - ((structure?.height || 200) * zoom) / 2,
-                                  width: (structure?.width || 200) * zoom,
-                                  height: (structure?.height || 200) * zoom,
+                                  left: mousePos.x - wPx / 2,
+                                  top: mousePos.y - hPx / 2,
+                                  width: wPx,
+                                  height: hPx,
                                   backgroundColor: `${structure?.color || '#78716c'}60`,
                                   border: `2px dashed ${structure?.color || '#78716c'}`,
-                                  borderRadius: '8px'
+                                  borderRadius: hPx < 22 ? '4px' : '8px',
+                                  transform: rot ? `rotate(${rot}deg)` : undefined,
+                                  transformOrigin: 'center center',
                                 };
-                              })() : isAddingStructure ? {
-                                left: mousePos.x - ((newStructure.width || 200) * zoom) / 2,
-                                top: mousePos.y - ((newStructure.height || 200) * zoom) / 2,
-                                width: (newStructure.width || 200) * zoom,
-                                height: (newStructure.height || 200) * zoom,
-                                backgroundColor: `${newStructure.color}60`,
-                                border: `2px dashed ${newStructure.color}`,
-                                borderRadius: '8px'
-                              } : (toolMode === 'add' || isAddingTree || isMovingTree || isCopyingTree) ? (() => {
+                              })() : isAddingStructure ? (() => {
+                                const wPx = (newStructure.width || 200) * zoom;
+                                const hPx = Math.max(5, (newStructure.height || 200) * zoom);
+                                const rot = newStructure.type === 'landmark' ? 0 : (Number(newStructure.rotation) || 0);
+                                return {
+                                  left: mousePos.x - wPx / 2,
+                                  top: mousePos.y - hPx / 2,
+                                  width: wPx,
+                                  height: hPx,
+                                  backgroundColor: `${newStructure.color}60`,
+                                  border: `2px dashed ${newStructure.color}`,
+                                  borderRadius: hPx < 22 ? '4px' : '8px',
+                                  transform: rot ? `rotate(${rot}deg)` : undefined,
+                                  transformOrigin: 'center center',
+                                };
+                              })() : (toolMode === 'add' || isAddingTree || isMovingTree || isCopyingTree) ? (() => {
                                 const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim());
                                 const spacing = newTree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
                                 const color = hasOverlap ? '#ef4444' : (newTree.color || '#10b981');
@@ -3555,16 +4000,34 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   );
                                 }
                                 if (c.kind === 'structDist') {
-                                  const r =
-                                    c.isLandmark || c.mode === 'center'
-                                      ? c.distanceCm
-                                      : c.distanceCm + Math.min(c.width, c.height) / 2;
+                                  if (c.isLandmark || c.mode === 'center') {
+                                    return (
+                                      <circle
+                                        key={`sv-${c.id}`}
+                                        cx={c.x * zoom}
+                                        cy={c.y * zoom}
+                                        r={c.distanceCm * zoom}
+                                        fill="none"
+                                        stroke="#0284c7"
+                                        strokeWidth="1.5"
+                                        strokeDasharray="5 4"
+                                        opacity={0.55}
+                                      />
+                                    );
+                                  }
+                                  const wCm = c.width + c.distanceCm * 2;
+                                  const hCm = c.height + c.distanceCm * 2;
+                                  const rxPx = c.distanceCm * zoom;
                                   return (
-                                    <circle
+                                    <rect
                                       key={`sv-${c.id}`}
-                                      cx={c.x * zoom}
-                                      cy={c.y * zoom}
-                                      r={r * zoom}
+                                      x={(c.x - wCm / 2) * zoom}
+                                      y={(c.y - hCm / 2) * zoom}
+                                      width={wCm * zoom}
+                                      height={hCm * zoom}
+                                      rx={rxPx}
+                                      ry={rxPx}
+                                      transform={c.rotation ? `rotate(${c.rotation} ${c.x * zoom} ${c.y * zoom})` : undefined}
                                       fill="none"
                                       stroke="#0284c7"
                                       strokeWidth="1.5"
@@ -4155,7 +4618,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               const sw = Number(stObj.width) || 200;
                               const sh = Number(stObj.height) || 200;
                               const isLandmark = stObj.type === 'landmark';
-                              const edgePt = getNearestPointOnStructureEdge(posX, posY, sx, sy, sw, sh, isLandmark ? 'center' : 'edge');
+                              const edgePt = getNearestPointOnStructureEdge(
+                                posX,
+                                posY,
+                                sx,
+                                sy,
+                                sw,
+                                sh,
+                                isLandmark ? 'center' : 'edge',
+                                Number(stObj.rotation) || 0
+                              );
                               return {
                                 id: stObj.id,
                                 name: stObj.name || 'Repère',
@@ -4265,12 +4737,41 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           structuresInCurrentTerrain.forEach((s: any) => {
                             const p = s.positions?.[0];
                             if (!p) return;
-                            obstaclesPx.push({
-                              x: p.x * zoom,
-                              y: p.y * zoom,
-                              w: Math.max(28, (Number(s.width) || 200) * zoom),
-                              h: Math.max(28, (Number(s.height) || 200) * zoom),
-                            });
+                            const sw = Number(s.width) || 200;
+                            const sh = Number(s.height) || 200;
+                            const sRot = s.type === 'landmark' ? 0 : (Number(s.rotation) || 0);
+                            if (sRot !== 0 && Math.max(sw, sh) >= Math.min(sw, sh) * 2) {
+                              const rad = (sRot * Math.PI) / 180;
+                              const cos = Math.cos(rad);
+                              const sin = Math.sin(rad);
+                              const isHoriz = sw >= sh;
+                              const span = isHoriz ? sw : sh;
+                              const thick = Math.max(22, Math.min(sw, sh) * zoom);
+                              const samples = Math.max(3, Math.min(9, Math.ceil((span * zoom) / 40)));
+                              for (let i = 0; i < samples; i++) {
+                                const t = samples === 1 ? 0 : -0.5 + i / (samples - 1);
+                                const offset = t * span;
+                                const sx = isHoriz ? p.x + offset * cos : p.x - offset * sin;
+                                const sy = isHoriz ? p.y + offset * sin : p.y + offset * cos;
+                                obstaclesPx.push({
+                                  x: sx * zoom,
+                                  y: sy * zoom,
+                                  w: thick,
+                                  h: thick,
+                                });
+                              }
+                            } else {
+                              const { halfW, halfH } =
+                                s.type === 'landmark'
+                                  ? { halfW: 14 / zoom, halfH: 14 / zoom }
+                                  : getRotatedHalfExtents(sw, sh, sRot);
+                              obstaclesPx.push({
+                                x: p.x * zoom,
+                                y: p.y * zoom,
+                                w: Math.max(28, halfW * 2 * zoom),
+                                h: Math.max(28, halfH * 2 * zoom),
+                              });
+                            }
                           });
 
                           const calloutInputs: CoteCalloutInput[] = [];
@@ -4854,6 +5355,45 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     >
                       Quitter le filtre
                     </button>
+                  </div>
+                );
+              }
+
+              if (
+                ((isAddingStructure && newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints') ||
+                  Boolean(redrawingStructureId)) &&
+                mousePos
+              ) {
+                const curX = Math.round(mousePos.x / zoom);
+                const curY = Math.round(mousePos.y / zoom);
+                if (structureLineStart) {
+                  const dx = curX - structureLineStart.x;
+                  const dy = curY - structureLineStart.y;
+                  const len = Math.round(Math.hypot(dx, dy));
+                  const angleDeg = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI) * 10) / 10;
+                  return (
+                    <div className="mt-3 px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50/70 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2 print:hidden">
+                      <span className="font-semibold font-mono">
+                        Tracé diagonal : {formatMetersLabel(len)} · Angle {angleDeg}°
+                      </span>
+                      <span className="text-emerald-700">
+                        {activeSnapTarget
+                          ? `Aimanté sur : ${activeSnapTarget.label}`
+                          : `Arrivée : ${curX} cm, ${curY} cm`}
+                      </span>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="mt-3 px-3.5 py-2 rounded-xl border border-stone-200 bg-stone-50 text-xs text-stone-700 flex flex-wrap items-center justify-between gap-2 print:hidden">
+                    <span className="font-mono font-medium">
+                      Départ : {curX} cm, {curY} cm
+                    </span>
+                    <span className="text-stone-500">
+                      {activeSnapTarget
+                        ? `Aimanté sur : ${activeSnapTarget.label}`
+                        : 'Cliquez le 1er point sur le plan'}
+                    </span>
                   </div>
                 );
               }

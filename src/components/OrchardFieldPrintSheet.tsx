@@ -16,6 +16,7 @@ import {
   TerrainGeometry,
   computeTreeFullSurvey,
   formatMetersLabel,
+  getRotatedHalfExtents,
   getTerrainBoundingBox,
   getTerrainBoundsAt,
   getTreeRadiusCm,
@@ -72,19 +73,28 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
         const width = Number(s.width) || 200;
         const height = Number(s.height) || 200;
         const isLandmark = s.type === 'landmark';
-        const halfW = isLandmark ? 0 : width / 2;
-        const halfH = isLandmark ? 0 : height / 2;
+        const rotation = isLandmark ? 0 : (Number(s.rotation) || 0);
+        const { halfW, halfH } = isLandmark
+          ? { halfW: 0, halfH: 0 }
+          : getRotatedHalfExtents(width, height, rotation);
         const bounds = getTerrainBoundsAt(x, y, terrainGeometry);
         return {
           code: `E${idx + 1}`,
           id: s.id,
           name: s.name || (isLandmark ? 'Repère' : 'Élément fixe'),
-          typeLabel: isLandmark ? 'Repère' : s.type === 'building' ? 'Bâtiment' : 'Élément',
+          typeLabel: isLandmark
+            ? 'Repère'
+            : s.type === 'fence'
+              ? 'Clôture / Mur'
+              : s.type === 'building'
+                ? 'Bâtiment'
+                : 'Élément',
           isLandmark,
           x,
           y,
           width,
           height,
+          rotation,
           color: s.color || '#78716c',
           borders: {
             left: Math.max(0, Math.round(x - halfW - bounds.minX)),
@@ -461,10 +471,11 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
                         ) : (
                           <rect
                             x={st.x - st.width / 2}
-                            y={st.y - st.height / 2}
+                            y={st.y - Math.max(st.height, Math.max(12, terrainW * 0.008)) / 2}
                             width={st.width}
-                            height={st.height}
-                            rx={Math.max(8, terrainW * 0.005)}
+                            height={Math.max(st.height, Math.max(12, terrainW * 0.008))}
+                            rx={Math.min(st.height / 2, Math.max(8, terrainW * 0.005))}
+                            transform={st.rotation ? `rotate(${st.rotation} ${st.x} ${st.y})` : undefined}
                             fill="#e7e5e4"
                             stroke="#44403c"
                             strokeWidth={Math.max(3, terrainW * 0.002)}
@@ -567,7 +578,7 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
                         <td className="border border-stone-300 px-2 py-1.5 font-mono text-[10px]">
                           {st.isLandmark
                             ? 'Point repère'
-                            : `${formatMetersLabel(st.width)} × ${formatMetersLabel(st.height)}`}
+                            : `${formatMetersLabel(st.width)} × ${formatMetersLabel(st.height)}${st.rotation ? ` · ${st.rotation}°` : ''}`}
                         </td>
                         <td className="border border-stone-300 px-2 py-1.5 font-mono">
                           {formatMetersLabel(st.borders.left)}

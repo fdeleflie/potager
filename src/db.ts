@@ -103,6 +103,7 @@ export interface Structure {
   positions: {x: number, y: number}[];
   width?: number;
   height?: number;
+  rotation?: number; // degrees clockwise
   color?: string;
   icon?: string;
   isBackground?: boolean;
