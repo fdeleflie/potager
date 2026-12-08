@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
-import { Check, CheckCircle2, Compass, Crosshair, Home, Info, Plus, RotateCcw, Ruler, ShieldCheck, Trash2, Trees, AlertTriangle, X, ClipboardList, MapPin, Printer } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, CheckCircle2, Compass, Crosshair, Flower2, Home, Info, Plus, RotateCcw, Ruler, ShieldCheck, Trash2, Trees, AlertTriangle, X, ClipboardList, MapPin, Printer } from 'lucide-react';
 import { formatMetersLabel, SurveySolveResult, TreeFullSurvey, TerrainGeometry, computeTreeFullSurvey, getRotatedHalfExtents, getTerrainBoundingBox, getTerrainBoundsAt, getTreeRadiusCm } from '../utils/orchardGeometry';
 import { SureCoteRecord } from '../db';
 import { printElement } from '../utils/common';
+import { analyzeOrchardPollinationForTree, OrchardTreePollinationAnalysis } from '../utils/harvestStorageData';
 
 export type SurveyExtraInput =
   | { id: string; kind: 'structDist'; structureId: string; mode: 'edge' | 'center'; value: string }
@@ -1488,6 +1489,569 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
                     </tbody>
                   </table>
                 )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface OrchardPollinationPrintSheetProps {
+  isOpen: boolean;
+  onClose: () => void;
+  terrainName: string;
+  placedTrees: any[];
+  config: any[];
+  encyclopedia: any[];
+  initialSelectedTreeId?: string | null;
+}
+
+export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheetProps> = ({
+  isOpen,
+  onClose,
+  terrainName,
+  placedTrees,
+  config,
+  encyclopedia,
+  initialSelectedTreeId,
+}) => {
+  const [scopeMode, setScopeMode] = useState<'all' | 'selection'>('all');
+  const [selectedVarietyKeys, setSelectedVarietyKeys] = useState<string[]>([]);
+  const [hideTooFar, setHideTooFar] = useState(false);
+  const [includeIncompatibles, setIncludeIncompatibles] = useState(false);
+  const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
+
+  const getVarietyKey = (t: any) =>
+    `${(t?.species || 'Arbre').trim().toLowerCase()}||${(t?.variety || '').trim().toLowerCase()}`;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (initialSelectedTreeId) {
+      const target = (placedTrees || []).find((t) => t.id === initialSelectedTreeId);
+      if (target) {
+        setScopeMode('selection');
+        setSelectedVarietyKeys([getVarietyKey(target)]);
+        return;
+      }
+    }
+    setScopeMode('all');
+  }, [isOpen, initialSelectedTreeId, placedTrees]);
+
+  const treeAnalyses = useMemo(() => {
+    const valid = [...(placedTrees || [])]
+      .filter((t) => t && t.positionX !== undefined && t.positionY !== undefined)
+      .sort((a, b) => {
+        const sp = (a.species || '').localeCompare(b.species || '', 'fr');
+        if (sp !== 0) return sp;
+        const vr = (a.variety || '').localeCompare(b.variety || '', 'fr');
+        if (vr !== 0) return vr;
+        const dy = (Number(a.positionY) || 0) - (Number(b.positionY) || 0);
+        if (Math.abs(dy) > 50) return dy;
+        return (Number(a.positionX) || 0) - (Number(b.positionX) || 0);
+      });
+
+    const keyCounts = new Map<string, number>();
+    valid.forEach((t) => {
+      const k = getVarietyKey(t);
+      keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+    });
+    const keySeen = new Map<string, number>();
+
+    return valid.map((tree): {
+      tree: any;
+      varietyKey: string;
+      instanceIndex: number;
+      hasDuplicates: boolean;
+      analysis: OrchardTreePollinationAnalysis;
+    } => {
+      const varietyKey = getVarietyKey(tree);
+      const nextIdx = (keySeen.get(varietyKey) || 0) + 1;
+      keySeen.set(varietyKey, nextIdx);
+      const hasDuplicates = (keyCounts.get(varietyKey) || 1) > 1;
+      return {
+        tree,
+        varietyKey,
+        instanceIndex: nextIdx,
+        hasDuplicates,
+        analysis: analyzeOrchardPollinationForTree(tree, valid, config, encyclopedia),
+      };
+    });
+  }, [placedTrees, config, encyclopedia]);
+
+  const varietyOptions = useMemo(() => {
+    const map = new Map<
+      string,
+      { key: string; species: string; variety: string; label: string; count: number }
+    >();
+    treeAnalyses.forEach(({ tree, varietyKey }) => {
+      const existing = map.get(varietyKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const species = tree.species || 'Arbre';
+        const variety = tree.variety || '';
+        map.set(varietyKey, {
+          key: varietyKey,
+          species,
+          variety,
+          label: variety ? `${variety} (${species})` : `${species} (sans variété)`,
+          count: 1,
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'fr'));
+  }, [treeAnalyses]);
+
+  const displayedAnalyses = useMemo(() => {
+    if (scopeMode === 'all') return treeAnalyses;
+    const selectedSet = new Set(selectedVarietyKeys);
+    return treeAnalyses.filter((item) => selectedSet.has(item.varietyKey));
+  }, [treeAnalyses, scopeMode, selectedVarietyKeys]);
+
+  const stats = useMemo(() => {
+    let missingCount = 0;
+    displayedAnalyses.forEach(({ analysis }) => {
+      if (
+        analysis.targetProfile.needsCrossPollinator &&
+        analysis.pollinatedBy.filter((p) => p.distanceQuality !== 'too_far').length === 0
+      ) {
+        missingCount += 1;
+      }
+    });
+    return {
+      total: displayedAnalyses.length,
+      missingCount,
+    };
+  }, [displayedAnalyses]);
+
+  if (!isOpen) return null;
+
+  const toggleVarietyKey = (key: string) => {
+    setSelectedVarietyKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const handlePrint = () => {
+    printElement(
+      'orchard-pollination-print-area',
+      `Pollinisation — ${terrainName}`,
+      {
+        orientation,
+        scale: 100,
+        hideHeader: true,
+        extraStyles: `
+          @page { size: ${orientation}; margin: 9mm; }
+          body { padding: 0; font-size: 11px; }
+          table { font-size: 10px; }
+        `,
+      }
+    );
+  };
+
+  const formatPartnerDisplay = (otherTree: any, targetSpecies: string) => {
+    const varName = otherTree?.variety || '';
+    const spName = otherTree?.species || 'Arbre';
+    if (varName) {
+      return spName !== targetSpecies ? `${varName} (${spName})` : varName;
+    }
+    return spName;
+  };
+
+  const qualityBadgeStyle = (q: string) =>
+    q === 'optimal'
+      ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+      : q === 'good'
+        ? 'bg-teal-100 text-teal-800 border-teal-200'
+        : q === 'weak'
+          ? 'bg-amber-100 text-amber-800 border-amber-200'
+          : 'bg-slate-100 text-slate-600 border-slate-200';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
+      onClick={onClose}
+    >
+      <div
+        className="bg-stone-100 rounded-2xl shadow-2xl border border-stone-200 w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top Control Bar */}
+        <div className="bg-white px-5 py-3.5 border-b border-stone-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div>
+            <h2 className="text-base font-bold text-stone-900 flex items-center gap-2">
+              <Flower2 className="w-5 h-5 text-pink-600" />
+              <span>Impression Pollinisation — {terrainName}</span>
+            </h2>
+            <p className="text-xs text-stone-500 mt-0.5">
+              Liste détaillée « qui pollinise qui » avec variétés et distances exactes pour tout le verger ou une sélection.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={orientation}
+              onChange={(e) => setOrientation(e.target.value as 'portrait' | 'landscape')}
+              className="px-2.5 py-2 rounded-lg border border-stone-200 bg-white text-xs font-medium text-stone-700"
+            >
+              <option value="portrait">Format Portrait</option>
+              <option value="landscape">Format Paysage</option>
+            </select>
+            <button
+              type="button"
+              onClick={handlePrint}
+              disabled={displayedAnalyses.length === 0}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 disabled:bg-stone-300 text-white text-xs font-semibold shadow-sm cursor-pointer transition-colors"
+            >
+              <Printer className="w-4 h-4" />
+              <span>Imprimer / PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg cursor-pointer"
+              title="Fermer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Filter & Variety Selector Bar */}
+        <div className="bg-stone-50 px-5 py-3 border-b border-stone-200 space-y-2.5 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex bg-white p-0.5 rounded-xl border border-stone-200">
+              <button
+                type="button"
+                onClick={() => setScopeMode('all')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  scopeMode === 'all'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-stone-600 hover:bg-pink-50'
+                }`}
+              >
+                Tout le verger ({treeAnalyses.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeMode('selection')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  scopeMode === 'selection'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-stone-600 hover:bg-pink-50'
+                }`}
+              >
+                Par sélection de variété ({selectedVarietyKeys.length})
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs text-stone-700">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={hideTooFar}
+                  onChange={(e) => setHideTooFar(e.target.checked)}
+                  className="rounded text-pink-600 focus:ring-pink-500"
+                />
+                <span>Masquer « Trop éloigné » (&gt;50m)</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeIncompatibles}
+                  onChange={(e) => setIncludeIncompatibles(e.target.checked)}
+                  className="rounded text-pink-600 focus:ring-pink-500"
+                />
+                <span>Inclure même famille non compatibles</span>
+              </label>
+            </div>
+          </div>
+
+          {scopeMode === 'selection' && (
+            <div className="bg-white rounded-xl border border-stone-200 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-stone-700">
+                  Choisissez les variétés à inclure dans l’impression :
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedVarietyKeys(varietyOptions.map((v) => v.key))}
+                    className="text-pink-700 hover:underline font-medium cursor-pointer"
+                  >
+                    Tout cocher
+                  </button>
+                  <span className="text-stone-300">|</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedVarietyKeys([])}
+                    className="text-stone-500 hover:underline font-medium cursor-pointer"
+                  >
+                    Tout décocher
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                {varietyOptions.map((opt) => {
+                  const checked = selectedVarietyKeys.includes(opt.key);
+                  return (
+                    <label
+                      key={opt.key}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                        checked
+                          ? 'bg-pink-50 border-pink-300 text-pink-900 font-semibold'
+                          : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleVarietyKey(opt.key)}
+                        className="rounded text-pink-600 focus:ring-pink-500"
+                      />
+                      <span>{opt.label}</span>
+                      {opt.count > 1 && (
+                        <span className="text-[10px] px-1 rounded bg-white/80 border border-stone-200 text-stone-600">
+                          ×{opt.count}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Printable Document Preview */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          <div
+            id="orchard-pollination-print-area"
+            className="bg-white rounded-xl shadow-sm border border-stone-200 p-6 space-y-5 text-stone-900 max-w-5xl mx-auto"
+          >
+            {/* Header */}
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-stone-800 pb-3">
+              <div>
+                <h1 className="text-xl font-bold text-stone-900">
+                  Plan de pollinisation — {terrainName}
+                </h1>
+                <p className="text-xs text-stone-600 mt-0.5">
+                  Édité le {new Date().toLocaleDateString('fr-FR')} ·{' '}
+                  {scopeMode === 'all' ? 'Tout le verger' : 'Sélection de variétés'} ·{' '}
+                  <strong>{stats.total}</strong> arbre{stats.total > 1 ? 's' : ''} analysé
+                  {stats.total > 1 ? 's' : ''}
+                  {stats.missingCount > 0 && (
+                    <span className="text-amber-700 font-semibold">
+                      {' '}
+                      · {stats.missingCount} sans pollinisateur à bonne distance
+                    </span>
+                  )}
+                </p>
+              </div>
+              <div className="text-[10px] bg-stone-50 border border-stone-300 rounded-lg px-2.5 py-1.5 text-stone-600 space-y-0.5">
+                <div>
+                  <strong>Distances :</strong> Optimale ≤15m · Bonne 15–30m · Limite 30–50m · Trop éloigné &gt;50m
+                </div>
+                <div>
+                  <strong>Sens :</strong> ↔ Pollinisation mutuelle · → Sens unique
+                </div>
+              </div>
+            </div>
+
+            {displayedAnalyses.length === 0 ? (
+              <div className="py-12 text-center text-sm text-stone-500 italic">
+                {treeAnalyses.length === 0
+                  ? 'Aucun arbre positionné sur ce terrain.'
+                  : 'Sélectionnez au moins une variété ci-dessus pour afficher sa fiche de pollinisation.'}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {displayedAnalyses.map(({ tree, instanceIndex, hasDuplicates, analysis }) => {
+                  const { targetProfile, pollinatedBy, pollinates, sameFamilyIncompatibles } = analysis;
+                  const visiblePby = hideTooFar
+                    ? pollinatedBy.filter((l) => l.distanceQuality !== 'too_far')
+                    : pollinatedBy;
+                  const visiblePout = hideTooFar
+                    ? pollinates.filter((l) => l.distanceQuality !== 'too_far')
+                    : pollinates;
+                  const isMissing =
+                    targetProfile.needsCrossPollinator &&
+                    pollinatedBy.filter((l) => l.distanceQuality !== 'too_far').length === 0;
+
+                  return (
+                    <div
+                      key={tree.id}
+                      className="border border-stone-300 rounded-xl p-3.5 space-y-2.5 break-inside-avoid"
+                    >
+                      {/* Tree Card Header */}
+                      <div className="flex flex-wrap items-start justify-between gap-2 pb-2 border-b border-stone-200">
+                        <div>
+                          <div className="text-sm font-bold text-stone-900">
+                            {tree.variety ? (
+                              <>
+                                {tree.variety}{' '}
+                                <span className="font-normal text-stone-600">({tree.species})</span>
+                              </>
+                            ) : (
+                              tree.species || 'Arbre'
+                            )}
+                            {hasDuplicates && (
+                              <span className="ml-1.5 text-xs font-mono text-stone-500">
+                                #{instanceIndex}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-stone-600 mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>
+                              Floraison : <strong>{targetProfile.bloomLabel}</strong>
+                            </span>
+                            <span>
+                              Groupe : <strong>{targetProfile.botanicalGroupLabel}</strong>
+                            </span>
+                            <span className="font-mono text-stone-500">
+                              Pos : ({Math.round(tree.positionX)} ; {Math.round(tree.positionY)}) cm
+                            </span>
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                            targetProfile.fertility === 'triploid_sterile_pollen'
+                              ? 'bg-amber-50 text-amber-900 border-amber-200'
+                              : targetProfile.fertility === 'self_sterile' ||
+                                  targetProfile.fertility === 'female_needs_male'
+                                ? 'bg-purple-50 text-purple-900 border-purple-200'
+                                : 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                          }`}
+                        >
+                          {targetProfile.fertilityLabel}
+                        </span>
+                      </div>
+
+                      {isMissing && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                          <strong>Attention :</strong> Aucun pollinisateur compatible à bonne distance sur ce terrain.
+                          {targetProfile.goodPollinatorSuggestions.length > 0 && (
+                            <span className="ml-1">
+                              Conseillés : {targetProfile.goodPollinatorSuggestions.join(', ')}.
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Two-column Who pollinates / Whom it pollinates */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {/* Who pollinates this tree */}
+                        <div className="border border-purple-200/80 rounded-lg p-2.5 bg-purple-50/20">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-purple-900 mb-1.5">
+                            Qui le pollinise ({visiblePby.length})
+                          </div>
+                          {visiblePby.length === 0 ? (
+                            <p className="text-[11px] text-stone-500 italic">
+                              {targetProfile.fertility === 'self_fertile'
+                                ? 'Autofertile (aucun compagnon indispensable).'
+                                : targetProfile.fertility === 'male_pollinator'
+                                  ? 'Pied mâle pollinisateur.'
+                                  : 'Aucun partenaire compatible retenu.'}
+                            </p>
+                          ) : (
+                            <table className="w-full text-[11px] border-collapse">
+                              <thead>
+                                <tr className="text-left text-[10px] text-stone-500 border-b border-stone-200">
+                                  <th className="py-1 pr-2 font-semibold">Variété</th>
+                                  <th className="py-1 pr-2 font-semibold">Distance</th>
+                                  <th className="py-1 font-semibold text-right">Qualité</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {visiblePby.map((lnk) => (
+                                  <tr key={`pr-pby-${tree.id}-${lnk.otherTreeId}`} className="border-b border-stone-100 last:border-b-0">
+                                    <td className="py-1 pr-2 font-medium text-stone-800">
+                                      <span className="text-purple-700 font-bold mr-1">
+                                        {lnk.direction === 'mutual' ? '↔' : '→'}
+                                      </span>
+                                      {formatPartnerDisplay(lnk.otherTree, tree.species)}
+                                    </td>
+                                    <td className="py-1 pr-2 font-mono text-stone-700 whitespace-nowrap">
+                                      {formatMetersLabel(lnk.distanceCm)}
+                                    </td>
+                                    <td className="py-1 text-right whitespace-nowrap">
+                                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${qualityBadgeStyle(lnk.distanceQuality)}`}>
+                                        {lnk.distanceQualityLabel}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          )}
+                        </div>
+
+                        {/* Whom this tree pollinates */}
+                        <div className="border border-sky-200/80 rounded-lg p-2.5 bg-sky-50/20">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900 mb-1.5">
+                            Qui il pollinise ({visiblePout.length})
+                          </div>
+                          {!targetProfile.canGivePollen ? (
+                            <p className="text-[11px] text-amber-800 italic">
+                              {targetProfile.fertility === 'triploid_sterile_pollen'
+                                ? 'Pollen stérile (triploïde) : ne pollinise pas les autres variétés.'
+                                : 'Pied femelle : ne fournit pas de pollen.'}
+                            </p>
+                          ) : visiblePout.length === 0 ? (
+                            <p className="text-[11px] text-stone-500 italic">
+                              Aucun autre arbre compatible retenu.
+                            </p>
+                          ) : (
+                            <table className="w-full text-[11px] border-collapse">
+                              <thead>
+                                <tr className="text-left text-[10px] text-stone-500 border-b border-stone-200">
+                                  <th className="py-1 pr-2 font-semibold">Variété</th>
+                                  <th className="py-1 pr-2 font-semibold">Distance</th>
+                                  <th className="py-1 font-semibold text-right">Qualité</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {visiblePout.map((lnk) => (
+                                  <tr key={`pr-pout-${tree.id}-${lnk.otherTreeId}`} className="border-b border-stone-100 last:border-b-0">
+                                    <td className="py-1 pr-2 font-medium text-stone-800">
+                                      <span className="text-sky-700 font-bold mr-1">
+                                        {lnk.direction === 'mutual' ? '↔' : '→'}
+                                      </span>
+                                      {formatPartnerDisplay(lnk.otherTree, tree.species)}
+                                    </td>
+                                    <td className="py-1 pr-2 font-mono text-stone-700 whitespace-nowrap">
+                                      {formatMetersLabel(lnk.distanceCm)}
+                                    </td>
+                                    <td className="py-1 text-right whitespace-nowrap">
+                                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${qualityBadgeStyle(lnk.distanceQuality)}`}>
+                                        {lnk.distanceQualityLabel}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          )}
+                        </div>
+                      </div>
+
+                      {includeIncompatibles && sameFamilyIncompatibles.length > 0 && (
+                        <div className="pt-1.5 border-t border-stone-200 text-[10px] text-stone-600">
+                          <span className="font-bold uppercase tracking-wider text-stone-500 mr-1.5">
+                            Non compatibles ({sameFamilyIncompatibles.length}) :
+                          </span>
+                          {sameFamilyIncompatibles
+                            .map(
+                              (lnk) =>
+                                `${formatPartnerDisplay(lnk.otherTree, tree.species)} (${formatMetersLabel(lnk.distanceCm)} — ${lnk.reason})`
+                            )
+                            .join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

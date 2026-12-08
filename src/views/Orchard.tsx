@@ -16,7 +16,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
 import { NoteFollowUpModal } from '../components/NoteFollowUpModal';
 import { OrchardSurveyPanel, SurveyExtraInput } from '../components/OrchardPanels';
-import { FieldToPlaceItem, OrchardFieldPrintSheet } from '../components/OrchardPanels';
+import { FieldToPlaceItem, OrchardFieldPrintSheet, OrchardPollinationPrintSheet } from '../components/OrchardPanels';
 import { ICON_MAP, ICON_LIST, GARDEN_EMOJIS, isEmoji, GARDEN_EMOJI_CATEGORIES } from '../constants';
 import { printElement } from '../utils/common';
 import { getDistinctColor } from '../utils/common';
@@ -127,9 +127,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [pollinationScope, setPollinationScope] = useState<'selected' | 'all'>('selected');
   const [hoveredPollinationId, setHoveredPollinationId] = useState<string | null>(null);
   const [showFieldPrintSheet, setShowFieldPrintSheet] = useState<boolean>(false);
+  const [showPollinationPrintSheet, setShowPollinationPrintSheet] = useState<boolean>(false);
+  const [pollinationPrintInitialTreeId, setPollinationPrintInitialTreeId] = useState<string | null>(null);
   const [activeEmojiCategory, setActiveEmojiCategory] = useState(GARDEN_EMOJI_CATEGORIES[0].id);
   const [printScale, setPrintScale] = useState<number>(100);
   const containerRef = useRef<HTMLDivElement>(null);
+  const planScrollRef = useRef<HTMLDivElement>(null);
   const wasDraggingRef = useRef(false);
   
   const [selectedTreeId, setSelectedTreeId] = useState<string | null>(null);
@@ -1445,6 +1448,57 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setIsAddingTree(true);
   };
 
+  const stepZoom = (direction: 1 | -1, micro = false) => {
+    setZoom((z) => {
+      const step = micro
+        ? 0.01
+        : z <= 0.35
+          ? 0.01
+          : z <= 1.0
+            ? 0.02
+            : z <= 2.0
+              ? 0.05
+              : 0.1;
+      const next = z + direction * step;
+      return Math.max(0.05, Math.min(5, Math.round(next * 100) / 100));
+    });
+  };
+
+  useEffect(() => {
+    const scrollEl = planScrollRef.current;
+    if (!scrollEl || viewMode !== 'plan') return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) return;
+      e.preventDefault();
+      const rect = scrollEl.getBoundingClientRect();
+      const pointerX = e.clientX - rect.left;
+      const pointerY = e.clientY - rect.top;
+      const contentX = scrollEl.scrollLeft + pointerX;
+      const contentY = scrollEl.scrollTop + pointerY;
+
+      setZoom((prevZoom) => {
+        const factor = Math.exp(-e.deltaY * 0.0022);
+        const nextZoom = Math.max(0.05, Math.min(5, Math.round(prevZoom * factor * 1000) / 1000));
+        if (nextZoom !== prevZoom) {
+          const ratio = nextZoom / prevZoom;
+          requestAnimationFrame(() => {
+            if (!planScrollRef.current) return;
+            planScrollRef.current.scrollLeft = contentX * ratio - pointerX;
+            planScrollRef.current.scrollTop = contentY * ratio - pointerY;
+          });
+        }
+        return nextZoom;
+      });
+    };
+    scrollEl.addEventListener('wheel', onWheel, { passive: false });
+    return () => scrollEl.removeEventListener('wheel', onWheel);
+  }, [viewMode]);
+
+  const openPollinationPrint = (treeId?: string | null) => {
+    setPollinationPrintInitialTreeId(treeId ?? null);
+    setShowPollinationPrintSheet(true);
+  };
+
   const zoomToFit = () => {
     if (!containerRef.current || !selectedTerrain) return;
     const container = containerRef.current.parentElement;
@@ -2501,17 +2555,58 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               </button>
             ) : null}
           </div>
-          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-stone-200">
-            <button onClick={() => setZoom(z => Math.max(0.05, z - 0.1))} className="p-1 hover:bg-stone-100 rounded text-stone-600">
+          <div
+            className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-lg border border-stone-200"
+            title="Zoom fin (1% par 1% avec le curseur ou Ctrl + Molette sur le plan ; Maj + clic pour ±1%)"
+          >
+            <button
+              type="button"
+              onClick={(e) => stepZoom(-1, e.shiftKey)}
+              className="p-1 hover:bg-stone-100 rounded text-stone-600 cursor-pointer"
+              title="Zoom arrière fin"
+            >
               <ZoomOut className="w-4 h-4" />
             </button>
-            <span className="text-sm font-medium text-stone-600 w-12 text-center">{Math.round(zoom * 100)}%</span>
-            <button onClick={() => setZoom(z => Math.min(5, z + 0.1))} className="p-1 hover:bg-stone-100 rounded text-stone-600">
+            <input
+              type="range"
+              min={5}
+              max={400}
+              step={1}
+              value={Math.min(400, Math.max(5, Math.round(zoom * 100)))}
+              onChange={(e) => setZoom(Math.max(0.05, Math.min(5, Number(e.target.value) / 100)))}
+              className="w-20 sm:w-24 accent-emerald-600 cursor-pointer hidden md:block"
+              aria-label="Curseur de zoom fin"
+            />
+            <div className="flex items-center text-xs font-semibold text-stone-700">
+              <input
+                type="number"
+                min={5}
+                max={500}
+                step={1}
+                value={Math.round(zoom * 100)}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isNaN(val)) {
+                    setZoom(Math.max(0.05, Math.min(5, val / 100)));
+                  }
+                }}
+                className="w-10 text-right bg-transparent outline-none focus:bg-stone-100 rounded px-0.5 tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                aria-label="Pourcentage de zoom"
+              />
+              <span>%</span>
+            </div>
+            <button
+              type="button"
+              onClick={(e) => stepZoom(1, e.shiftKey)}
+              className="p-1 hover:bg-stone-100 rounded text-stone-600 cursor-pointer"
+              title="Zoom avant fin"
+            >
               <ZoomIn className="w-4 h-4" />
             </button>
             <button 
+              type="button"
               onClick={zoomToFit}
-              className="p-1 hover:bg-stone-100 rounded text-emerald-600 border border-emerald-100 ml-1"
+              className="p-1 hover:bg-stone-100 rounded text-emerald-600 border border-emerald-100 ml-0.5 cursor-pointer"
               title="Zoom optimal (ajuster au terrain)"
             >
               <MapIcon className="w-4 h-4" />
@@ -2828,6 +2923,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   <Flower2 className="w-4 h-4" />
                   <span>Pollinisation</span>
                 </button>
+                {placedTrees.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => openPollinationPrint(pollinationScope === 'selected' ? selectedTreeId : null)}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-pink-200 bg-white text-pink-700 hover:bg-pink-50 text-xs font-semibold transition-all cursor-pointer"
+                    title="Imprimer la liste de pollinisation (tout le verger ou par sélection de variété)"
+                  >
+                    <Printer className="w-4 h-4" />
+                    <span className="hidden md:inline">Imprimer pollinisation</span>
+                  </button>
+                )}
                 <label className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-stone-100 text-stone-600 hover:bg-stone-200 cursor-pointer transition-all">
                   <ImageIcon className="w-4 h-4" />
                   {selectedTerrain?.attributes?.backgroundImage ? 'Changer le fond' : 'Ajouter un fond'}
@@ -2991,6 +3097,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   <span className="text-purple-700 font-medium">Violet : Pollinise l’arbre</span>
                   <span className="text-sky-700 font-medium">Bleu : Pollinisé par l’arbre</span>
                   <span className="text-emerald-700 font-medium">Vert (↔) : Mutuel</span>
+                  <button
+                    type="button"
+                    onClick={() => openPollinationPrint(pollinationScope === 'selected' ? selectedTreeId : null)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-[11px] font-semibold shadow-2xs transition-colors cursor-pointer"
+                    title="Imprimer la liste de pollinisation (tout le verger ou par variété)"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Imprimer liste</span>
+                  </button>
                 </div>
               </div>
             )}
@@ -3296,7 +3411,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               <p className="text-stone-500 text-sm">Généré le {new Date().toLocaleDateString()}</p>
             </div>
 
-            <div className="flex-1 overflow-auto max-h-[75vh] min-h-[420px] bg-stone-100 rounded-xl border border-stone-200 relative print:max-h-none">
+            <div
+              ref={planScrollRef}
+              className="flex-1 overflow-auto max-h-[75vh] min-h-[420px] bg-stone-100 rounded-xl border border-stone-200 relative print:max-h-none"
+            >
               {/* Compass */}
               <div className="absolute top-4 right-4 z-10 flex flex-col items-center bg-white/80 backdrop-blur-sm p-2 rounded-full shadow-sm border border-stone-200 pointer-events-none select-none">
                 <div className="text-[10px] font-bold text-red-600 mb-1">N</div>
@@ -4240,6 +4358,230 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             const optRadiusPx = targetProfile.optimalDistanceCm * zoom;
                             const goodRadiusPx = targetProfile.goodDistanceCm * zoom;
 
+                            const canvasWidthPx =
+                              selectedTerrain?.attributes?.shape === 'polygon' &&
+                              Array.isArray(selectedTerrain.attributes.points)
+                                ? (Math.max(...selectedTerrain.attributes.points.map((p: any) => p.x), 0) || 1000) * zoom
+                                : (selectedTerrain?.attributes?.width || 1000) * zoom;
+                            const canvasHeightPx =
+                              selectedTerrain?.attributes?.shape === 'polygon' &&
+                              Array.isArray(selectedTerrain.attributes.points)
+                                ? (Math.max(...selectedTerrain.attributes.points.map((p: any) => p.y), 0) || 1000) * zoom
+                                : (selectedTerrain?.attributes?.height || 1000) * zoom;
+
+                            const formatCanvasDist = (cm: number) =>
+                              cm >= 100
+                                ? `${(cm / 100).toFixed(2).replace('.', ',')} m`
+                                : `${Math.round(cm)} cm`;
+
+                            const evalQuadCurve = (
+                              x1: number,
+                              y1: number,
+                              x2: number,
+                              y2: number,
+                              curveOffsetPx: number
+                            ) => {
+                              const dx = x2 - x1;
+                              const dy = y2 - y1;
+                              const len = Math.hypot(dx, dy) || 1;
+                              const nx = -dy / len;
+                              const ny = dx / len;
+                              const mx = (x1 + x2) / 2 + nx * curveOffsetPx;
+                              const my = (y1 + y2) / 2 + ny * curveOffsetPx;
+                              const pointAt = (t: number) => {
+                                const mt = 1 - t;
+                                const px = mt * mt * x1 + 2 * mt * t * mx + t * t * x2;
+                                const py = mt * mt * y1 + 2 * mt * t * my + t * t * y2;
+                                const tx = 2 * mt * (mx - x1) + 2 * t * (x2 - mx);
+                                const ty = 2 * mt * (my - y1) + 2 * t * (y2 - my);
+                                const tLen = Math.hypot(tx, ty) || 1;
+                                return { x: px, y: py, nx: -ty / tLen, ny: tx / tLen };
+                              };
+                              return {
+                                d: `M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}`,
+                                pointAt,
+                              };
+                            };
+
+                            const linkLayouts = allCompatibleLinks.map((lnk, idx) => {
+                              const ox = (Number(lnk.otherTree.positionX) || 0) * zoom;
+                              const oy = (Number(lnk.otherTree.positionY) || 0) * zoom;
+                              const fromX = lnk.direction === 'outgoing' ? sx : ox;
+                              const fromY = lnk.direction === 'outgoing' ? sy : oy;
+                              const toX = lnk.direction === 'outgoing' ? ox : sx;
+                              const toY = lnk.direction === 'outgoing' ? oy : sy;
+                              const sign = idx % 2 === 0 ? 1 : -1;
+                              const curve = evalQuadCurve(fromX, fromY, toX, toY, sign * (18 + (idx % 3) * 8));
+                              const rawName = lnk.otherTree.variety || lnk.otherTree.species || 'Arbre';
+                              const trimmedVar = rawName.length > 22 ? `${rawName.slice(0, 21)}…` : rawName;
+                              const badgeText =
+                                lnk.direction === 'mutual'
+                                  ? `↔ ${trimmedVar}`
+                                  : lnk.direction === 'incoming'
+                                    ? `${trimmedVar} →`
+                                    : `→ ${trimmedVar}`;
+                              const distLabel = formatCanvasDist(lnk.distanceCm);
+                              const estW = Math.max(94, Math.round((badgeText.length + distLabel.length + 3) * 6.3 + 20));
+                              const estH = 24;
+                              return { lnk, idx, curve, badgeText, distLabel, estW, estH };
+                            });
+
+                            // Seed collision boxes with placed tree markers and thin structure labels
+                            type Box = { x1: number; y1: number; x2: number; y2: number };
+                            const occupiedBoxes: Box[] = [];
+                            placedTrees.forEach((tr: any) => {
+                              const tx = (Number(tr.positionX) || 0) * zoom;
+                              const ty = (Number(tr.positionY) || 0) * zoom;
+                              occupiedBoxes.push({ x1: tx - 24, y1: ty - 24, x2: tx + 24, y2: ty + 24 });
+                            });
+                            structuresInCurrentTerrain.forEach((st: any) => {
+                              const isThin = st.type !== 'landmark' && (st.height || 200) * zoom < 22;
+                              if (!isThin || !st.name) return;
+                              const lw = Math.max(48, st.name.length * 6.5 + 16);
+                              st.positions.forEach((p: any) => {
+                                const cx = p.x * zoom;
+                                const cy = p.y * zoom - 16;
+                                occupiedBoxes.push({
+                                  x1: cx - lw / 2,
+                                  y1: cy - 12,
+                                  x2: cx + lw / 2,
+                                  y2: cy + 12,
+                                });
+                              });
+                            });
+
+                            const calcOverlapArea = (box: Box, padX = 6, padY = 5) => {
+                              let total = 0;
+                              for (const ob of occupiedBoxes) {
+                                const ix = Math.max(0, Math.min(box.x2 + padX, ob.x2) - Math.max(box.x1 - padX, ob.x1));
+                                const iy = Math.max(0, Math.min(box.y2 + padY, ob.y2) - Math.max(box.y1 - padY, ob.y1));
+                                if (ix > 0 && iy > 0) total += ix * iy;
+                              }
+                              return total;
+                            };
+
+                            // Sort shortest links first so inner labels stay close to their arcs while longer rays slide freely along t
+                            const placementOrder = [...linkLayouts].sort(
+                              (a, b) => a.lnk.distanceCm - b.lnk.distanceCm || a.idx - b.idx
+                            );
+
+                            const placedPositions = new Map<
+                              string,
+                              { x: number; y: number; anchorX: number; anchorY: number; movedDist: number }
+                            >();
+
+                            const tCandidates = [0.5, 0.38, 0.62, 0.28, 0.72, 0.2, 0.8];
+                            const offsetCandidates: Array<{ perp: number; dx: number; dy: number; pen: number }> = [
+                              { perp: 0, dx: 0, dy: 0, pen: 0 },
+                              { perp: 26, dx: 0, dy: 0, pen: 18 },
+                              { perp: -26, dx: 0, dy: 0, pen: 18 },
+                              { perp: 0, dx: 0, dy: -26, pen: 22 },
+                              { perp: 0, dx: 0, dy: 26, pen: 22 },
+                              { perp: 54, dx: 0, dy: 0, pen: 40 },
+                              { perp: -54, dx: 0, dy: 0, pen: 40 },
+                              { perp: 0, dx: 76, dy: 0, pen: 52 },
+                              { perp: 0, dx: -76, dy: 0, pen: 52 },
+                              { perp: 0, dx: 95, dy: -24, pen: 70 },
+                              { perp: 0, dx: -95, dy: 24, pen: 70 },
+                              { perp: 84, dx: 0, dy: 0, pen: 85 },
+                              { perp: -84, dx: 0, dy: 0, pen: 85 },
+                              { perp: 0, dx: 135, dy: 0, pen: 105 },
+                              { perp: 0, dx: -135, dy: 0, pen: 105 },
+                            ];
+
+                            placementOrder.forEach((item) => {
+                              const halfW = item.estW / 2;
+                              const halfH = item.estH / 2;
+                              const minX = halfW + 8;
+                              const maxX = Math.max(minX, canvasWidthPx - halfW - 8);
+                              const minY = halfH + 8;
+                              const maxY = Math.max(minY, canvasHeightPx - halfH - 8);
+
+                              let best = {
+                                x: item.curve.pointAt(0.5).x,
+                                y: item.curve.pointAt(0.5).y,
+                                anchorX: item.curve.pointAt(0.5).x,
+                                anchorY: item.curve.pointAt(0.5).y,
+                                movedDist: 0,
+                                score: Number.POSITIVE_INFINITY,
+                              };
+
+                              for (const t of tCandidates) {
+                                const pt = item.curve.pointAt(t);
+                                for (const off of offsetCandidates) {
+                                  const rawX = pt.x + pt.nx * off.perp + off.dx;
+                                  const rawY = pt.y + pt.ny * off.perp + off.dy;
+                                  const cx = Math.min(maxX, Math.max(minX, rawX));
+                                  const cy = Math.min(maxY, Math.max(minY, rawY));
+                                  const box: Box = {
+                                    x1: cx - halfW,
+                                    y1: cy - halfH,
+                                    x2: cx + halfW,
+                                    y2: cy + halfH,
+                                  };
+                                  const overlap = calcOverlapArea(box);
+                                  const movedDist = Math.hypot(cx - pt.x, cy - pt.y);
+                                  const score =
+                                    overlap * 10000 +
+                                    Math.abs(t - 0.5) * 45 +
+                                    off.pen +
+                                    movedDist * 0.35;
+                                  if (score < best.score) {
+                                    best = { x: cx, y: cy, anchorX: pt.x, anchorY: pt.y, movedDist, score };
+                                    if (overlap === 0 && off.pen === 0 && t === 0.5) break;
+                                  }
+                                }
+                                if (best.score < 1) break;
+                              }
+
+                              occupiedBoxes.push({
+                                x1: best.x - halfW,
+                                y1: best.y - halfH,
+                                x2: best.x + halfW,
+                                y2: best.y + halfH,
+                              });
+                              placedPositions.set(item.lnk.otherTreeId, best);
+                            });
+
+                            // Pick cleanest angle around the optimal circle for the Zone optimale caption
+                            const zoneCaptionText = `Zone optimale · ${formatCanvasDist(targetProfile.optimalDistanceCm)}`;
+                            const zoneBoxW = Math.max(120, Math.round(zoneCaptionText.length * 5.8 + 16));
+                            const zoneBoxH = 20;
+                            let zonePos: { x: number; y: number } | null = null;
+                            if (optRadiusPx > 35) {
+                              const candidateAnglesDeg = [0, 35, 325, 90, 145, 215, 180, 270, 60, 300, 120, 240];
+                              let bestZoneScore = Number.POSITIVE_INFINITY;
+                              for (const deg of candidateAnglesDeg) {
+                                const rad = (deg * Math.PI) / 180;
+                                const zx = sx + Math.cos(rad) * optRadiusPx;
+                                const zy = sy + Math.sin(rad) * optRadiusPx;
+                                if (
+                                  zx - zoneBoxW / 2 < 6 ||
+                                  zx + zoneBoxW / 2 > canvasWidthPx - 6 ||
+                                  zy - zoneBoxH / 2 < 6 ||
+                                  zy + zoneBoxH / 2 > canvasHeightPx - 6
+                                ) {
+                                  continue;
+                                }
+                                const overlap = calcOverlapArea(
+                                  {
+                                    x1: zx - zoneBoxW / 2,
+                                    y1: zy - zoneBoxH / 2,
+                                    x2: zx + zoneBoxW / 2,
+                                    y2: zy + zoneBoxH / 2,
+                                  },
+                                  6,
+                                  5
+                                );
+                                const score = overlap * 10000 + (deg === 270 ? 15 : 0);
+                                if (score < bestZoneScore) {
+                                  bestZoneScore = score;
+                                  zonePos = { x: zx, y: zy };
+                                  if (overlap === 0) break;
+                                }
+                              }
+                            }
+
                             return (
                               <div className="absolute inset-0 pointer-events-none z-20">
                                 <svg width="100%" height="100%" className="absolute inset-0 overflow-visible">
@@ -4309,20 +4651,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   })}
 
                                   {/* Compatible pollination links with thickness decaying by distance */}
-                                  {allCompatibleLinks.map((lnk, idx) => {
-                                    const ox = (Number(lnk.otherTree.positionX) || 0) * zoom;
-                                    const oy = (Number(lnk.otherTree.positionY) || 0) * zoom;
-                                    // Orient path so markerEnd always points in pollination flow direction
-                                    const fromX = lnk.direction === 'outgoing' ? sx : ox;
-                                    const fromY = lnk.direction === 'outgoing' ? sy : oy;
-                                    const toX = lnk.direction === 'outgoing' ? ox : sx;
-                                    const toY = lnk.direction === 'outgoing' ? oy : sy;
-                                    const sign = idx % 2 === 0 ? 1 : -1;
-                                    const curve = buildCurve(fromX, fromY, toX, toY, sign * (18 + (idx % 3) * 8));
+                                  {linkLayouts.map(({ lnk, curve }) => {
                                     const color = getLinkColor(lnk.direction, lnk.distanceQuality);
                                     const marker = `url(#${getMarkerId(color)})`;
                                     const isHovered = hoveredPollinationId === lnk.otherTreeId;
                                     const strokeW = isHovered ? lnk.strokeWidthPx + 1.5 : lnk.strokeWidthPx;
+                                    const placed = placedPositions.get(lnk.otherTreeId);
 
                                     return (
                                       <g key={`pollen-link-${lnk.otherTreeId}`}>
@@ -4343,33 +4677,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                           markerStart={lnk.direction === 'mutual' ? marker : undefined}
                                           markerEnd={marker}
                                         />
+                                        {placed && placed.movedDist > 18 && (
+                                          <line
+                                            x1={placed.anchorX}
+                                            y1={placed.anchorY}
+                                            x2={placed.x}
+                                            y2={placed.y}
+                                            stroke={color}
+                                            strokeWidth="1"
+                                            strokeDasharray="2 2"
+                                            opacity={isHovered ? 0.9 : 0.45}
+                                          />
+                                        )}
                                       </g>
                                     );
                                   })}
                                 </svg>
 
-                                {/* Distance & direction labels on pollination arcs */}
-                                {allCompatibleLinks.map((lnk, idx) => {
-                                  const ox = (Number(lnk.otherTree.positionX) || 0) * zoom;
-                                  const oy = (Number(lnk.otherTree.positionY) || 0) * zoom;
-                                  const fromX = lnk.direction === 'outgoing' ? sx : ox;
-                                  const fromY = lnk.direction === 'outgoing' ? sy : oy;
-                                  const toX = lnk.direction === 'outgoing' ? ox : sx;
-                                  const toY = lnk.direction === 'outgoing' ? oy : sy;
-                                  const sign = idx % 2 === 0 ? 1 : -1;
-                                  const curve = buildCurve(fromX, fromY, toX, toY, sign * (18 + (idx % 3) * 8));
-                                  const shortVar =
-                                    lnk.otherTree.variety ||
-                                    lnk.otherTree.species ||
-                                    'Arbre';
-                                  const trimmedVar =
-                                    shortVar.length > 15 ? `${shortVar.slice(0, 14)}…` : shortVar;
-                                  const badgeText =
-                                    lnk.direction === 'mutual'
-                                      ? `↔ ${trimmedVar}`
-                                      : lnk.direction === 'incoming'
-                                        ? `${trimmedVar} →`
-                                        : `→ ${trimmedVar}`;
+                                {/* Distance & direction labels on pollination arcs (anti-overlap positioned) */}
+                                {linkLayouts.map(({ lnk, badgeText, distLabel }) => {
+                                  const placed = placedPositions.get(lnk.otherTreeId);
+                                  if (!placed) return null;
+                                  const isHovered = hoveredPollinationId === lnk.otherTreeId;
                                   const badgeColorClass =
                                     lnk.distanceQuality === 'too_far'
                                       ? 'bg-slate-100/95 text-slate-700 border-slate-300'
@@ -4392,32 +4721,32 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         setSelectedTreeId(lnk.otherTreeId);
                                       }}
                                       title={`${lnk.reason} · ${formatMetersLabel(lnk.distanceCm)} (${lnk.distanceQualityLabel}) — Cliquer pour inspecter cet arbre`}
-                                      className={`pointer-events-auto cursor-pointer absolute text-[10px] px-1.5 py-0.5 rounded-md border shadow-xs font-medium whitespace-nowrap z-25 transition-transform hover:scale-105 ${badgeColorClass}`}
+                                      className={`pointer-events-auto cursor-pointer absolute text-[10px] px-2 py-0.5 rounded-md border shadow-xs font-medium whitespace-nowrap transition-transform hover:scale-105 ${badgeColorClass} ${
+                                        isHovered ? 'z-30 ring-2 ring-pink-400 scale-105 shadow-md' : 'z-25'
+                                      }`}
                                       style={{
-                                        left: curve.labelX,
-                                        top: curve.labelY,
+                                        left: placed.x,
+                                        top: placed.y,
                                         transform: 'translate(-50%, -50%)',
                                       }}
                                     >
                                       <span className="font-semibold">{badgeText}</span>
-                                      <span className="font-mono ml-1 opacity-80">
-                                        · {formatMetersLabel(lnk.distanceCm)}
-                                      </span>
+                                      <span className="font-mono ml-1 opacity-80">· {distLabel}</span>
                                     </button>
                                   );
                                 })}
 
-                                {/* Optimal zone caption on circle */}
-                                {optRadiusPx > 35 && (
+                                {/* Optimal zone caption placed at cleanest non-overlapping angle */}
+                                {zonePos && (
                                   <div
-                                    className="absolute text-[9px] font-semibold text-emerald-700 bg-white/85 px-1.5 py-0.5 rounded border border-emerald-200 pointer-events-none"
+                                    className="absolute text-[9px] font-semibold text-emerald-700 bg-white/90 px-1.5 py-0.5 rounded border border-emerald-200 shadow-2xs whitespace-nowrap pointer-events-none z-20"
                                     style={{
-                                      left: sx,
-                                      top: Math.max(12, sy - optRadiusPx),
+                                      left: zonePos.x,
+                                      top: zonePos.y,
                                       transform: 'translate(-50%, -50%)',
                                     }}
                                   >
-                                    Zone optimale ({formatMetersLabel(targetProfile.optimalDistanceCm)})
+                                    {zoneCaptionText}
                                   </div>
                                 )}
                               </div>
@@ -6379,26 +6708,32 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                       : 'Aucun partenaire compatible trouvé sur ce terrain.'}
                                 </p>
                               ) : (
-                                <div className="space-y-1">
+                                <div className="space-y-1.5">
                                   {pollinatedBy.map((lnk) => (
                                     <button
                                       key={`poll-only-pby-${lnk.otherTreeId}`}
                                       type="button"
+                                      onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                      onMouseLeave={() => setHoveredPollinationId(null)}
                                       onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
-                                      className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white hover:bg-pink-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                      className="w-full text-left px-2.5 py-2 rounded-lg bg-white hover:bg-pink-50 border border-stone-200/80 transition-colors cursor-pointer space-y-1"
                                     >
-                                      <span className="truncate font-medium text-stone-800">
-                                        <span className="mr-1 font-bold text-purple-700">
-                                          {lnk.direction === 'mutual' ? '↔' : '→'}
-                                        </span>
-                                        {lnk.otherTree.variety || lnk.otherTree.species}
-                                      </span>
-                                      <span className="flex items-center gap-1.5 shrink-0">
-                                        <span className="font-mono text-[11px] text-stone-700">
-                                          {formatMetersLabel(lnk.distanceCm)}
+                                      <div className="flex items-start justify-between gap-2">
+                                        <span className="min-w-0 flex-1 font-semibold text-stone-900 break-words leading-snug">
+                                          <span className="mr-1 font-bold text-purple-700">
+                                            {lnk.direction === 'mutual' ? '↔' : '→'}
+                                          </span>
+                                          {lnk.otherTree.variety || lnk.otherTree.species}
+                                          {lnk.otherTree.variety &&
+                                            lnk.otherTree.species &&
+                                            lnk.otherTree.species !== selectedTreeDetails?.species && (
+                                              <span className="font-normal text-stone-500 ml-1">
+                                                ({lnk.otherTree.species})
+                                              </span>
+                                            )}
                                         </span>
                                         <span
-                                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                          className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                             lnk.distanceQuality === 'optimal'
                                               ? 'bg-emerald-100 text-emerald-800'
                                               : lnk.distanceQuality === 'good'
@@ -6410,7 +6745,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         >
                                           {lnk.distanceQualityLabel}
                                         </span>
-                                      </span>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2 text-[11px] text-stone-600">
+                                        <span className="font-mono">{formatMetersLabel(lnk.distanceCm)}</span>
+                                        {lnk.timingOverlap !== 'incompatible' && (
+                                          <span className="text-[10px] text-stone-500">
+                                            {lnk.timingOverlap === 'exact'
+                                              ? 'Floraison simultanée'
+                                              : 'Floraison proche'}
+                                          </span>
+                                        )}
+                                      </div>
                                     </button>
                                   ))}
                                 </div>
@@ -6432,26 +6777,32 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   Aucun autre arbre compatible sur ce terrain.
                                 </p>
                               ) : (
-                                <div className="space-y-1">
+                                <div className="space-y-1.5">
                                   {pollinates.map((lnk) => (
                                     <button
                                       key={`poll-only-pout-${lnk.otherTreeId}`}
                                       type="button"
+                                      onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                      onMouseLeave={() => setHoveredPollinationId(null)}
                                       onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
-                                      className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                      className="w-full text-left px-2.5 py-2 rounded-lg bg-white hover:bg-sky-50 border border-stone-200/80 transition-colors cursor-pointer space-y-1"
                                     >
-                                      <span className="truncate font-medium text-stone-800">
-                                        <span className="mr-1 font-bold text-sky-700">
-                                          {lnk.direction === 'mutual' ? '↔' : '→'}
-                                        </span>
-                                        {lnk.otherTree.variety || lnk.otherTree.species}
-                                      </span>
-                                      <span className="flex items-center gap-1.5 shrink-0">
-                                        <span className="font-mono text-[11px] text-stone-700">
-                                          {formatMetersLabel(lnk.distanceCm)}
+                                      <div className="flex items-start justify-between gap-2">
+                                        <span className="min-w-0 flex-1 font-semibold text-stone-900 break-words leading-snug">
+                                          <span className="mr-1 font-bold text-sky-700">
+                                            {lnk.direction === 'mutual' ? '↔' : '→'}
+                                          </span>
+                                          {lnk.otherTree.variety || lnk.otherTree.species}
+                                          {lnk.otherTree.variety &&
+                                            lnk.otherTree.species &&
+                                            lnk.otherTree.species !== selectedTreeDetails?.species && (
+                                              <span className="font-normal text-stone-500 ml-1">
+                                                ({lnk.otherTree.species})
+                                              </span>
+                                            )}
                                         </span>
                                         <span
-                                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                          className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                             lnk.distanceQuality === 'optimal'
                                               ? 'bg-emerald-100 text-emerald-800'
                                               : lnk.distanceQuality === 'good'
@@ -6463,7 +6814,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         >
                                           {lnk.distanceQualityLabel}
                                         </span>
-                                      </span>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2 text-[11px] text-stone-600">
+                                        <span className="font-mono">{formatMetersLabel(lnk.distanceCm)}</span>
+                                        {lnk.timingOverlap !== 'incompatible' && (
+                                          <span className="text-[10px] text-stone-500">
+                                            {lnk.timingOverlap === 'exact'
+                                              ? 'Floraison simultanée'
+                                              : 'Floraison proche'}
+                                          </span>
+                                        )}
+                                      </div>
                                     </button>
                                   ))}
                                 </div>
@@ -6471,22 +6832,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </div>
 
                             {sameFamilyIncompatibles.length > 0 && (
-                              <div className="pt-2 border-t border-pink-100 space-y-1">
+                              <div className="pt-2 border-t border-pink-100 space-y-1.5">
                                 <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
                                   Même famille non compatibles ({sameFamilyIncompatibles.length})
                                 </div>
                                 {sameFamilyIncompatibles.map((lnk) => (
-                                  <div
+                                  <button
                                     key={`poll-only-pincomp-${lnk.otherTreeId}`}
-                                    className="flex items-center justify-between gap-2 text-[11px] text-stone-600"
+                                    type="button"
+                                    onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                    onMouseLeave={() => setHoveredPollinationId(null)}
+                                    onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
+                                    className="w-full text-left px-2.5 py-1.5 rounded-lg bg-rose-50/50 hover:bg-rose-50 border border-rose-200/70 transition-colors cursor-pointer space-y-0.5"
                                   >
-                                    <span className="truncate">
-                                      {lnk.otherTree.variety || lnk.otherTree.species} ({formatMetersLabel(lnk.distanceCm)})
-                                    </span>
-                                    <span className="text-[10px] text-rose-700 font-medium shrink-0">
+                                    <div className="flex items-start justify-between gap-2 text-[11px]">
+                                      <span className="min-w-0 flex-1 font-semibold text-stone-800 break-words leading-snug">
+                                        {lnk.otherTree.variety || lnk.otherTree.species}
+                                      </span>
+                                      <span className="font-mono text-stone-600 shrink-0">
+                                        {formatMetersLabel(lnk.distanceCm)}
+                                      </span>
+                                    </div>
+                                    <div className="text-[10px] text-rose-700 font-medium leading-snug break-words">
                                       {lnk.reason}
-                                    </span>
-                                  </div>
+                                    </div>
+                                  </button>
                                 ))}
                               </div>
                             )}
@@ -6498,7 +6868,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </div>
                       )}
 
-                      <div className="pt-2 border-t border-stone-100">
+                      <div className="pt-2 border-t border-stone-100 space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => openPollinationPrint(selectedTreeDetails.id)}
+                          className="w-full py-2 px-3 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Imprimer pollinisation (variété ou verger)</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => setShowPollinationLayer(false)}
@@ -7034,20 +7412,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   <Flower2 className="w-3.5 h-3.5 text-pink-600" />
                                   Pollinisation (qui pollinise qui)
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPollinationScope('selected');
-                                    setShowPollinationLayer((v) => !v);
-                                  }}
-                                  className={`px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
-                                    showPollinationLayer
-                                      ? 'bg-pink-600 border-pink-600 text-white'
-                                      : 'bg-white border-pink-200 text-pink-700 hover:bg-pink-100'
-                                  }`}
-                                >
-                                  {showPollinationLayer ? 'Calque : ON' : 'Voir sur le plan'}
-                                </button>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => openPollinationPrint(selectedTreeDetails.id)}
+                                    className="px-2 py-1 rounded-lg border border-pink-200 bg-white text-pink-700 hover:bg-pink-100 text-[11px] font-semibold transition-colors cursor-pointer inline-flex items-center gap-1"
+                                    title="Imprimer la liste de pollinisation"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    <span>Imprimer</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPollinationScope('selected');
+                                      setShowPollinationLayer((v) => !v);
+                                    }}
+                                    className={`px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                      showPollinationLayer
+                                        ? 'bg-pink-600 border-pink-600 text-white'
+                                        : 'bg-white border-pink-200 text-pink-700 hover:bg-pink-100'
+                                    }`}
+                                  >
+                                    {showPollinationLayer ? 'Calque : ON' : 'Voir sur le plan'}
+                                  </button>
+                                </div>
                               </div>
 
                               <div className="bg-white rounded-lg p-2 border border-pink-100 space-y-1">
@@ -7090,7 +7479,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               )}
 
                               {/* Section 1: Who pollinates this tree */}
-                              <div className="space-y-1">
+                              <div className="space-y-1.5">
                                 <div className="text-[10px] font-bold uppercase tracking-wider text-purple-900">
                                   Qui le pollinise ({pollinatedBy.length})
                                 </div>
@@ -7103,26 +7492,32 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         : 'Aucun partenaire compatible trouvé sur ce terrain.'}
                                   </p>
                                 ) : (
-                                  <div className="space-y-1">
+                                  <div className="space-y-1.5">
                                     {pollinatedBy.map((lnk) => (
                                       <button
                                         key={`pby-${lnk.otherTreeId}`}
                                         type="button"
+                                        onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                        onMouseLeave={() => setHoveredPollinationId(null)}
                                         onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
-                                        className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white hover:bg-pink-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                        className="w-full text-left px-2.5 py-1.5 rounded-lg bg-white hover:bg-pink-50 border border-stone-200/80 transition-colors cursor-pointer space-y-1"
                                       >
-                                        <span className="truncate font-medium text-stone-800">
-                                          <span className="mr-1 font-bold text-purple-700">
-                                            {lnk.direction === 'mutual' ? '↔' : '→'}
-                                          </span>
-                                          {lnk.otherTree.variety || lnk.otherTree.species}
-                                        </span>
-                                        <span className="flex items-center gap-1.5 shrink-0">
-                                          <span className="font-mono text-[11px] text-stone-700">
-                                            {formatMetersLabel(lnk.distanceCm)}
+                                        <div className="flex items-start justify-between gap-2">
+                                          <span className="min-w-0 flex-1 font-semibold text-stone-900 break-words leading-snug">
+                                            <span className="mr-1 font-bold text-purple-700">
+                                              {lnk.direction === 'mutual' ? '↔' : '→'}
+                                            </span>
+                                            {lnk.otherTree.variety || lnk.otherTree.species}
+                                            {lnk.otherTree.variety &&
+                                              lnk.otherTree.species &&
+                                              lnk.otherTree.species !== selectedTreeDetails?.species && (
+                                                <span className="font-normal text-stone-500 ml-1">
+                                                  ({lnk.otherTree.species})
+                                                </span>
+                                              )}
                                           </span>
                                           <span
-                                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                            className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                               lnk.distanceQuality === 'optimal'
                                                 ? 'bg-emerald-100 text-emerald-800'
                                                 : lnk.distanceQuality === 'good'
@@ -7134,7 +7529,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                           >
                                             {lnk.distanceQualityLabel}
                                           </span>
-                                        </span>
+                                        </div>
+                                        <div className="flex items-center justify-between gap-2 text-[11px] text-stone-600">
+                                          <span className="font-mono">{formatMetersLabel(lnk.distanceCm)}</span>
+                                          {lnk.timingOverlap !== 'incompatible' && (
+                                            <span className="text-[10px] text-stone-500">
+                                              {lnk.timingOverlap === 'exact'
+                                                ? 'Floraison simultanée'
+                                                : 'Floraison proche'}
+                                            </span>
+                                          )}
+                                        </div>
                                       </button>
                                     ))}
                                   </div>
@@ -7142,7 +7547,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               </div>
 
                               {/* Section 2: Whom this tree pollinates */}
-                              <div className="space-y-1">
+                              <div className="space-y-1.5">
                                 <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">
                                   Qui il pollinise ({pollinates.length})
                                 </div>
@@ -7157,26 +7562,32 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                     Aucun autre arbre compatible sur ce terrain.
                                   </p>
                                 ) : (
-                                  <div className="space-y-1">
+                                  <div className="space-y-1.5">
                                     {pollinates.map((lnk) => (
                                       <button
                                         key={`pout-${lnk.otherTreeId}`}
                                         type="button"
+                                        onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                        onMouseLeave={() => setHoveredPollinationId(null)}
                                         onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
-                                        className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white hover:bg-sky-50 border border-stone-200/80 transition-colors cursor-pointer"
+                                        className="w-full text-left px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 border border-stone-200/80 transition-colors cursor-pointer space-y-1"
                                       >
-                                        <span className="truncate font-medium text-stone-800">
-                                          <span className="mr-1 font-bold text-sky-700">
-                                            {lnk.direction === 'mutual' ? '↔' : '→'}
-                                          </span>
-                                          {lnk.otherTree.variety || lnk.otherTree.species}
-                                        </span>
-                                        <span className="flex items-center gap-1.5 shrink-0">
-                                          <span className="font-mono text-[11px] text-stone-700">
-                                            {formatMetersLabel(lnk.distanceCm)}
+                                        <div className="flex items-start justify-between gap-2">
+                                          <span className="min-w-0 flex-1 font-semibold text-stone-900 break-words leading-snug">
+                                            <span className="mr-1 font-bold text-sky-700">
+                                              {lnk.direction === 'mutual' ? '↔' : '→'}
+                                            </span>
+                                            {lnk.otherTree.variety || lnk.otherTree.species}
+                                            {lnk.otherTree.variety &&
+                                              lnk.otherTree.species &&
+                                              lnk.otherTree.species !== selectedTreeDetails?.species && (
+                                                <span className="font-normal text-stone-500 ml-1">
+                                                  ({lnk.otherTree.species})
+                                                </span>
+                                              )}
                                           </span>
                                           <span
-                                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                            className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                               lnk.distanceQuality === 'optimal'
                                                 ? 'bg-emerald-100 text-emerald-800'
                                                 : lnk.distanceQuality === 'good'
@@ -7188,7 +7599,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                           >
                                             {lnk.distanceQualityLabel}
                                           </span>
-                                        </span>
+                                        </div>
+                                        <div className="flex items-center justify-between gap-2 text-[11px] text-stone-600">
+                                          <span className="font-mono">{formatMetersLabel(lnk.distanceCm)}</span>
+                                          {lnk.timingOverlap !== 'incompatible' && (
+                                            <span className="text-[10px] text-stone-500">
+                                              {lnk.timingOverlap === 'exact'
+                                                ? 'Floraison simultanée'
+                                                : 'Floraison proche'}
+                                            </span>
+                                          )}
+                                        </div>
                                       </button>
                                     ))}
                                   </div>
@@ -7197,22 +7618,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
                               {/* Section 3: Same-species non-compatible */}
                               {sameFamilyIncompatibles.length > 0 && (
-                                <div className="pt-1 border-t border-pink-200/70 space-y-1">
+                                <div className="pt-1.5 border-t border-pink-200/70 space-y-1.5">
                                   <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
                                     Même famille non compatibles ({sameFamilyIncompatibles.length})
                                   </div>
                                   {sameFamilyIncompatibles.map((lnk) => (
-                                    <div
+                                    <button
                                       key={`pincomp-${lnk.otherTreeId}`}
-                                      className="flex items-center justify-between gap-2 text-[11px] text-stone-600"
+                                      type="button"
+                                      onMouseEnter={() => setHoveredPollinationId(lnk.otherTreeId)}
+                                      onMouseLeave={() => setHoveredPollinationId(null)}
+                                      onClick={() => handleLocateTreeOnPlan(lnk.otherTree)}
+                                      className="w-full text-left px-2.5 py-1.5 rounded-lg bg-rose-50/50 hover:bg-rose-50 border border-rose-200/70 transition-colors cursor-pointer space-y-0.5"
                                     >
-                                      <span className="truncate">
-                                        {lnk.otherTree.variety || lnk.otherTree.species} ({formatMetersLabel(lnk.distanceCm)})
-                                      </span>
-                                      <span className="text-[10px] text-rose-700 font-medium shrink-0">
+                                      <div className="flex items-start justify-between gap-2 text-[11px]">
+                                        <span className="min-w-0 flex-1 font-semibold text-stone-800 break-words leading-snug">
+                                          {lnk.otherTree.variety || lnk.otherTree.species}
+                                        </span>
+                                        <span className="font-mono text-stone-600 shrink-0">
+                                          {formatMetersLabel(lnk.distanceCm)}
+                                        </span>
+                                      </div>
+                                      <div className="text-[10px] text-rose-700 font-medium leading-snug break-words">
                                         {lnk.reason}
-                                      </span>
-                                    </div>
+                                      </div>
+                                    </button>
                                   ))}
                                 </div>
                               )}
@@ -8199,6 +8629,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         structures={structuresInCurrentTerrain}
         encyclopedia={encyclopedia || []}
         toPlaceItems={fieldToPlaceItems}
+      />
+      <OrchardPollinationPrintSheet
+        isOpen={showPollinationPrintSheet}
+        onClose={() => setShowPollinationPrintSheet(false)}
+        terrainName={selectedTerrain?.value || 'Terrain'}
+        placedTrees={placedTrees}
+        config={config || []}
+        encyclopedia={encyclopedia || []}
+        initialSelectedTreeId={pollinationPrintInitialTreeId}
       />
     </div>
   );
