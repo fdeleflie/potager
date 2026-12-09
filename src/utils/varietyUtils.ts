@@ -563,16 +563,25 @@ export interface VarietyPlantingEntry {
   dateUnknown?: boolean;
   location: string;
   rootstock: string;
+  spacingCm?: number;
+}
+
+export function parsePositiveSpacingCm(val: unknown): number | undefined {
+  if (val === undefined || val === null || val === '') return undefined;
+  const num = typeof val === 'number' ? val : parseInt(String(val), 10);
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : undefined;
 }
 
 export function getVarietyPlantings(attributes?: Record<string, any>): VarietyPlantingEntry[] {
   if (!attributes) return [];
 
   const legacyRootstock = attributes.rootstock ? String(attributes.rootstock).trim() : '';
+  const legacySpacing = parsePositiveSpacingCm(attributes.spacing ?? attributes.spacingCm);
 
   if (Array.isArray(attributes.plantings) && attributes.plantings.length > 0) {
     return attributes.plantings.map((entry: any, idx: number) => {
       const datePlanted = entry?.datePlanted ? (toDateKey(entry.datePlanted) || String(entry.datePlanted).trim()) : '';
+      const slotSpacing = parsePositiveSpacingCm(entry?.spacingCm ?? entry?.spacing);
       return {
         datePlanted,
         dateUnknown: !datePlanted && Boolean(entry?.dateUnknown),
@@ -580,6 +589,7 @@ export function getVarietyPlantings(attributes?: Record<string, any>): VarietyPl
         rootstock: entry?.rootstock !== undefined
           ? String(entry.rootstock).trim()
           : (idx === 0 ? legacyRootstock : ''),
+        ...(slotSpacing !== undefined ? { spacingCm: slotSpacing } : {}),
       };
     });
   }
@@ -596,6 +606,7 @@ export function getVarietyPlantings(attributes?: Record<string, any>): VarietyPl
       dateUnknown: legacyDateUnknown,
       location: legacyLoc,
       rootstock: legacyRootstock,
+      ...(legacySpacing !== undefined ? { spacingCm: legacySpacing } : {}),
     }];
   }
 
@@ -630,11 +641,13 @@ export function resizePlantingsToQuantity(
   const safeQty = Math.max(1, Math.floor(quantity) || 1);
   return Array.from({ length: safeQty }, (_, idx) => {
     const datePlanted = entries[idx]?.datePlanted || '';
+    const spacingCm = parsePositiveSpacingCm(entries[idx]?.spacingCm);
     return {
       datePlanted,
       dateUnknown: !datePlanted && Boolean(entries[idx]?.dateUnknown),
       location: entries[idx]?.location || '',
       rootstock: entries[idx]?.rootstock || '',
+      ...(spacingCm !== undefined ? { spacingCm } : {}),
     };
   });
 }
@@ -643,7 +656,7 @@ export function buildPlantingsPayload(
   entries: Partial<VarietyPlantingEntry>[],
   quantity: number
 ): {
-  plantings?: Array<{ datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string }>;
+  plantings?: Array<{ datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string; spacingCm?: number }>;
   datePlanted?: string;
   location?: string;
   rootstock?: string;
@@ -651,7 +664,8 @@ export function buildPlantingsPayload(
   const resized = resizePlantingsToQuantity(entries, quantity).map(item => {
     const datePlanted = (item.datePlanted || '').trim();
     const dateUnknown = !datePlanted && Boolean(item.dateUnknown);
-    const cleaned: { datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string } = {
+    const spacingCm = parsePositiveSpacingCm(item.spacingCm);
+    const cleaned: { datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string; spacingCm?: number } = {
       datePlanted,
       location: (item.location || '').trim(),
       rootstock: (item.rootstock || '').trim(),
@@ -659,11 +673,19 @@ export function buildPlantingsPayload(
     if (dateUnknown) {
       cleaned.dateUnknown = true;
     }
+    if (spacingCm !== undefined) {
+      cleaned.spacingCm = spacingCm;
+    }
     return cleaned;
   });
 
   const hasAnyData = resized.some(
-    item => item.datePlanted !== '' || Boolean(item.dateUnknown) || item.location !== '' || item.rootstock !== ''
+    item =>
+      item.datePlanted !== '' ||
+      Boolean(item.dateUnknown) ||
+      item.location !== '' ||
+      item.rootstock !== '' ||
+      item.spacingCm !== undefined
   );
   if (!hasAnyData) {
     return {};
@@ -671,7 +693,9 @@ export function buildPlantingsPayload(
 
   let lastNonEmptyIdx = -1;
   resized.forEach((item, idx) => {
-    if (item.datePlanted || item.dateUnknown || item.location || item.rootstock) lastNonEmptyIdx = idx;
+    if (item.datePlanted || item.dateUnknown || item.location || item.rootstock || item.spacingCm !== undefined) {
+      lastNonEmptyIdx = idx;
+    }
   });
   const compact = resized.slice(0, lastNonEmptyIdx + 1);
 
@@ -808,23 +832,186 @@ export function isPlantTrackedForPlanting(plant?: {
   return isCategoryTrackedForPlantingByDefault(cats);
 }
 
-export const DEFAULT_ROOTSTOCKS: Array<{ id: string; value: string }> = [
-  { id: 'rs_franc', value: '🌱 Franc (semis)' },
-  { id: 'rs_non_greffe', value: '🌱 Non greffé / Franc de pied' },
-  { id: 'rs_m9', value: '🌱 M9 (Pommier - faible vigueur)' },
-  { id: 'rs_m26', value: '🌱 M26 (Pommier - vigueur modérée)' },
-  { id: 'rs_mm106', value: '🌱 MM106 (Pommier - demi-tige)' },
-  { id: 'rs_mm111', value: '🌱 MM111 (Pommier - haute-tige)' },
-  { id: 'rs_ba29', value: '🌱 Cognassier de Provence BA29 (Poirier)' },
-  { id: 'rs_sydo', value: "🌱 Cognassier d'Angers Sydo (Poirier)" },
-  { id: 'rs_st_julien', value: '🌱 Saint-Julien A (Prunier / Pêcher)' },
-  { id: 'rs_myrobolan', value: '🌱 Myrobolan (Prunier / Abricotier)' },
-  { id: 'rs_gisela5', value: '🌱 Gisela 5 (Cerisier - nain)' },
-  { id: 'rs_maxma14', value: '🌱 MaxMa 14 (Cerisier - demi-tige)' },
-  { id: 'rs_mahaleb', value: '🌱 Sainte-Lucie / Mahaleb (Cerisier)' },
-  { id: 'rs_gf677', value: '🌱 GF 677 (Pêcher / Amandier)' },
-  { id: 'rs_montclar', value: '🌱 Montclar (Pêcher)' },
+export const DEFAULT_ROOTSTOCKS: Array<{ id: string; value: string; defaultSpacingCm: number }> = [
+  { id: 'rs_franc', value: '🌱 Franc (semis)', defaultSpacingCm: 600 },
+  { id: 'rs_non_greffe', value: '🌱 Non greffé / Franc de pied', defaultSpacingCm: 550 },
+  { id: 'rs_m9', value: '🌱 M9 (Pommier - faible vigueur)', defaultSpacingCm: 250 },
+  { id: 'rs_m26', value: '🌱 M26 (Pommier - vigueur modérée)', defaultSpacingCm: 320 },
+  { id: 'rs_mm106', value: '🌱 MM106 (Pommier - demi-tige)', defaultSpacingCm: 450 },
+  { id: 'rs_mm111', value: '🌱 MM111 (Pommier - haute-tige)', defaultSpacingCm: 550 },
+  { id: 'rs_ba29', value: '🌱 Cognassier de Provence BA29 (Poirier)', defaultSpacingCm: 350 },
+  { id: 'rs_sydo', value: "🌱 Cognassier d'Angers Sydo (Poirier)", defaultSpacingCm: 320 },
+  { id: 'rs_st_julien', value: '🌱 Saint-Julien A (Prunier / Pêcher)', defaultSpacingCm: 400 },
+  { id: 'rs_myrobolan', value: '🌱 Myrobolan (Prunier / Abricotier)', defaultSpacingCm: 550 },
+  { id: 'rs_gisela5', value: '🌱 Gisela 5 (Cerisier - nain)', defaultSpacingCm: 280 },
+  { id: 'rs_maxma14', value: '🌱 MaxMa 14 (Cerisier - demi-tige)', defaultSpacingCm: 450 },
+  { id: 'rs_mahaleb', value: '🌱 Sainte-Lucie / Mahaleb (Cerisier)', defaultSpacingCm: 550 },
+  { id: 'rs_gf677', value: '🌱 GF 677 (Pêcher / Amandier)', defaultSpacingCm: 500 },
+  { id: 'rs_montclar', value: '🌱 Montclar (Pêcher)', defaultSpacingCm: 450 },
 ];
+
+function normalizeRootstockKey(name?: string | null): string {
+  if (!name) return '';
+  return String(name)
+    .replace(/[\u{1F300}-\u{1FAFF}]/gu, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function getDefaultSpacingForRootstockName(rootstockName?: string | null): number | undefined {
+  const norm = normalizeRootstockKey(rootstockName);
+  if (!norm) return undefined;
+
+  for (const def of DEFAULT_ROOTSTOCKS) {
+    if (normalizeRootstockKey(def.value) === norm) {
+      return def.defaultSpacingCm;
+    }
+  }
+
+  // Keyword fallbacks for custom or shortened rootstock names
+  if (/\bm9\b|pajam|paradise/.test(norm)) return 250;
+  if (/\bm26\b|em26/.test(norm)) return 320;
+  if (/\bmm106\b|\bm106\b/.test(norm)) return 450;
+  if (/\bmm111\b|\bm111\b|haute[\s-]*tige/.test(norm)) return 550;
+  if (/gisela\s*5/.test(norm)) return 280;
+  if (/maxma\s*14/.test(norm)) return 450;
+  if (/mahaleb|sainte[\s-]*lucie/.test(norm)) return 550;
+  if (/ba29|cognassier de provence/.test(norm)) return 350;
+  if (/sydo|adams|cognassier d'angers|cognassier d angers/.test(norm)) return 320;
+  if (/st[\s-]*julien|saint[\s-]*julien/.test(norm)) return 400;
+  if (/myrobolan/.test(norm)) return 550;
+  if (/gf\s*677/.test(norm)) return 500;
+  if (/montclar/.test(norm)) return 450;
+  if (/non greffe|franc de pied/.test(norm)) return 550;
+  if (/\bfranc\b/.test(norm)) return 600;
+  if (/nain|colonnaire/.test(norm)) return 220;
+  if (/demi[\s-]*tige/.test(norm)) return 450;
+  return undefined;
+}
+
+export function getConfiguredRootstockSpacingCm(
+  rootstockName?: string | null,
+  config?: any[] | null
+): number | undefined {
+  const norm = normalizeRootstockKey(rootstockName);
+  if (!norm) return undefined;
+
+  if (Array.isArray(config)) {
+    const matched = config.find(
+      (c: any) =>
+        c?.type === 'rootstock' &&
+        (String(c.value || '').trim().toLowerCase() === String(rootstockName || '').trim().toLowerCase() ||
+          normalizeRootstockKey(c.value) === norm)
+    );
+    const configured = parsePositiveSpacingCm(matched?.attributes?.spacingCm ?? matched?.attributes?.spacing);
+    if (configured !== undefined) {
+      return configured;
+    }
+  }
+
+  return getDefaultSpacingForRootstockName(rootstockName);
+}
+
+export function resolveVarietySpacingCm(params: {
+  speciesSpacing?: unknown;
+  variety?: any;
+  rootstock?: string | null;
+  plantingIndex?: number;
+  config?: any[] | null;
+}): number {
+  const { speciesSpacing, variety, rootstock, plantingIndex, config } = params;
+  const attrs = variety?.attributes;
+  const plantings = getVarietyPlantings(attrs);
+
+  // 1. Explicit exemplar slot spacing
+  if (plantingIndex !== undefined && plantingIndex >= 0 && plantingIndex < plantings.length) {
+    const slotSpacing = parsePositiveSpacingCm(plantings[plantingIndex]?.spacingCm);
+    if (slotSpacing !== undefined) return slotSpacing;
+  }
+
+  // 2. Matching rootstock slot spacing on the variety
+  const targetRsNorm = normalizeRootstockKey(rootstock);
+  if (targetRsNorm) {
+    const rsSlot = plantings.find(
+      (p) => normalizeRootstockKey(p.rootstock) === targetRsNorm && parsePositiveSpacingCm(p.spacingCm) !== undefined
+    );
+    if (rsSlot?.spacingCm) return rsSlot.spacingCm;
+  }
+
+  // 3. First slot spacing when single exemplar or no specific rootstock override
+  if (!targetRsNorm) {
+    const firstSlotSpacing = plantings.find((p) => parsePositiveSpacingCm(p.spacingCm) !== undefined)?.spacingCm;
+    if (firstSlotSpacing !== undefined) return firstSlotSpacing;
+  } else if (plantings.length === 1 && !normalizeRootstockKey(plantings[0]?.rootstock)) {
+    const onlySlotSpacing = parsePositiveSpacingCm(plantings[0]?.spacingCm);
+    if (onlySlotSpacing !== undefined) return onlySlotSpacing;
+  }
+
+  // 4. Variety-level default spacing (only when no conflicting rootstock was explicitly requested, or when rootstock is unset)
+  const varSpacing = parsePositiveSpacingCm(attrs?.spacing ?? attrs?.spacingCm);
+  const firstSlotRsNorm = normalizeRootstockKey(plantings[0]?.rootstock);
+  if (
+    varSpacing !== undefined &&
+    (!targetRsNorm || !firstSlotRsNorm || targetRsNorm === firstSlotRsNorm)
+  ) {
+    return varSpacing;
+  }
+
+  // 5. Rootstock configured or standard vigor default
+  const effectiveRs = rootstock || plantings.find((p) => (p.rootstock || '').trim())?.rootstock || attrs?.rootstock;
+  const rsDefault = getConfiguredRootstockSpacingCm(effectiveRs, config);
+  if (rsDefault !== undefined) return rsDefault;
+
+  // 6. If variety-level spacing existed despite a rootstock without default, use it before species fallback
+  if (varSpacing !== undefined) return varSpacing;
+
+  // 7. Species spacing fallback
+  return parsePositiveSpacingCm(speciesSpacing) ?? 200;
+}
+
+export function getVarietyEffectiveSpacings(params: {
+  speciesSpacing?: unknown;
+  variety?: any;
+  config?: any[] | null;
+}): number[] {
+  const { speciesSpacing, variety, config } = params;
+  const attrs = variety?.attributes;
+  const plantings = getVarietyPlantings(attrs);
+  const varSpacing = parsePositiveSpacingCm(attrs?.spacing ?? attrs?.spacingCm);
+  const spSpacing = parsePositiveSpacingCm(speciesSpacing) ?? 200;
+
+  if (plantings.length > 0) {
+    const seen = new Set<number>();
+    const list: number[] = [];
+    plantings.forEach((p, idx) => {
+      const hasSlotOrRs = Boolean(
+        parsePositiveSpacingCm(p.spacingCm) ||
+        (p.rootstock || '').trim() ||
+        varSpacing !== undefined
+      );
+      if (hasSlotOrRs) {
+        const resolved = resolveVarietySpacingCm({
+          speciesSpacing: spSpacing,
+          variety,
+          rootstock: p.rootstock,
+          plantingIndex: idx,
+          config,
+        });
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          list.push(resolved);
+        }
+      }
+    });
+    if (list.length > 0) return list;
+  }
+
+  if (varSpacing !== undefined) return [varSpacing];
+  return [];
+}
 
 let isSeedingRootstocks = false;
 
@@ -846,7 +1033,10 @@ export async function ensureRootstocksInitialized(config: any[] | undefined | nu
           id: def.id,
           type: 'rootstock',
           value: def.value,
-          attributes: { emoji: '🌱' },
+          attributes: {
+            emoji: '🌱',
+            spacingCm: def.defaultSpacingCm,
+          },
         });
       }
     } catch (err) {

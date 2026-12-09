@@ -722,6 +722,7 @@ interface OrchardFieldPrintSheetProps {
   placedTrees: any[];
   structures: any[];
   encyclopedia: any[];
+  config?: any[];
   toPlaceItems: FieldToPlaceItem[];
 }
 
@@ -733,6 +734,7 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
   placedTrees,
   structures,
   encyclopedia,
+  config,
   toPlaceItems,
 }) => {
   const [includePlan, setIncludePlan] = useState(true);
@@ -805,7 +807,7 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
     return sorted.map((t, idx) => {
       const x = Number(t.positionX) || 0;
       const y = Number(t.positionY) || 0;
-      const radius = getTreeRadiusCm(t, encyclopedia);
+      const radius = getTreeRadiusCm(t, encyclopedia, config, sorted);
       const survey = computeTreeFullSurvey(
         x,
         y,
@@ -814,7 +816,8 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
         sorted,
         structures,
         encyclopedia,
-        t.id
+        t.id,
+        config
       );
       const sureCotes: SureCoteRecord[] = Array.isArray(t.sureCotes) ? t.sureCotes : [];
       const hasEnoughSure = sureCotes.length >= 2;
@@ -845,7 +848,7 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
         })),
       };
     });
-  }, [placedTrees, encyclopedia, terrainGeometry, structures, structureCodeById]);
+  }, [placedTrees, encyclopedia, config, terrainGeometry, structures, structureCodeById]);
 
   const displayedPlacedTrees = useMemo(
     () =>

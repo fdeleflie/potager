@@ -19,7 +19,7 @@ import {
   isCategoryEnabledForOrchardPlan
 } from '../utils/categories';
 import { DEFAULT_WEATHER_INDICATORS, PRESET_WEATHER_COLOR_PALETTES } from '../utils/weatherIndicators';
-import { getDistinctRootstocks, ensureRootstocksInitialized } from '../utils/varietyUtils';
+import { getDistinctRootstocks, ensureRootstocksInitialized, getDefaultSpacingForRootstockName, parsePositiveSpacingCm } from '../utils/varietyUtils';
 import { NewSeasonModal } from '../components/NewSeasonModal';
 
 export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) => void; initialTab?: string }) {
@@ -260,6 +260,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
 
   const [newValue, setNewValue] = useState('');
   const [newEmoji, setNewEmoji] = useState<string>('💧');
+  const [newRootstockSpacingCm, setNewRootstockSpacingCm] = useState<string>('');
   const [newParentId, setNewParentId] = useState('');
   const [activeTab, setActiveTab] = useState<'season' | 'journal_tag' | 'state' | 'location' | 'zone' | 'terrain' | 'variety_option' | 'variety_attr_type' | 'rootstock' | 'weather' | 'expense_category' | 'category' | 'perpetual_task_category' | 'quota'>((initialTab as any) || 'season');
 
@@ -358,6 +359,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editingItemValue, setEditingItemValue] = useState('');
   const [editingItemEmoji, setEditingItemEmoji] = useState('');
+  const [editingRootstockSpacingCm, setEditingRootstockSpacingCm] = useState<string>('');
 
   // Zone edit state
   const [zoneAttrs, setZoneAttrs] = useState<any>({ type: 'serre', width: 100, height: 100 });
@@ -483,6 +485,10 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
       ? `cat_${normalizedNew.replace(/[^a-z0-9]/g, '_')}`
       : uuidv4();
 
+    const parsedRootstockSpacing = activeTab === 'rootstock'
+      ? parsePositiveSpacingCm(newRootstockSpacingCm)
+      : undefined;
+
     const item: ConfigItem = {
       id: itemId,
       type: activeTab as any,
@@ -490,7 +496,8 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
       parentId: activeTab === 'variety_option' ? selectedAttrType : undefined,
       attributes: {
         ...(activeTab === 'terrain' ? { width: 1000, height: 1000 } : {}),
-        ...(finalEmoji ? { emoji: finalEmoji } : {})
+        ...(finalEmoji ? { emoji: finalEmoji } : {}),
+        ...(parsedRootstockSpacing !== undefined ? { spacingCm: parsedRootstockSpacing } : {})
       }
     };
 
@@ -501,6 +508,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
     }
 
     setNewValue('');
+    setNewRootstockSpacingCm('');
     setNewParentId('');
   };
 
@@ -720,12 +728,26 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
     const finalEmoji = editingItemEmoji || detectedEmoji;
     const finalValue = finalEmoji ? `${finalEmoji} ${cleanText}` : cleanText;
 
+    const nextAttributes: Record<string, any> = {
+      ...(oldItem?.attributes || {}),
+    };
+    if (finalEmoji) {
+      nextAttributes.emoji = finalEmoji;
+    } else {
+      delete nextAttributes.emoji;
+    }
+    if (activeTab === 'rootstock') {
+      const parsedSp = parsePositiveSpacingCm(editingRootstockSpacingCm);
+      if (parsedSp !== undefined) {
+        nextAttributes.spacingCm = parsedSp;
+      } else {
+        delete nextAttributes.spacingCm;
+      }
+    }
+
     await fb.update('config', editingItemId, {
       value: finalValue,
-      attributes: {
-        ...(oldItem?.attributes || {}),
-        emoji: finalEmoji || undefined
-      }
+      attributes: nextAttributes
     });
 
     // If renaming a plant category, propagate to encyclopedia
@@ -762,6 +784,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
     setEditingItemId(null);
     setEditingItemEmoji('');
     setEditingItemValue('');
+    setEditingRootstockSpacingCm('');
   };
 
   const handleQuickChangeEmoji = async (item: ConfigItem, nextEmoji: string) => {
@@ -1365,7 +1388,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                   <div className="flex items-center gap-2">
                     <Trees className="w-4 h-4 text-emerald-600 flex-shrink-0" />
                     <span>
-                      Administrez ici la liste déroulante des <strong>porte-greffes</strong> disponibles dans le Catalogue des plantes lors de l'édition des variétés (ex : <em>M9</em>, <em>MM106</em>, <em>Cognassier BA29</em>, <em>Franc</em>...).
+                      Administrez ici les <strong>porte-greffes</strong> et leur <strong>envergure conseillée par défaut (cm)</strong>. Cette valeur sera automatiquement proposée dans le Catalogue des plantes et sur le plan du verger (tout en restant modifiable variété par variété).
                     </span>
                   </div>
                 </div>
@@ -1412,6 +1435,21 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                     </span>
                   )}
                 </div>
+                {activeTab === 'rootstock' && (
+                  <div className="flex items-center gap-1 bg-stone-50 border border-stone-200 rounded-md px-2 py-1 shrink-0" title="Envergure par défaut suggérée pour ce porte-greffe (en cm)">
+                    <span className="text-[11px] font-medium text-stone-500">Ø</span>
+                    <input
+                      type="number"
+                      min="40"
+                      step="10"
+                      value={newRootstockSpacingCm}
+                      onChange={e => setNewRootstockSpacingCm(e.target.value)}
+                      placeholder="cm"
+                      className="w-16 bg-transparent text-xs font-semibold text-stone-800 outline-none text-right"
+                    />
+                    <span className="text-[11px] text-stone-400">cm</span>
+                  </div>
+                )}
                 <button
                   type="submit"
                   disabled={isCurrentValueDuplicate}
@@ -1518,7 +1556,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                             />
                           )}
                           {editingItemId === item.id ? (
-                            <form onSubmit={handleSaveItemName} className="flex flex-1 items-center gap-2 mr-4">
+                            <form onSubmit={handleSaveItemName} className="flex flex-1 flex-wrap items-center gap-2 mr-4">
                               <EmojiLogoPicker
                                 selectedEmoji={editingItemEmoji}
                                 onSelect={setEditingItemEmoji}
@@ -1529,10 +1567,25 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                                 autoFocus
                                 value={editingItemValue}
                                 onChange={e => setEditingItemValue(e.target.value)}
-                                className="flex-1 px-2 py-1 text-sm rounded border border-stone-300 focus:ring-2 focus:ring-emerald-500 outline-none"
+                                className="flex-1 min-w-[160px] px-2 py-1 text-sm rounded border border-stone-300 focus:ring-2 focus:ring-emerald-500 outline-none"
                               />
+                              {activeTab === 'rootstock' && (
+                                <div className="flex items-center gap-1 bg-white border border-stone-300 rounded px-2 py-1 shrink-0" title="Envergure conseillée par défaut (cm)">
+                                  <span className="text-[11px] text-stone-500 font-medium">Ø</span>
+                                  <input
+                                    type="number"
+                                    min="40"
+                                    step="10"
+                                    value={editingRootstockSpacingCm}
+                                    onChange={e => setEditingRootstockSpacingCm(e.target.value)}
+                                    placeholder={String(getDefaultSpacingForRootstockName(editingItemValue || item.value) || 350)}
+                                    className="w-16 text-xs font-semibold text-stone-800 outline-none text-right"
+                                  />
+                                  <span className="text-[11px] text-stone-400">cm</span>
+                                </div>
+                              )}
                               <button type="submit" className="px-2.5 py-1 text-xs bg-emerald-600 text-white rounded font-medium hover:bg-emerald-700">OK</button>
-                              <button type="button" onClick={() => { setEditingItemId(null); setEditingItemEmoji(''); }} className="px-2.5 py-1 text-xs bg-stone-200 text-stone-700 rounded font-medium hover:bg-stone-300">Annuler</button>
+                              <button type="button" onClick={() => { setEditingItemId(null); setEditingItemEmoji(''); setEditingRootstockSpacingCm(''); }} className="px-2.5 py-1 text-xs bg-stone-200 text-stone-700 rounded font-medium hover:bg-stone-300">Annuler</button>
                             </form>
                           ) : (
                             <>
@@ -1608,15 +1661,34 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                                   Tag d'activité
                                 </span>
                               )}
-                              {activeTab === 'rootstock' && (
-                                <span className={`text-[10px] font-medium px-2 py-0.5 rounded-md ${
-                                  (rootstockUsage.get((item.value || '').trim().toLowerCase()) || 0) > 0
-                                    ? 'text-emerald-700 bg-emerald-50 border border-emerald-200/80'
-                                    : 'text-stone-400 bg-stone-100'
-                                }`}>
-                                  {rootstockUsage.get((item.value || '').trim().toLowerCase()) || 0} variété{(rootstockUsage.get((item.value || '').trim().toLowerCase()) || 0) > 1 ? 's' : ''}
-                                </span>
-                              )}
+                              {activeTab === 'rootstock' && (() => {
+                                const customSp = parsePositiveSpacingCm(item.attributes?.spacingCm ?? item.attributes?.spacing);
+                                const suggestedSp = customSp ?? getDefaultSpacingForRootstockName(item.value);
+                                const usageCount = rootstockUsage.get((item.value || '').trim().toLowerCase()) || 0;
+                                return (
+                                  <>
+                                    {suggestedSp !== undefined && (
+                                      <span
+                                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
+                                          customSp !== undefined
+                                            ? 'text-sky-800 bg-sky-50 border-sky-200'
+                                            : 'text-stone-600 bg-stone-100 border-stone-200'
+                                        }`}
+                                        title={customSp !== undefined ? 'Envergure par défaut enregistrée pour ce porte-greffe' : 'Envergure standard conseillée pour ce type de porte-greffe'}
+                                      >
+                                        Ø {suggestedSp} cm{customSp === undefined ? ' (std)' : ''}
+                                      </span>
+                                    )}
+                                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded-md ${
+                                      usageCount > 0
+                                        ? 'text-emerald-700 bg-emerald-50 border border-emerald-200/80'
+                                        : 'text-stone-400 bg-stone-100'
+                                    }`}>
+                                      {usageCount} variété{usageCount > 1 ? 's' : ''}
+                                    </span>
+                                  </>
+                                );
+                              })()}
                             </>
                           )}
                         </div>
@@ -1628,6 +1700,8 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                                 setEditingItemId(item.id);
                                 setEditingItemEmoji(emoji || item.attributes?.emoji || '');
                                 setEditingItemValue(cleanText || item.value);
+                                const existingSp = parsePositiveSpacingCm(item.attributes?.spacingCm ?? item.attributes?.spacing);
+                                setEditingRootstockSpacingCm(existingSp ? String(existingSp) : '');
                               }}
                               className="text-stone-400 hover:text-emerald-600 p-1.5 rounded-md hover:bg-emerald-50 transition-colors"
                               title="Renommer et modifier le logo"

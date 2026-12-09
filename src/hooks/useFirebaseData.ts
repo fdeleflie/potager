@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react';
 import {
   collection,
   query,
-  onSnapshot,
   doc,
   setDoc,
   deleteDoc,
@@ -79,11 +78,42 @@ const isQuotaError = (err: any): boolean => {
   );
 };
 
+const isTransientOfflineError = (err: any): boolean => {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore') ||
+    msg.includes('backend didn\'t respond') ||
+    msg.includes('timeout') ||
+    msg.includes('délai dépassé') ||
+    msg.includes('network')
+  );
+};
+
+const isNavigatorOnline = (): boolean =>
+  typeof navigator === 'undefined' || navigator.onLine !== false;
+
+const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timeout (${label})`)), ms);
+    }),
+  ]);
+};
+
 // Free up bloated legacy localStorage keys at startup so stats & settings never fail
 cleanupLegacyLocalStorageCaches();
 
 const globalCache = new Map<string, { data: any[]; error: string | null; source?: 'idb' | 'server' | 'memory' }>();
-const activeListeners = new Map<string, () => void>();
+const syncedInSession = new Map<string, number>();
+const inflightSyncs = new Map<string, Promise<void>>();
 const updateCallbacks = new Map<string, Set<() => void>>();
 const idbHydrationPromises = new Map<string, Promise<any[] | null>>();
 
@@ -200,14 +230,34 @@ export const getTargetUid = async (): Promise<string | null> => {
   if (user.email === 'kdeleflie@gmail.com') {
     if (!resolvePromise) {
       resolvePromise = (async () => {
+        const cachedSharedUid = (() => {
+          try {
+            return localStorage.getItem('potager_shared_uid_fdeleflie');
+          } catch {
+            return null;
+          }
+        })();
+
+        if (!isNavigatorOnline() && cachedSharedUid) {
+          return cachedSharedUid;
+        }
+
         try {
           const ref = doc(dbFirebase, 'public_shares', 'fdeleflie');
-          const snap = await getDoc(ref);
-          if (snap.exists()) {
-            return snap.data().uid;
+          const snap = await withTimeout(getDoc(ref), 8000, 'public_shares/fdeleflie');
+          if (snap.exists() && snap.data()?.uid) {
+            const sharedUid = String(snap.data().uid);
+            try {
+              localStorage.setItem('potager_shared_uid_fdeleflie', sharedUid);
+            } catch {}
+            return sharedUid;
           }
         } catch (e) {
-          console.error('Failed to load francois UID', e);
+          if (cachedSharedUid) {
+            console.warn('Utilisation du UID partagé en cache (réseau lent/hors-ligne).');
+            return cachedSharedUid;
+          }
+          console.warn('Failed to load francois UID', e);
         }
         return user.uid; // fallback
       })();
@@ -224,8 +274,8 @@ auth.onAuthStateChanged((user) => {
   if (!user) {
     resolvedTargetUid = null;
     resolvePromise = null;
-    activeListeners.forEach((unsub) => unsub());
-    activeListeners.clear();
+    syncedInSession.clear();
+    inflightSyncs.clear();
     globalCache.clear();
     updateCallbacks.forEach((cbs) => cbs.forEach((cb) => cb()));
   } else {
@@ -433,7 +483,7 @@ export function useFirebaseData<T>(collectionName: string) {
     }
     updateCallbacks.get(key)!.add(triggerUpdate);
 
-    const setupListener = async () => {
+    const syncCollectionFromServer = async (forceRefresh = false) => {
       // 1. Hydrate from IndexedDB first (fast, supports 20MB+ backups with photos)
       if (globalCache.has(key)) {
         triggerUpdate();
@@ -442,7 +492,7 @@ export function useFirebaseData<T>(collectionName: string) {
         triggerUpdate();
       }
 
-      if (isCancelled) return;
+      if (isCancelled || !auth.currentUser) return;
 
       const isPriority = PRIORITY_COLLECTIONS.includes(collectionName);
       const quotaStats = getFirebaseQuotaStats();
@@ -453,10 +503,10 @@ export function useFirebaseData<T>(collectionName: string) {
       const isRecentlySynced =
         cacheTimestamp && Date.now() - parseInt(cacheTimestamp, 10) < 24 * 60 * 60 * 1000;
 
-      // Skip live Firestore listener if:
-      // - Local-only mode is enabled and we have data
-      // - Quota is exceeded and we already have local IndexedDB data
-      // - Secondary collection already cached & (margin active or recently synced within 24h)
+      // Skip remote fetch if offline, local-only, quota exceeded with cache, or recently cached secondary collection
+      if (!isNavigatorOnline()) {
+        return;
+      }
       if (localOnlyMode && hasLocalData) {
         return;
       }
@@ -467,114 +517,117 @@ export function useFirebaseData<T>(collectionName: string) {
         return;
       }
 
-      if (!activeListeners.has(key)) {
-        activeListeners.set(key, () => {});
-        const collPath = `users/${uid}/${collectionName}`;
+      const lastSessionSync = syncedInSession.get(key);
+      if (!forceRefresh && lastSessionSync) {
+        return;
+      }
+
+      if (inflightSyncs.has(key)) {
+        await inflightSyncs.get(key);
+        return;
+      }
+
+      const collPath = `users/${uid}/${collectionName}`;
+      const syncPromise = (async () => {
         try {
           const q = query(collection(dbFirebase, collPath));
-          const unsubscribe = onSnapshot(
-            q,
-            (snapshot) => {
-              // While a bulk import/restore is running, avoid overwriting local IndexedDB from intermediate snapshots
-              if (bulkOperationActive) return;
+          const snapshot = await withTimeout(getDocs(q), 12000, `sync ${collectionName}`);
 
-              const isFromCache = snapshot.metadata?.fromCache === true;
-              const currentData = deduplicateById(globalCache.get(key)?.data || []);
+          if (bulkOperationActive || !auth.currentUser) return;
 
-              // If Firestore returned 0 documents while IndexedDB has pending unsynced data or snapshot came from stale offline SDK cache, keep local data safe
-              if (snapshot.docs.length === 0 && currentData.length > 0 && (getPendingCloudSync() || isFromCache)) {
-                return;
-              }
+          const isFromCache = snapshot.metadata?.fromCache === true;
+          const currentData = deduplicateById(globalCache.get(key)?.data || []);
 
-              let updatedItems: any[] = [];
-              let docsReadCount = 0;
+          // Keep local data safe if Firestore returned 0 docs while unsynced local changes exist
+          if (snapshot.docs.length === 0 && currentData.length > 0 && (getPendingCloudSync() || isFromCache)) {
+            syncedInSession.set(key, Date.now());
+            return;
+          }
 
-              if (
-                currentData.length === 0 ||
-                snapshot.docChanges().length > snapshot.docs.length / 2
-              ) {
-                updatedItems = deduplicateById(
-                  snapshot.docs.map((docSnapshot) => ({
-                    ...docSnapshot.data(),
-                    id: docSnapshot.id,
-                  }))
-                );
-                docsReadCount = snapshot.docs.length;
-              } else {
-                const newData = [...currentData];
-                snapshot.docChanges().forEach((change) => {
-                  const docData = { ...change.doc.data(), id: change.doc.id };
-                  const index = newData.findIndex((item) => item.id === change.doc.id);
-                  if (change.type === 'added' || change.type === 'modified') {
-                    if (index !== -1) {
-                      newData[index] = docData;
-                    } else {
-                      newData.push(docData);
-                    }
-                  }
-                  if (change.type === 'removed') {
-                    if (index !== -1) newData.splice(index, 1);
-                  }
-                });
-                updatedItems = deduplicateById(newData);
-                docsReadCount = snapshot.docChanges().length;
-              }
-
-              // Only count actual server reads (never IndexedDB/persistentLocalCache snapshots!)
-              if (!isFromCache && docsReadCount > 0) {
-                trackFirebaseRead(docsReadCount);
-              }
-
-              globalCache.set(key, {
-                data: updatedItems,
-                error: null,
-                source: isFromCache ? 'idb' : 'server',
-              });
-              void setCollectionInIdb(key, updatedItems);
-              if (!isFromCache) {
-                try {
-                  localStorage.setItem(`potager_sync_time_${key}`, Date.now().toString());
-                } catch {}
-              }
-              updateCallbacks.get(key)?.forEach((cb) => cb());
-            },
-            (err: any) => {
-              let errorMsg =
-                err.message || 'Une erreur est survenue lors de la récupération des données.';
-              const isQuota = isQuotaError(err);
-
-              if (isQuota) {
-                const today = new Date().toISOString().split('T')[0];
-                sessionStorage.setItem('firebase_quota_exceeded_today', today);
-                errorMsg = 'Quota Firebase dépassé. L’application utilise le cache local.';
-                console.warn(`Firebase quota warning for ${collectionName}: ${errorMsg}`);
-                window.dispatchEvent(
-                  new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-                );
-              } else {
-                logFirestoreError(err, OperationType.LIST, collPath);
-              }
-
-              const fallbackData = deduplicateById(globalCache.get(key)?.data || []);
-              globalCache.set(key, {
-                data: fallbackData,
-                error: isQuota ? null : errorMsg,
-                source: 'idb',
-              });
-              updateCallbacks.get(key)?.forEach((cb) => cb());
-            }
+          const updatedItems = deduplicateById(
+            snapshot.docs.map((docSnapshot) => ({
+              ...docSnapshot.data(),
+              id: docSnapshot.id,
+            }))
           );
-          activeListeners.set(key, unsubscribe);
+
+          if (!isFromCache && snapshot.docs.length > 0) {
+            trackFirebaseRead(snapshot.docs.length);
+          }
+
+          syncedInSession.set(key, Date.now());
+          globalCache.set(key, {
+            data: updatedItems,
+            error: null,
+            source: isFromCache ? 'idb' : 'server',
+          });
+          void setCollectionInIdb(key, updatedItems);
+          if (!isFromCache) {
+            try {
+              localStorage.setItem(`potager_sync_time_${key}`, Date.now().toString());
+            } catch {}
+          }
+          updateCallbacks.get(key)?.forEach((cb) => cb());
         } catch (err: any) {
-          console.warn(`Could not attach listener for ${collectionName}:`, err);
+          let errorMsg =
+            err.message || 'Une erreur est survenue lors de la récupération des données.';
+          const isQuota = isQuotaError(err);
+          const isOffline = isTransientOfflineError(err);
+
+          if (isQuota) {
+            const today = new Date().toISOString().split('T')[0];
+            sessionStorage.setItem('firebase_quota_exceeded_today', today);
+            errorMsg = 'Quota Firebase dépassé. L’application utilise le cache local.';
+            console.warn(`Firebase quota warning for ${collectionName}: ${errorMsg}`);
+            window.dispatchEvent(
+              new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
+            );
+          } else if (isOffline) {
+            console.warn(`Firestore transient offline state for ${collectionName} (cache local actif):`, err?.message || err);
+          } else {
+            logFirestoreError(err, OperationType.LIST, collPath);
+          }
+
+          const fallbackData = deduplicateById(globalCache.get(key)?.data || []);
+          globalCache.set(key, {
+            data: fallbackData,
+            error: isQuota || isOffline ? null : errorMsg,
+            source: 'idb',
+          });
+          updateCallbacks.get(key)?.forEach((cb) => cb());
+        } finally {
+          inflightSyncs.delete(key);
         }
+      })();
+
+      inflightSyncs.set(key, syncPromise);
+      await syncPromise;
+    };
+
+    void syncCollectionFromServer(false);
+
+    const handleOnline = () => {
+      if (!isCancelled && !syncedInSession.has(key)) {
+        void syncCollectionFromServer(true);
       }
     };
 
-    void setupListener();
+    const handleVisibilityChange = () => {
+      if (isCancelled || document.visibilityState !== 'visible') return;
+      if (!PRIORITY_COLLECTIONS.includes(collectionName)) return;
+      const lastSync = syncedInSession.get(key) || 0;
+      if (Date.now() - lastSync >= 5 * 60 * 1000) {
+        void syncCollectionFromServer(true);
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       isCancelled = true;
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       updateCallbacks.get(key)?.delete(triggerUpdate);
     };
   }, [collectionName, uid, key]);
@@ -619,11 +672,11 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !getLocalOnlyMode()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
       const docPath = `users/${targetUid}/${collectionName}/${id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
-        await setDoc(docRef, cleanedData);
+        await withTimeout(setDoc(docRef, cleanedData), 12000, `add ${collectionName}/${id}`);
         trackFirebaseWrite(1);
       } catch (err: any) {
         console.warn(`Firestore add failed for ${docPath} (saved in IndexedDB):`, err);
@@ -634,6 +687,8 @@ export const fb = {
           window.dispatchEvent(
             new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
           );
+        } else if (isTransientOfflineError(err)) {
+          setPendingCloudSync(true);
         } else {
           logFirestoreError(err, OperationType.CREATE, docPath);
           setPendingCloudSync(true);
@@ -669,11 +724,11 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !getLocalOnlyMode()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
       const docPath = `users/${targetUid}/${collectionName}/${data.id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, data.id);
-        await setDoc(docRef, cleanedData);
+        await withTimeout(setDoc(docRef, cleanedData), 12000, `put ${collectionName}/${data.id}`);
         trackFirebaseWrite(1);
       } catch (err: any) {
         console.warn(`Firestore put failed for ${docPath} (saved in IndexedDB):`, err);
@@ -684,6 +739,8 @@ export const fb = {
           window.dispatchEvent(
             new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
           );
+        } else if (isTransientOfflineError(err)) {
+          setPendingCloudSync(true);
         } else {
           logFirestoreError(err, OperationType.WRITE, docPath);
           setPendingCloudSync(true);
@@ -712,7 +769,7 @@ export const fb = {
       }
     }
 
-    if (targetUid && !getLocalOnlyMode()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
       const docPath = `users/${targetUid}/${collectionName}/${id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
@@ -724,7 +781,7 @@ export const fb = {
             updateData[key] = data[key];
           }
         }
-        await updateDoc(docRef, updateData);
+        await withTimeout(updateDoc(docRef, updateData), 12000, `update ${collectionName}/${id}`);
         trackFirebaseWrite(1);
       } catch (err: any) {
         console.warn(`Firestore update failed for ${docPath} (saved in IndexedDB):`, err);
@@ -735,6 +792,8 @@ export const fb = {
           window.dispatchEvent(
             new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
           );
+        } else if (isTransientOfflineError(err)) {
+          setPendingCloudSync(true);
         } else {
           logFirestoreError(err, OperationType.UPDATE, docPath);
           setPendingCloudSync(true);
@@ -758,11 +817,11 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !getLocalOnlyMode()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
       const docPath = `users/${targetUid}/${collectionName}/${id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
-        await deleteDoc(docRef);
+        await withTimeout(deleteDoc(docRef), 12000, `delete ${collectionName}/${id}`);
         trackFirebaseWrite(1);
       } catch (err: any) {
         console.warn(`Firestore delete failed for ${docPath} (removed in IndexedDB):`, err);
@@ -772,7 +831,7 @@ export const fb = {
           window.dispatchEvent(
             new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
           );
-        } else {
+        } else if (!isTransientOfflineError(err)) {
           logFirestoreError(err, OperationType.DELETE, docPath);
         }
       }
@@ -1088,12 +1147,12 @@ export const fb = {
     const inIdb = (await hydrateKeyFromIdb(cacheKey))?.find((x: any) => x.id === id);
     if (inIdb) return inIdb as T;
 
-    if (getLocalOnlyMode()) return undefined;
+    if (getLocalOnlyMode() || !isNavigatorOnline()) return undefined;
 
     const docPath = `users/${targetUid}/${collectionName}/${id}`;
     try {
       const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
-      const docSnap = await getDoc(docRef);
+      const docSnap = await withTimeout(getDoc(docRef), 10000, `get ${collectionName}/${id}`);
       if (!docSnap.metadata.fromCache) {
         trackFirebaseRead(1);
       }
@@ -1108,7 +1167,7 @@ export const fb = {
         window.dispatchEvent(
           new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
         );
-      } else {
+      } else if (!isTransientOfflineError(err)) {
         logFirestoreError(err, OperationType.GET, docPath);
       }
     }
@@ -1122,7 +1181,7 @@ export const fb = {
     }
 
     const cacheKey = `${targetUid}_${collectionName}`;
-    if (!forceFresh || getLocalOnlyMode()) {
+    if (!forceFresh || getLocalOnlyMode() || !isNavigatorOnline()) {
       const inMem = globalCache.get(cacheKey)?.data;
       if (inMem && inMem.length > 0) {
         return inMem as T[];
@@ -1133,7 +1192,7 @@ export const fb = {
         return inIdb as T[];
       }
 
-      if (getLocalOnlyMode()) {
+      if (getLocalOnlyMode() || !isNavigatorOnline()) {
         return [];
       }
     }
@@ -1153,6 +1212,7 @@ export const fb = {
       const items = deduplicateById(
         querySnapshot.docs.map((docSnap) => ({ ...docSnap.data(), id: docSnap.id } as T))
       );
+      syncedInSession.set(cacheKey, Date.now());
       globalCache.set(cacheKey, {
         data: items,
         error: null,
@@ -1173,7 +1233,7 @@ export const fb = {
         window.dispatchEvent(
           new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
         );
-      } else {
+      } else if (!isTransientOfflineError(err)) {
         logFirestoreError(err, OperationType.LIST, collPath);
       }
       const fallback = globalCache.get(cacheKey)?.data || (await hydrateKeyFromIdb(cacheKey)) || [];
@@ -1182,7 +1242,7 @@ export const fb = {
   },
   listRemoteIds: async (collectionName: string): Promise<string[]> => {
     const targetUid = await getTargetUid();
-    if (!targetUid || getLocalOnlyMode()) return [];
+    if (!targetUid || getLocalOnlyMode() || !isNavigatorOnline()) return [];
     const collPath = `users/${targetUid}/${collectionName}`;
     try {
       const q = query(collection(dbFirebase, collPath));
@@ -1231,6 +1291,15 @@ export const syncPriorityCollections = async (): Promise<{
       error: 'Utilisateur non connecté',
     };
   }
+  if (!isNavigatorOnline()) {
+    return {
+      success: false,
+      syncedCount: 0,
+      collections: [],
+      time: timeStr,
+      error: 'Hors ligne (cache local actif)',
+    };
+  }
 
   let totalDocs = 0;
   const syncedCollections: string[] = [];
@@ -1239,7 +1308,7 @@ export const syncPriorityCollections = async (): Promise<{
     for (const collName of PRIORITY_COLLECTIONS) {
       const cacheKey = `${targetUid}_${collName}`;
       const q = query(collection(dbFirebase, `users/${targetUid}/${collName}`));
-      const querySnapshot = await getDocs(q);
+      const querySnapshot = await withTimeout(getDocs(q), 12000, `syncPriority ${collName}`);
       const items = deduplicateById(
         querySnapshot.docs.map((docSnapshot) => ({
           ...docSnapshot.data(),
@@ -1253,6 +1322,7 @@ export const syncPriorityCollections = async (): Promise<{
       totalDocs += querySnapshot.docs.length;
       syncedCollections.push(collName);
 
+      syncedInSession.set(cacheKey, Date.now());
       globalCache.set(cacheKey, { data: items, error: null, source: 'server' });
       await setCollectionInIdb(cacheKey, items);
       try {

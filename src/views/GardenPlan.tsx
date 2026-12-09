@@ -901,16 +901,76 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
         </div>
       )}
 
-      <header className="flex justify-between items-center flex-wrap gap-4 print:hidden">
-        <div>
-          <h1 className="text-3xl font-serif font-medium text-stone-900 flex items-center gap-3">
-            <MapIcon className="w-8 h-8 text-emerald-600" />
-            Plan du potager
-          </h1>
-          <p className="text-stone-500 mt-2">Placez vos plantations librement dans vos zones.</p>
+      <header className="flex flex-col gap-3 print:hidden">
+        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+          <div>
+            <h1 className="text-3xl font-serif font-medium text-stone-900 flex items-center gap-3">
+              <MapIcon className="w-8 h-8 text-emerald-600" />
+              Plan du potager
+            </h1>
+            <p className="text-stone-500 mt-1">Placez vos plantations librement dans vos zones.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 xl:justify-end">
+            <select 
+              value={selectedZoneId} 
+              onChange={e => {
+                setSelectedZoneId(e.target.value);
+                setSelectedSeedlingId(null);
+                setIsAddingStructure(false);
+              }}
+              className="px-3.5 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white font-medium text-sm h-[40px]"
+            >
+              <optgroup label="Potager (Zones)">
+                {zones.map(z => (
+                  <option key={z.id} value={z.id}>{z.value} ({z.attributes?.type})</option>
+                ))}
+              </optgroup>
+            </select>
+
+            <button 
+              onClick={handleNewSeason}
+              className="px-3 py-2 text-sm font-medium rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors whitespace-nowrap h-[40px] cursor-pointer"
+              title="Créer une nouvelle saison à partir d'un plan vierge"
+            >
+              Nouvelle saison
+            </button>
+
+            <div className="flex items-center gap-2 bg-white rounded-lg border border-stone-200 px-2.5 py-1 h-[40px]">
+              <span className="text-xs text-stone-500 font-medium whitespace-nowrap hidden sm:inline">Échelle impression:</span>
+              <select 
+                value={printScale}
+                onChange={e => setPrintScale(Number(e.target.value))}
+                className="text-sm font-medium text-stone-700 bg-transparent outline-none cursor-pointer"
+              >
+                <option value={100}>100%</option>
+                <option value={75}>75%</option>
+                <option value={50}>50%</option>
+                <option value={35}>35%</option>
+                <option value={25}>25%</option>
+              </select>
+            </div>
+
+            <button 
+              onClick={() => setCurrentView?.('encyclopedia')}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors h-[40px] cursor-pointer"
+              title="Guide des associations"
+            >
+              <BookOpen className="w-4 h-4" />
+              <span className="text-sm font-medium hidden xl:inline">Guide</span>
+            </button>
+
+            <button 
+              onClick={() => printElement('garden-plan-print-area', `Plan du Potager - ${selectedZone?.value}`, printScale)}
+              className="p-2 text-stone-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors border border-stone-200 bg-white h-[40px] w-[40px] flex items-center justify-center cursor-pointer"
+              title="Imprimer"
+            >
+              <Printer className="w-5 h-5" />
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-stone-200">
+
+        <div className="flex flex-wrap items-center gap-2.5 xl:justify-end">
+          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-stone-200 h-[38px]">
             <Grid3X3 className="w-4 h-4 text-stone-400" />
             <select
               value={gridSize}
@@ -928,7 +988,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
           </div>
           <button
             onClick={() => setIsMeasuring(!isMeasuring)}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${isMeasuring ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-white border-stone-200 text-stone-600'}`}
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors h-[38px] cursor-pointer ${isMeasuring ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-white border-stone-200 text-stone-600'}`}
             title={isMeasuring ? "Outil de mesure activé" : "Outil de mesure"}
           >
             <Ruler className="w-4 h-4" />
@@ -936,7 +996,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
           </button>
           <button
             onClick={() => setSnapToGrid(!snapToGrid)}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${snapToGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-white border-stone-200 text-stone-600'}`}
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors h-[38px] cursor-pointer ${snapToGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-white border-stone-200 text-stone-600'}`}
             title={snapToGrid ? "Magnétisme activé" : "Magnétisme désactivé"}
           >
             <Magnet className="w-4 h-4" />
@@ -944,78 +1004,21 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
           </button>
           <button
             onClick={() => setShowLabels(!showLabels)}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${showLabels ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-white border-stone-200 text-stone-600'}`}
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors h-[38px] cursor-pointer ${showLabels ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-white border-stone-200 text-stone-600'}`}
             title={showLabels ? "Masquer les noms" : "Afficher les noms"}
           >
             <Type className="w-4 h-4" />
             <span className="text-sm font-medium hidden sm:inline">Noms</span>
           </button>
-          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-stone-200">
-            <button onClick={() => setZoom(z => Math.max(0.1, +(z - (z <= 1 ? 0.1 : 0.5)).toFixed(1)))} className="p-1 hover:bg-stone-100 rounded text-stone-600">
+          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-stone-200 h-[38px]">
+            <button onClick={() => setZoom(z => Math.max(0.1, +(z - (z <= 1 ? 0.1 : 0.5)).toFixed(1)))} className="p-1 hover:bg-stone-100 rounded text-stone-600 cursor-pointer">
               <ZoomOut className="w-4 h-4" />
             </button>
             <span className="text-sm font-medium text-stone-600 w-12 text-center">{Math.round(zoom * 100)}%</span>
-            <button onClick={() => setZoom(z => Math.min(10, +(z + (z < 1 ? 0.1 : 0.5)).toFixed(1)))} className="p-1 hover:bg-stone-100 rounded text-stone-600">
+            <button onClick={() => setZoom(z => Math.min(10, +(z + (z < 1 ? 0.1 : 0.5)).toFixed(1)))} className="p-1 hover:bg-stone-100 rounded text-stone-600 cursor-pointer">
               <ZoomIn className="w-4 h-4" />
             </button>
           </div>
-          <select 
-            value={selectedZoneId} 
-            onChange={e => {
-              setSelectedZoneId(e.target.value);
-              setSelectedSeedlingId(null);
-              setIsAddingStructure(false);
-            }}
-            className="px-4 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white font-medium"
-          >
-            <optgroup label="Potager (Zones)">
-              {zones.map(z => (
-                <option key={z.id} value={z.id}>{z.value} ({z.attributes?.type})</option>
-              ))}
-            </optgroup>
-          </select>
-
-          <div className="flex items-center gap-2">
-            <button 
-              onClick={handleNewSeason}
-              className="px-3 py-2 text-sm font-medium rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors whitespace-nowrap"
-              title="Créer une nouvelle saison à partir d'un plan vierge"
-            >
-              Nouvelle saison
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 bg-white rounded-lg border border-stone-200 px-2 py-1 h-[42px]">
-            <span className="text-xs text-stone-500 font-medium whitespace-nowrap hidden sm:inline">Échelle impression:</span>
-            <select 
-              value={printScale}
-              onChange={e => setPrintScale(Number(e.target.value))}
-              className="text-sm font-medium text-stone-700 bg-transparent outline-none cursor-pointer"
-            >
-              <option value={100}>100%</option>
-              <option value={75}>75%</option>
-              <option value={50}>50%</option>
-              <option value={35}>35%</option>
-              <option value={25}>25%</option>
-            </select>
-          </div>
-
-          <button 
-            onClick={() => setCurrentView?.('encyclopedia')}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors h-[42px]"
-            title="Guide des associations"
-          >
-            <BookOpen className="w-4 h-4" />
-            <span className="text-sm font-medium hidden xl:inline">Guide</span>
-          </button>
-
-          <button 
-            onClick={() => printElement('garden-plan-print-area', `Plan du Potager - ${selectedZone?.value}`, printScale)}
-            className="p-2 text-stone-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors border border-stone-200 bg-white h-[42px] w-[42px] flex items-center justify-center"
-            title="Imprimer"
-          >
-            <Printer className="w-5 h-5" />
-          </button>
         </div>
       </header>
 

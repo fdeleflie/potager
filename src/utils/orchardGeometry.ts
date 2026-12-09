@@ -1,3 +1,10 @@
+import {
+  getConfiguredRootstockSpacingCm,
+  getVarietyPlantings,
+  parsePositiveSpacingCm,
+  resolveVarietySpacingCm,
+} from './varietyUtils';
+
 export interface SnapPoint {
   id: string;
   x: number;
@@ -39,12 +46,112 @@ export function formatMetersLabel(cm: number): string {
   return `${rounded} cm (${meters} m)`;
 }
 
-export function getTreeRadiusCm(tree: any, encyclopedia?: any[]): number {
-  const encEntry = encyclopedia?.find(
-    (e: any) => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim()
+export function resolveTreeSpacingCm(
+  tree: any,
+  encyclopedia?: any[],
+  config?: any[],
+  allTrees?: any[]
+): number {
+  if (!tree) return 200;
+  const rawSpecies = (tree.species || '').trim();
+  const speciesLower = rawSpecies.toLowerCase();
+  const rawVariety = (tree.variety || '').trim();
+  const varietyLower = rawVariety.toLowerCase();
+
+  const matchedEnc = encyclopedia?.find(
+    (e: any) =>
+      (tree.encyclopediaId && e.id === tree.encyclopediaId && (e.name || '').toLowerCase().trim() === speciesLower) ||
+      (speciesLower && (e.name || '').toLowerCase().trim() === speciesLower)
   );
-  const spacing = Number(tree?.spacing) || (encEntry?.spacing ? parseInt(encEntry.spacing, 10) : 200) || 200;
-  return spacing / 2;
+  const matchedConfigVeg = config?.find(
+    (c: any) =>
+      c?.type === 'vegetable' &&
+      ((tree.encyclopediaId && c.id === tree.encyclopediaId && (c.value || '').toLowerCase().trim() === speciesLower) ||
+        (speciesLower && (c.value || '').toLowerCase().trim() === speciesLower))
+  );
+
+  const speciesSpacing = matchedEnc?.spacing ?? matchedConfigVeg?.attributes?.spacing;
+
+  const parentIds = new Set<string>(
+    [matchedEnc?.id, matchedConfigVeg?.id].filter(Boolean) as string[]
+  );
+  const matchedVar =
+    rawVariety && Array.isArray(config) && parentIds.size > 0
+      ? (tree.varietyId
+          ? config.find(
+              (v: any) =>
+                v?.type === 'variety' &&
+                parentIds.has(v.parentId) &&
+                v.id === tree.varietyId &&
+                (v.value || '').toLowerCase().trim() === varietyLower
+            )
+          : undefined) ||
+        config.find(
+          (v: any) =>
+            v?.type === 'variety' &&
+            parentIds.has(v.parentId) &&
+            (v.value || '').toLowerCase().trim() === varietyLower
+        )
+      : undefined;
+
+  if (!tree.id && parsePositiveSpacingCm(tree.spacing) !== undefined) {
+    return parsePositiveSpacingCm(tree.spacing)!;
+  }
+
+  if (matchedVar) {
+    const varPlantings = getVarietyPlantings(matchedVar.attributes);
+    let plantingIndex: number | undefined;
+    if (varPlantings.length > 1 && Array.isArray(allTrees) && tree.id) {
+      const canonicalSpLower = (matchedEnc?.name || matchedConfigVeg?.value || rawSpecies).toLowerCase().trim();
+      const varValLower = (matchedVar.value || rawVariety).toLowerCase().trim();
+      const sameVarTrees = allTrees.filter(
+        (t: any) =>
+          (matchedVar.id && t.varietyId === matchedVar.id) ||
+          ((t.species || '').toLowerCase().trim() === canonicalSpLower &&
+            (t.variety || '').toLowerCase().trim() === varValLower)
+      );
+      const idx = sameVarTrees.findIndex((t: any) => t.id === tree.id);
+      if (idx >= 0 && idx < varPlantings.length) {
+        plantingIndex = idx;
+      }
+    }
+    const effRootstock =
+      (tree.rootstock || '').trim() ||
+      (plantingIndex !== undefined ? varPlantings[plantingIndex]?.rootstock : undefined) ||
+      (varPlantings.length === 1 ? varPlantings[0]?.rootstock : undefined) ||
+      '';
+    return resolveVarietySpacingCm({
+      speciesSpacing,
+      variety: matchedVar,
+      rootstock: effRootstock,
+      plantingIndex,
+      config,
+    });
+  }
+
+  if (matchedEnc || matchedConfigVeg) {
+    if (!rawVariety) {
+      return resolveVarietySpacingCm({
+        speciesSpacing,
+        rootstock: tree.rootstock,
+        config,
+      });
+    }
+    const rsSpacing = getConfiguredRootstockSpacingCm(tree.rootstock, config);
+    if (rsSpacing !== undefined) return rsSpacing;
+    return parsePositiveSpacingCm(tree.spacing) ?? parsePositiveSpacingCm(speciesSpacing) ?? 200;
+  }
+
+  return parsePositiveSpacingCm(tree.spacing) ?? 200;
+}
+
+export function getTreeRadiusCm(
+  tree: any,
+  encyclopedia?: any[],
+  config?: any[],
+  allTrees?: any[]
+): number {
+  return resolveTreeSpacingCm(tree, encyclopedia, config, allTrees) / 2;
 }
 
 export function getRotatedHalfExtents(
@@ -293,7 +400,8 @@ export function computeProximityAnalysis(
   placedTrees: any[],
   structures: any[],
   encyclopedia?: any[],
-  excludeId?: string
+  excludeId?: string,
+  config?: any[]
 ): {
   nearestTrees: NeighborProximity[];
   nearestStructure: NeighborProximity | null;
@@ -307,7 +415,7 @@ export function computeProximityAnalysis(
     const tx = Number(t.positionX);
     const ty = Number(t.positionY);
     const centerDist = Math.round(Math.hypot(tx - cmX, ty - cmY));
-    const tRadius = getTreeRadiusCm(t, encyclopedia);
+    const tRadius = getTreeRadiusCm(t, encyclopedia, config, placedTrees);
     const edgeGap = Math.round(centerDist - tRadius - currentRadiusCm);
     const isOverlapping = edgeGap < 0;
     if (isOverlapping) overlappingTreeIds.add(t.id);
@@ -1110,7 +1218,8 @@ export function computeTreeFullSurvey(
   placedTrees: any[],
   structures: any[],
   encyclopedia?: any[],
-  excludeTreeId?: string
+  excludeTreeId?: string,
+  config?: any[]
 ): TreeFullSurvey {
   const bounds = getTerrainBoundsAt(cmX, cmY, terrain);
   const borders = {
@@ -1154,7 +1263,7 @@ export function computeTreeFullSurvey(
     const tx = Number(t.positionX);
     const ty = Number(t.positionY);
     const centerDistCm = Math.round(Math.hypot(cmX - tx, cmY - ty));
-    const tRadius = getTreeRadiusCm(t, encyclopedia);
+    const tRadius = getTreeRadiusCm(t, encyclopedia, config, placedTrees);
     const edgeGapCm = Math.round(centerDistCm - tRadius - radiusCm);
     treeList.push({
       id: t.id,

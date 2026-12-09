@@ -82,6 +82,7 @@ export interface Tree {
   positionX?: number; // grid x
   positionY?: number; // grid y
   spacing?: number; // wingspan in cm
+  rootstock?: string;
   isLocked?: boolean;
   isDeleted: boolean;
   notes: Note[];

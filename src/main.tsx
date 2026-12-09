@@ -32,12 +32,12 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
       setUser(currentUser);
       setLoading(false);
 
-      if (currentUser && currentUser.email === 'fdeleflie@gmail.com') {
+      if (currentUser && currentUser.email === 'fdeleflie@gmail.com' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         try {
           const ref = doc(dbFirebase, 'public_shares', 'fdeleflie');
           await setDoc(ref, { uid: currentUser.uid }, { merge: true });
         } catch (e) {
-          console.error('Failed to share UID', e);
+          console.warn('Could not update shared UID:', e);
         }
       }
     });

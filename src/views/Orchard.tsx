@@ -10,7 +10,8 @@ import {
   Home, Square, Save, X, Palette, ZoomIn, ZoomOut, Magnet, Lock, Unlock,
   MousePointer2, MapPin, Grid3X3, Ruler, MapPinOff, Search, Sparkles,
   BookOpen, ChevronDown, ChevronUp, Check, ExternalLink, Filter, Layers, Info, History,
-  AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList, RotateCw
+  AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList, RotateCw,
+  PanelBottom, PanelRight, Tag, Droplets, Hand, Eye, EyeOff
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
@@ -22,8 +23,14 @@ import { printElement } from '../utils/common';
 import { getDistinctColor } from '../utils/common';
 import { compressImage } from '../utils/common';
 import { getCanonicalCategory, normalizeCategoryKey, isPlantEnabledForOrchardPlan } from '../utils/categories';
-import { computeVarietySimilarity } from '../utils/varietyUtils';
-import { getVarietyPlantings } from '../utils/varietyUtils';
+import {
+  computeVarietySimilarity,
+  getVarietyPlantings,
+  parsePositiveSpacingCm,
+  getConfiguredRootstockSpacingCm,
+  resolveVarietySpacingCm,
+  getVarietyEffectiveSpacings,
+} from '../utils/varietyUtils';
 import { getSortedUpdates, getNoteLatestDate, formatDateShortFR, parseSafeDate } from '../utils/notes';
 import {
   analyzeAllOrchardPollination,
@@ -49,13 +56,106 @@ import {
   getRotatedHalfExtents,
   getTerrainBoundsAt,
   getTreeRadiusCm,
+  resolveTreeSpacingCm,
   solveSurveyPosition,
 } from '../utils/orchardGeometry';
+
+type BgWarpOffset = { dx: number; dy: number };
+const DEFAULT_BG_WARP: BgWarpOffset[] = [
+  { dx: 0, dy: 0 },
+  { dx: 0, dy: 0 },
+  { dx: 0, dy: 0 },
+  { dx: 0, dy: 0 },
+];
+const BG_WARP_ANCHORS = [
+  { u: 0.04, v: 0.03, label: 'Haut-Gauche', short: 'HG' },
+  { u: 0.96, v: 0.03, label: 'Haut-Droite', short: 'HD' },
+  { u: 0.96, v: 0.97, label: 'Bas-Droite', short: 'BD' },
+  { u: 0.04, v: 0.97, label: 'Bas-Gauche', short: 'BG' },
+];
+
+function computeWarpMatrix3d(width: number, height: number, warp: BgWarpOffset[]): string | undefined {
+  if (!width || !height || warp.length !== 4) return undefined;
+  const hasWarp = warp.some((p) => Math.abs(p.dx) > 1e-5 || Math.abs(p.dy) > 1e-5);
+  if (!hasWarp) return undefined;
+
+  const x0 = BG_WARP_ANCHORS[0].u + warp[0].dx;
+  const y0 = BG_WARP_ANCHORS[0].v + warp[0].dy;
+  const x1 = BG_WARP_ANCHORS[1].u + warp[1].dx;
+  const y1 = BG_WARP_ANCHORS[1].v + warp[1].dy;
+  const x2 = BG_WARP_ANCHORS[2].u + warp[2].dx;
+  const y2 = BG_WARP_ANCHORS[2].v + warp[2].dy;
+  const x3 = BG_WARP_ANCHORS[3].u + warp[3].dx;
+  const y3 = BG_WARP_ANCHORS[3].v + warp[3].dy;
+
+  const dx1 = x1 - x2;
+  const dy1 = y1 - y2;
+  const dx2 = x3 - x2;
+  const dy2 = y3 - y2;
+  const dx3 = x0 - x1 + x2 - x3;
+  const dy3 = y0 - y1 + y2 - y3;
+  const det = dx1 * dy2 - dx2 * dy1;
+  if (Math.abs(det) < 1e-7) return undefined;
+
+  const g = (dx3 * dy2 - dx2 * dy3) / det;
+  const h = (dx1 * dy3 - dx3 * dy1) / det;
+  const a = x1 - x0 + g * x1;
+  const b = x3 - x0 + h * x3;
+  const c = x0;
+  const d = y1 - y0 + g * y1;
+  const e = y3 - y0 + h * y3;
+  const f = y0;
+
+  const u0 = BG_WARP_ANCHORS[0].u;
+  const v0 = BG_WARP_ANCHORS[0].v;
+  const su = BG_WARP_ANCHORS[1].u - BG_WARP_ANCHORS[0].u;
+  const sv = BG_WARP_ANCHORS[3].v - BG_WARP_ANCHORS[0].v;
+
+  const m00 = a / su;
+  const m01 = b / sv;
+  const m02 = c - (a * u0) / su - (b * v0) / sv;
+  const m10 = d / su;
+  const m11 = e / sv;
+  const m12 = f - (d * u0) / su - (e * v0) / sv;
+  const m20 = g / su;
+  const m21 = h / sv;
+  const m22 = 1 - (g * u0) / su - (h * v0) / sv;
+
+  // Keep projective denominator safely positive across the whole terrain rectangle
+  if (
+    m22 <= 0.05 ||
+    m20 + m22 <= 0.05 ||
+    m21 + m22 <= 0.05 ||
+    m20 + m21 + m22 <= 0.05
+  ) {
+    return undefined;
+  }
+
+  const H00 = m00;
+  const H01 = (width / height) * m01;
+  const H02 = width * m02;
+  const H10 = (height / width) * m10;
+  const H11 = m11;
+  const H12 = height * m12;
+  const H20 = m20 / width;
+  const H21 = m21 / height;
+  const H22 = m22;
+
+  return `matrix3d(${H00}, ${H10}, 0, ${H20}, ${H01}, ${H11}, 0, ${H21}, 0, 0, 1, 0, ${H02}, ${H12}, 0, ${H22})`;
+}
 
 export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) => void } = {}) {
   const { data: config, error: configError } = useFirebaseData<any>('config');
   const terrains = useMemo(() => {
     return (config || []).filter((t:any) => t.type === 'terrain').sort((a:any, b:any) => String(a.value).localeCompare(String(b.value), undefined, { numeric: true, sensitivity: 'base' })) || [];
+  }, [config]);
+  const rootstockOptions = useMemo(() => {
+    if (!config) return [] as string[];
+    return config
+      .filter((c: any) => c.type === 'rootstock')
+      .map((c: any) => (c.value || '').trim())
+      .filter(Boolean)
+      .sort((a: string, b: string) => a.localeCompare(b, 'fr', { sensitivity: 'base' }));
   }, [config]);
 
   const { data: rawTrees, error: treesError } = useFirebaseData<any>('trees');
@@ -75,7 +175,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
   const [alignGuidesEnabled, setAlignGuidesEnabled] = useState<boolean>(true);
   const [isPlanLocked, setIsPlanLocked] = useState<boolean>(true);
-  const [toolMode, setToolMode] = useState<'select' | 'add'>('select');
+  const [toolMode, setToolMode] = useState<'select' | 'pan' | 'add'>('select');
   const [isMeasuring, setIsMeasuring] = useState(false);
   const [measureStart, setMeasureStart] = useState<{ x: number; y: number; label?: string } | null>(null);
   const [savedMeasurements, setSavedMeasurements] = useState<SavedMeasurement[]>([]);
@@ -122,18 +222,109 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   } | null>(null);
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [showCoordinates, setShowCoordinates] = useState<boolean>(false);
+  const [showTreeNames, setShowTreeNames] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('orchard_show_tree_names');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [bgOpacity, setBgOpacity] = useState<number>(0.85);
+  const [bgVisible, setBgVisible] = useState<boolean>(true);
+  const [bgRotation, setBgRotation] = useState<number>(0);
+  const [bgScale, setBgScale] = useState<number>(1);
+  const [bgOffsetX, setBgOffsetX] = useState<number>(0);
+  const [bgOffsetY, setBgOffsetY] = useState<number>(0);
+  const [bgWarp, setBgWarp] = useState<BgWarpOffset[]>(() => DEFAULT_BG_WARP.map((p) => ({ ...p })));
+  const [isBgCalibrating, setIsBgCalibrating] = useState<boolean>(false);
+  const [isBgDragMode, setIsBgDragMode] = useState<boolean>(false);
+  const [isBgWarpMode, setIsBgWarpMode] = useState<boolean>(false);
+  const [showBgOutsideBounds, setShowBgOutsideBounds] = useState<boolean>(true);
+  const [isDraggingBg, setIsDraggingBg] = useState<boolean>(false);
+  const [draggingBgWarpIdx, setDraggingBgWarpIdx] = useState<number | null>(null);
+  const [northAngle, setNorthAngle] = useState<number>(0);
+  const [isCompassOpen, setIsCompassOpen] = useState<boolean>(false);
   const [showSelectedCotes, setShowSelectedCotes] = useState<boolean>(true);
   const [showPollinationLayer, setShowPollinationLayer] = useState<boolean>(false);
   const [pollinationScope, setPollinationScope] = useState<'selected' | 'all'>('selected');
   const [hoveredPollinationId, setHoveredPollinationId] = useState<string | null>(null);
+  const [hoveredPlanItem, setHoveredPlanItem] = useState<
+    | { kind: 'tree'; treeId: string }
+    | { kind: 'structure'; structureId: string; posIndex: number }
+    | null
+  >(null);
+  const [isMiniLegendOpen, setIsMiniLegendOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('orchard_mini_legend_open');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [legendHighlightFilter, setLegendHighlightFilter] = useState<
+    | { kind: 'species'; species: string }
+    | { kind: 'overlap' }
+    | { kind: 'locked' }
+    | null
+  >(null);
+  const [isSpacePressed, setIsSpacePressed] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
   const [showFieldPrintSheet, setShowFieldPrintSheet] = useState<boolean>(false);
   const [showPollinationPrintSheet, setShowPollinationPrintSheet] = useState<boolean>(false);
   const [pollinationPrintInitialTreeId, setPollinationPrintInitialTreeId] = useState<string | null>(null);
   const [activeEmojiCategory, setActiveEmojiCategory] = useState(GARDEN_EMOJI_CATEGORIES[0].id);
   const [printScale, setPrintScale] = useState<number>(100);
+  const [detailsPanelPosition, setDetailsPanelPosition] = useState<'right' | 'bottom'>(() => {
+    try {
+      const saved = localStorage.getItem('orchard_details_panel_position');
+      return saved === 'bottom' ? 'bottom' : 'right';
+    } catch {
+      return 'right';
+    }
+  });
+  const [detailsTab, setDetailsTab] = useState<'infos' | 'cotes' | 'notes'>('infos');
+  const toggleDetailsPanelPosition = () => {
+    setDetailsPanelPosition((prev) => {
+      const next = prev === 'right' ? 'bottom' : 'right';
+      try {
+        localStorage.setItem('orchard_details_panel_position', next);
+      } catch {}
+      return next;
+    });
+  };
   const containerRef = useRef<HTMLDivElement>(null);
   const planScrollRef = useRef<HTMLDivElement>(null);
   const wasDraggingRef = useRef(false);
+  const panStartRef = useRef<{
+    clientX: number;
+    clientY: number;
+    scrollLeft: number;
+    scrollTop: number;
+    moved: boolean;
+  } | null>(null);
+  const wasPanningRef = useRef(false);
+  const bgDragStartRef = useRef<{
+    clientX: number;
+    clientY: number;
+    offsetX: number;
+    offsetY: number;
+    latestX: number;
+    latestY: number;
+    moved: boolean;
+  } | null>(null);
+  const wasDraggingBgRef = useRef(false);
+  const bgWarpDragRef = useRef<{
+    idx: number;
+    clientX: number;
+    clientY: number;
+    startDx: number;
+    startDy: number;
+    latestWarp: BgWarpOffset[];
+    moved: boolean;
+  } | null>(null);
+  const wasDraggingBgWarpRef = useRef(false);
+  const isHandActive = toolMode === 'pan' || isSpacePressed;
   
   const [selectedTreeId, setSelectedTreeId] = useState<string | null>(null);
   const [isAddingTree, setIsAddingTree] = useState(false);
@@ -159,6 +350,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [reattachVariety, setReattachVariety] = useState('');
   const [reattachFeedback, setReattachFeedback] = useState<string | null>(null);
   const [toPlaceSearch, setToPlaceSearch] = useState('');
+  const [inlineSpacingEdit, setInlineSpacingEdit] = useState<{ treeId: string; value: string } | null>(null);
 
   // List view specific states
   const [listSearch, setListSearch] = useState('');
@@ -198,6 +390,118 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   }>({ isOpen: false, title: '', message: '', onConfirm: () => {} });
 
   const selectedTerrain = useMemo(() => terrains?.find(t => t.id === selectedTerrainId), [terrains, selectedTerrainId]);
+  useEffect(() => {
+    const saved = selectedTerrain?.attributes?.backgroundOpacity;
+    setBgOpacity(typeof saved === 'number' && !Number.isNaN(saved) ? saved : 0.85);
+    const savedVisible = selectedTerrain?.attributes?.backgroundVisible;
+    setBgVisible(savedVisible !== false);
+    const savedRot = selectedTerrain?.attributes?.backgroundRotation;
+    setBgRotation(typeof savedRot === 'number' && !Number.isNaN(savedRot) ? savedRot : 0);
+    const savedScale = selectedTerrain?.attributes?.backgroundScale;
+    setBgScale(typeof savedScale === 'number' && !Number.isNaN(savedScale) && savedScale > 0 ? savedScale : 1);
+    const savedOffX = selectedTerrain?.attributes?.backgroundOffsetX;
+    setBgOffsetX(typeof savedOffX === 'number' && !Number.isNaN(savedOffX) ? savedOffX : 0);
+    const savedOffY = selectedTerrain?.attributes?.backgroundOffsetY;
+    setBgOffsetY(typeof savedOffY === 'number' && !Number.isNaN(savedOffY) ? savedOffY : 0);
+    const savedWarp = selectedTerrain?.attributes?.backgroundWarp;
+    if (Array.isArray(savedWarp) && savedWarp.length === 4) {
+      setBgWarp(
+        savedWarp.map((p: any) => ({
+          dx: typeof p?.dx === 'number' && !Number.isNaN(p.dx) ? p.dx : 0,
+          dy: typeof p?.dy === 'number' && !Number.isNaN(p.dy) ? p.dy : 0,
+        }))
+      );
+    } else {
+      setBgWarp(DEFAULT_BG_WARP.map((p) => ({ ...p })));
+    }
+    const savedNorth = selectedTerrain?.attributes?.northAngle;
+    setNorthAngle(typeof savedNorth === 'number' && !Number.isNaN(savedNorth) ? savedNorth : 0);
+    setIsCompassOpen(false);
+    setLegendHighlightFilter(null);
+  }, [
+    selectedTerrain?.id,
+    selectedTerrain?.attributes?.backgroundOpacity,
+    selectedTerrain?.attributes?.backgroundVisible,
+    selectedTerrain?.attributes?.backgroundRotation,
+    selectedTerrain?.attributes?.backgroundScale,
+    selectedTerrain?.attributes?.backgroundOffsetX,
+    selectedTerrain?.attributes?.backgroundOffsetY,
+    selectedTerrain?.attributes?.backgroundWarp,
+    selectedTerrain?.attributes?.northAngle,
+  ]);
+
+  useEffect(() => {
+    setIsBgCalibrating(false);
+    setIsBgDragMode(false);
+    setIsBgWarpMode(false);
+  }, [selectedTerrain?.id]);
+
+  const toggleBgVisible = async () => {
+    const next = !bgVisible;
+    setBgVisible(next);
+    if (!next) {
+      setIsBgCalibrating(false);
+      setIsBgDragMode(false);
+      setIsBgWarpMode(false);
+    }
+    if (!selectedTerrainId || !selectedTerrain) return;
+    try {
+      await fb.update('config', selectedTerrainId, {
+        attributes: {
+          ...selectedTerrain.attributes,
+          backgroundVisible: next,
+        },
+      });
+    } catch (err) {
+      console.error('Failed to save backgroundVisible:', err);
+    }
+  };
+
+  const persistBgCalibration = async (overrides?: {
+    rotation?: number;
+    scale?: number;
+    offsetX?: number;
+    offsetY?: number;
+    warp?: BgWarpOffset[];
+  }) => {
+    if (!selectedTerrainId || !selectedTerrain) return;
+    const nextRot = Math.round((overrides?.rotation ?? bgRotation) * 10) / 10;
+    const nextScale = Math.round((overrides?.scale ?? bgScale) * 1000) / 1000;
+    const nextX = Math.round((overrides?.offsetX ?? bgOffsetX) * 10) / 10;
+    const nextY = Math.round((overrides?.offsetY ?? bgOffsetY) * 10) / 10;
+    const nextWarp = (overrides?.warp ?? bgWarp).map((p) => ({
+      dx: Math.round(p.dx * 10000) / 10000,
+      dy: Math.round(p.dy * 10000) / 10000,
+    }));
+    try {
+      await fb.update('config', selectedTerrainId, {
+        attributes: {
+          ...selectedTerrain.attributes,
+          backgroundRotation: nextRot,
+          backgroundScale: nextScale,
+          backgroundOffsetX: nextX,
+          backgroundOffsetY: nextY,
+          backgroundWarp: nextWarp,
+        },
+      });
+    } catch (err) {
+      console.error('Failed to save background calibration:', err);
+    }
+  };
+
+  const persistNorthAngle = async (rawAngle: number) => {
+    const normalized = ((Math.round(rawAngle) % 360) + 360) % 360;
+    setNorthAngle(normalized);
+    if (!selectedTerrainId) return;
+    const prevAngle = typeof selectedTerrain?.attributes?.northAngle === 'number' ? selectedTerrain.attributes.northAngle : 0;
+    if (normalized === prevAngle) return;
+    try {
+      const updatedAttributes = { ...selectedTerrain?.attributes, northAngle: normalized };
+      await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
+    } catch (err) {
+      console.error('Failed to save northAngle:', err);
+    }
+  };
   const treesInCurrentTerrain = useMemo(() => {
     const filtered = trees?.filter(t => !t.isDeleted && t.terrainId === selectedTerrainId) || [];
     return Array.from(new Map<string, any>(filtered.map(t => [t.id, t])).values());
@@ -296,6 +600,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             encyclopediaId: item.encyclopediaId || undefined,
             varietyId: item.varietyId || undefined,
             datePlanted: item.datePlanted || '',
+            rootstock: item.rootstock || '',
             color: item.color || '#10b981',
             icon: item.icon || 'Trees',
             spacing: item.spacing || 200,
@@ -399,6 +704,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           name: matchedConfigVeg.value,
           category: matchedConfigVeg.attributes?.category || 'Légume',
           categories: [matchedConfigVeg.attributes?.category || 'Légume'],
+          spacing: matchedConfigVeg.attributes?.spacing,
           allowOrchardPlacement: typeof matchedConfigVeg.allowOrchardPlacement === 'boolean' ? matchedConfigVeg.allowOrchardPlacement : undefined,
         }
       : null);
@@ -533,7 +839,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     speciesData: { name: string; encyclopediaId?: string; color?: string; icon?: string; spacing?: number },
     varietyName: string = '',
     varietyId?: string,
-    datePlanted?: string
+    datePlanted?: string,
+    rootstockOverride?: string,
+    spacingOverride?: number
   ) => {
     setViewMode('plan');
     setToolMode('add');
@@ -548,29 +856,60 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         ? catalogVars.find((v: any) => (v.value || '').toLowerCase().trim() === varietyName.toLowerCase().trim())
         : undefined;
     const varPlantings = resolvedVarObj ? getVarietyPlantings(resolvedVarObj.attributes) : [];
+    const displayVar = resolvedVarObj?.value || varietyName;
+    const alreadyPlacedCount = (trees || []).filter(
+      (t: any) =>
+        !t.isDeleted &&
+        t.status !== 'planned' &&
+        t.positionX !== undefined &&
+        ((resolvedVarObj?.id && t.varietyId === resolvedVarObj.id) ||
+          ((t.species || '').toLowerCase().trim() === speciesData.name.toLowerCase().trim() &&
+            (t.variety || '').toLowerCase().trim() === (displayVar || '').toLowerCase().trim()))
+    ).length;
+    const slotIdx = varPlantings.length > 0 ? Math.min(alreadyPlacedCount, varPlantings.length - 1) : undefined;
+    const slot = slotIdx !== undefined ? varPlantings[slotIdx] : undefined;
+
     const resolvedDate =
       datePlanted ||
+      slot?.datePlanted ||
       varPlantings.find((p) => p.datePlanted)?.datePlanted ||
       resolvedVarObj?.attributes?.datePlanted ||
       '';
+    const resolvedRootstock =
+      rootstockOverride !== undefined
+        ? rootstockOverride
+        : slot?.rootstock ||
+          varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock ||
+          resolvedVarObj?.attributes?.rootstock ||
+          '';
+    const resolvedSpacing =
+      spacingOverride !== undefined
+        ? spacingOverride
+        : resolveVarietySpacingCm({
+            speciesSpacing: speciesData.spacing,
+            variety: resolvedVarObj,
+            rootstock: resolvedRootstock,
+            plantingIndex: slotIdx,
+            config,
+          });
 
     const defaultX = Math.round((selectedTerrain?.attributes?.width || 800) / 2);
     const defaultY = Math.round((selectedTerrain?.attributes?.height || 600) / 2);
 
     setNewTree({
       species: speciesData.name,
-      variety: resolvedVarObj?.value || varietyName,
+      variety: displayVar,
       encyclopediaId: speciesData.encyclopediaId || undefined,
       varietyId: resolvedVarObj?.id || varietyId || undefined,
       datePlanted: resolvedDate,
+      rootstock: resolvedRootstock,
       color: speciesData.color || '#10b981',
       icon: speciesData.icon || 'Trees',
-      spacing: speciesData.spacing || 200,
+      spacing: resolvedSpacing,
       positionX: defaultX,
       positionY: defaultY
     });
 
-    const displayVar = resolvedVarObj?.value || varietyName;
     setPendingPlacementNotice(`🌿 Vous placez "${speciesData.name}${displayVar ? ` (${displayVar})` : ''}". Cliquez sur le terrain pour fixer son emplacement.`);
   };
 
@@ -578,10 +917,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setSelectedTreeId(tree.id);
     setViewMode('plan');
     setToolMode('select');
-    if (containerRef.current && containerRef.current.parentElement) {
-      const parent = containerRef.current.parentElement;
-      const targetLeft = (tree.positionX * zoom) - (parent.clientWidth / 2);
-      const targetTop = (tree.positionY * zoom) - (parent.clientHeight / 2);
+    const parent = planScrollRef.current || containerRef.current?.parentElement;
+    if (parent) {
+      const targetLeft = (tree.positionX * zoom) + 24 - (parent.clientWidth / 2);
+      const targetTop = (tree.positionY * zoom) + 20 - (parent.clientHeight / 2);
       parent.scrollTo({
         left: Math.max(0, targetLeft),
         top: Math.max(0, targetTop),
@@ -594,8 +933,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setSelectedTreeId(tree.id);
     setEditingTreeId(tree.id);
     const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree.species || '').toLowerCase().trim());
+    const linkInfo = getTreeCatalogLinkInfo(tree);
+    const varPlantings = linkInfo.matchedVar ? getVarietyPlantings(linkInfo.matchedVar.attributes) : [];
+    const distinctRs = Array.from(new Set(varPlantings.map(p => (p.rootstock || '').trim()).filter(Boolean)));
+    const fallbackRootstock = distinctRs.length === 1 ? distinctRs[0] : '';
+    const resolvedSpacing = resolveTreeSpacingCm(tree, encyclopedia, config, placedTrees);
     setEditTreeData({
       ...tree,
+      rootstock: tree.rootstock || fallbackRootstock,
+      spacing: resolvedSpacing,
       color: tree.color || encEntry?.color || '#10b981',
       icon: tree.icon || encEntry?.icon || 'Trees'
     });
@@ -621,6 +967,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       localStorage.setItem('orchard_selected_terrain', selectedTerrainId);
     }
   }, [selectedTerrainId]);
+
+  useEffect(() => {
+    setInlineSpacingEdit(null);
+  }, [selectedTreeId]);
 
   // Persist zoom
   useEffect(() => {
@@ -683,6 +1033,32 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       maxY: selectedTerrain?.attributes?.height || 1000
     };
   }, [selectedTerrain]);
+
+  const getCompassDirection = (xCm: number, yCm: number): { label: string; short: string; bearingDeg: number | null } => {
+    const centerX = (terrainBounds.minX + terrainBounds.maxX) / 2;
+    const centerY = (terrainBounds.minY + terrainBounds.maxY) / 2;
+    const halfW = Math.max(1, (terrainBounds.maxX - terrainBounds.minX) / 2);
+    const halfH = Math.max(1, (terrainBounds.maxY - terrainBounds.minY) / 2);
+    const dxNorm = (xCm - centerX) / halfW;
+    const dyNorm = (yCm - centerY) / halfH;
+
+    if (Math.hypot(dxNorm, dyNorm) < 0.14) {
+      return { label: 'Centre', short: 'Centre', bearingDeg: null };
+    }
+
+    const screenDeg = (Math.atan2(dxNorm, -dyNorm) * 180) / Math.PI;
+    const bearing = (((screenDeg - northAngle) % 360) + 360) % 360;
+    const bearingDeg = Math.round(bearing) % 360;
+
+    if (bearing < 22.5 || bearing >= 337.5) return { label: 'Nord', short: 'N', bearingDeg };
+    if (bearing < 67.5) return { label: 'Nord-Est', short: 'NE', bearingDeg };
+    if (bearing < 112.5) return { label: 'Est', short: 'E', bearingDeg };
+    if (bearing < 157.5) return { label: 'Sud-Est', short: 'SE', bearingDeg };
+    if (bearing < 202.5) return { label: 'Sud', short: 'S', bearingDeg };
+    if (bearing < 247.5) return { label: 'Sud-Ouest', short: 'SO', bearingDeg };
+    if (bearing < 292.5) return { label: 'Ouest', short: 'O', bearingDeg };
+    return { label: 'Nord-Ouest', short: 'NO', bearingDeg };
+  };
 
   const getTerrainBoundsAtPoint = (cmX: number, cmY: number) => {
     return getTerrainBoundsAt(cmX, cmY, terrainGeometry);
@@ -927,7 +1303,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (!pos) return null;
     const treeId = surveyTarget.kind === 'selectedTree' ? surveyTarget.treeId : (editingTreeId || selectedTreeId || undefined);
     const treeObj = treeId ? trees?.find((t) => t.id === treeId) : editTreeData;
-    const radius = getTreeRadiusCm(treeObj, encyclopedia);
+    const radius = getTreeRadiusCm(treeObj, encyclopedia, config, placedTrees);
     return computeTreeFullSurvey(
       pos.x,
       pos.y,
@@ -936,7 +1312,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       placedTrees,
       structuresInCurrentTerrain,
       encyclopedia,
-      treeId
+      treeId,
+      config
     );
   }, [
     surveyTarget,
@@ -1252,6 +1629,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleCanvasClick = async (e: React.MouseEvent) => {
     if (!selectedTerrainId || !containerRef.current) return;
+    if (
+      wasPanningRef.current ||
+      isHandActive ||
+      wasDraggingBgRef.current ||
+      wasDraggingBgWarpRef.current ||
+      (isBgCalibrating && isBgDragMode)
+    )
+      return;
 
     const rect = containerRef.current.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
@@ -1471,8 +1856,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       if (!e.ctrlKey && !e.metaKey && !e.altKey) return;
       e.preventDefault();
       const rect = scrollEl.getBoundingClientRect();
-      const pointerX = e.clientX - rect.left;
-      const pointerY = e.clientY - rect.top;
+      const pointerX = e.clientX - rect.left - 24;
+      const pointerY = e.clientY - rect.top - 20;
       const contentX = scrollEl.scrollLeft + pointerX;
       const contentY = scrollEl.scrollTop + pointerY;
 
@@ -1494,29 +1879,395 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     return () => scrollEl.removeEventListener('wheel', onWheel);
   }, [viewMode]);
 
+  const setZoomKeepingCenter = (nextZoomRaw: number) => {
+    const nextZoom = Math.max(0.05, Math.min(5, Math.round(nextZoomRaw * 100) / 100));
+    const scrollEl = planScrollRef.current;
+    if (!scrollEl || zoom <= 0 || nextZoom === zoom) {
+      setZoom(nextZoom);
+      return;
+    }
+    const viewW = Math.max(100, scrollEl.clientWidth - 24);
+    const viewH = Math.max(100, scrollEl.clientHeight - 20);
+    const centerViewX = scrollEl.scrollLeft + viewW / 2;
+    const centerViewY = scrollEl.scrollTop + viewH / 2;
+    const ratio = nextZoom / zoom;
+    setZoom(nextZoom);
+    requestAnimationFrame(() => {
+      if (!planScrollRef.current) return;
+      planScrollRef.current.scrollLeft = Math.max(0, centerViewX * ratio - viewW / 2);
+      planScrollRef.current.scrollTop = Math.max(0, centerViewY * ratio - viewH / 2);
+    });
+  };
+
+  const centerOnTree = (tree: any) => {
+    const scrollEl = planScrollRef.current;
+    if (!scrollEl || tree?.positionX === undefined || tree?.positionY === undefined) return;
+    const targetLeft = Math.max(0, Number(tree.positionX) * zoom + 24 - scrollEl.clientWidth / 2);
+    const targetTop = Math.max(0, Number(tree.positionY) * zoom + 20 - scrollEl.clientHeight / 2);
+    scrollEl.scrollTo({
+      left: targetLeft,
+      top: targetTop,
+      behavior: 'smooth',
+    });
+  };
+
+  useEffect(() => {
+    if (viewMode !== 'plan') {
+      setIsSpacePressed(false);
+      return;
+    }
+    const isTypingTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target.isContentEditable
+      );
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        if (isTypingTarget(e.target)) return;
+        e.preventDefault();
+        if (!e.repeat) setIsSpacePressed(true);
+      } else if (e.code === 'Escape' && toolMode === 'pan') {
+        setToolMode('select');
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setIsSpacePressed(false);
+      }
+    };
+    const onWindowBlur = () => setIsSpacePressed(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [viewMode, toolMode]);
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const start = panStartRef.current;
+      const scrollEl = planScrollRef.current;
+      if (!start || !scrollEl) return;
+      const dx = e.clientX - start.clientX;
+      const dy = e.clientY - start.clientY;
+      if (Math.hypot(dx, dy) > 3) {
+        start.moved = true;
+      }
+      scrollEl.scrollLeft = start.scrollLeft - dx;
+      scrollEl.scrollTop = start.scrollTop - dy;
+    };
+    const onWindowMouseUp = () => {
+      const moved = Boolean(panStartRef.current?.moved);
+      wasPanningRef.current = moved;
+      panStartRef.current = null;
+      setIsPanning(false);
+      if (moved) {
+        window.setTimeout(() => {
+          wasPanningRef.current = false;
+        }, 60);
+      }
+    };
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    window.addEventListener('blur', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      window.removeEventListener('blur', onWindowMouseUp);
+    };
+  }, [isPanning]);
+
+  useEffect(() => {
+    if (!isDraggingBg) return;
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const start = bgDragStartRef.current;
+      const el = containerRef.current;
+      if (!start || !el) return;
+      const dx = e.clientX - start.clientX;
+      const dy = e.clientY - start.clientY;
+      if (Math.hypot(dx, dy) > 2) start.moved = true;
+      const w = Math.max(1, el.clientWidth);
+      const h = Math.max(1, el.clientHeight);
+      const nextX = Math.max(-250, Math.min(250, Math.round((start.offsetX + (dx / w) * 100) * 10) / 10));
+      const nextY = Math.max(-250, Math.min(250, Math.round((start.offsetY + (dy / h) * 100) * 10) / 10));
+      start.latestX = nextX;
+      start.latestY = nextY;
+      setBgOffsetX(nextX);
+      setBgOffsetY(nextY);
+    };
+    const onWindowMouseUp = () => {
+      const start = bgDragStartRef.current;
+      const moved = Boolean(start?.moved);
+      wasDraggingBgRef.current = moved;
+      bgDragStartRef.current = null;
+      setIsDraggingBg(false);
+      if (start && moved) {
+        persistBgCalibration({ offsetX: start.latestX, offsetY: start.latestY });
+      }
+      if (moved) {
+        window.setTimeout(() => {
+          wasDraggingBgRef.current = false;
+        }, 60);
+      }
+    };
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    window.addEventListener('blur', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      window.removeEventListener('blur', onWindowMouseUp);
+    };
+  }, [isDraggingBg, selectedTerrainId]);
+
+  useEffect(() => {
+    if (draggingBgWarpIdx === null) return;
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const start = bgWarpDragRef.current;
+      const el = containerRef.current;
+      if (!start || !el) return;
+      const dx = e.clientX - start.clientX;
+      const dy = e.clientY - start.clientY;
+      if (Math.hypot(dx, dy) > 2) start.moved = true;
+      const w = Math.max(1, el.clientWidth);
+      const h = Math.max(1, el.clientHeight);
+      const nextDx = Math.max(-0.45, Math.min(0.45, Math.round((start.startDx + dx / w) * 10000) / 10000));
+      const nextDy = Math.max(-0.45, Math.min(0.45, Math.round((start.startDy + dy / h) * 10000) / 10000));
+      const candidateWarp = start.latestWarp.map((pt, i) =>
+        i === start.idx ? { dx: nextDx, dy: nextDy } : pt
+      );
+      const isIdentity = candidateWarp.every((p) => Math.abs(p.dx) <= 1e-5 && Math.abs(p.dy) <= 1e-5);
+      if (isIdentity || computeWarpMatrix3d(w, h, candidateWarp)) {
+        start.latestWarp = candidateWarp;
+        setBgWarp(candidateWarp);
+      }
+    };
+    const onWindowMouseUp = () => {
+      const start = bgWarpDragRef.current;
+      const moved = Boolean(start?.moved);
+      wasDraggingBgWarpRef.current = moved;
+      bgWarpDragRef.current = null;
+      setDraggingBgWarpIdx(null);
+      if (start && moved) {
+        persistBgCalibration({ warp: start.latestWarp });
+      }
+      if (moved) {
+        window.setTimeout(() => {
+          wasDraggingBgWarpRef.current = false;
+        }, 60);
+      }
+    };
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    window.addEventListener('blur', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      window.removeEventListener('blur', onWindowMouseUp);
+    };
+  }, [draggingBgWarpIdx, selectedTerrainId]);
+
   const openPollinationPrint = (treeId?: string | null) => {
     setPollinationPrintInitialTreeId(treeId ?? null);
     setShowPollinationPrintSheet(true);
   };
 
+  const getTerrainDimensionsCm = () => {
+    if (selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes.points)) {
+      const maxX = Math.max(...selectedTerrain.attributes.points.map((p: any) => p.x), 0);
+      const maxY = Math.max(...selectedTerrain.attributes.points.map((p: any) => p.y), 0);
+      return { widthCm: maxX || 1000, heightCm: maxY || 1000 };
+    }
+    return {
+      widthCm: selectedTerrain?.attributes?.width || 1000,
+      heightCm: selectedTerrain?.attributes?.height || 1000,
+    };
+  };
+
+  const getStructureVisualMeta = (
+    structure: any,
+    isThin = false
+  ): {
+    style: React.CSSProperties;
+    borderColor: string;
+    borderStyle: 'solid' | 'dashed';
+    borderRadius: string;
+    kind: 'water' | 'hedge' | 'wood' | 'path' | 'wall' | 'fence' | 'building' | 'landmark';
+    typeLabel: string;
+  } => {
+    const label = `${structure?.name || ''} ${structure?.type || ''}`.toLowerCase();
+    const rawColor = structure?.color || '#78716c';
+    const isDefaultNeutral = ['#78716c', '#44403c', '#57534e', 'transparent', ''].includes(
+      String(rawColor).toLowerCase()
+    );
+
+    if (structure?.type === 'landmark') {
+      return {
+        style: {},
+        borderColor: 'transparent',
+        borderStyle: 'solid',
+        borderRadius: '8px',
+        kind: 'landmark',
+        typeLabel: 'Repère visuel',
+      };
+    }
+
+    // Point d'eau (bassin, mare, puits, piscine, cuve...)
+    if (
+      structure?.type === 'water' ||
+      /(eau|bassin|mare|étang|etang|piscine|puits|rivière|ruisseau|cuve|récupérateur|recuperateur)/.test(label)
+    ) {
+      const waterBorder = isDefaultNeutral ? '#0284c7' : rawColor;
+      return {
+        kind: 'water',
+        typeLabel: "Point d'eau",
+        borderColor: waterBorder,
+        borderStyle: 'solid',
+        borderRadius: isThin ? '6px' : '12px',
+        style: {
+          backgroundColor: isDefaultNeutral ? 'rgba(125, 211, 252, 0.56)' : `${rawColor}52`,
+          backgroundImage:
+            'radial-gradient(circle at 32% 28%, rgba(255,255,255,0.55) 0%, transparent 58%), repeating-linear-gradient(0deg, rgba(255,255,255,0.34) 0px, rgba(255,255,255,0.34) 1.5px, transparent 1.5px, transparent 8px)',
+          boxShadow: 'inset 0 1px 6px rgba(14, 116, 144, 0.18), 0 2px 6px rgba(14, 116, 144, 0.12)',
+        },
+      };
+    }
+
+    // Haie / massif végétal
+    if (
+      structure?.type === 'hedge' ||
+      /(haie|bosquet|massif|arbuste|buisson|brise-vent)/.test(label)
+    ) {
+      const hedgeBorder = isDefaultNeutral ? '#15803d' : rawColor;
+      return {
+        kind: 'hedge',
+        typeLabel: 'Haie végétale',
+        borderColor: hedgeBorder,
+        borderStyle: 'dashed',
+        borderRadius: isThin ? '999px' : '12px',
+        style: {
+          backgroundColor: isDefaultNeutral ? 'rgba(74, 222, 128, 0.36)' : `${rawColor}52`,
+          backgroundImage:
+            'radial-gradient(rgba(21, 128, 61, 0.28) 2px, transparent 2px), radial-gradient(rgba(255, 255, 255, 0.38) 1.5px, transparent 1.5px)',
+          backgroundSize: '10px 10px, 10px 10px',
+          backgroundPosition: '0 0, 5px 5px',
+          boxShadow: 'inset 0 1px 4px rgba(21, 128, 61, 0.16), 0 2px 5px rgba(20, 83, 45, 0.10)',
+        },
+      };
+    }
+
+    // Terrasse bois / platelage
+    if (/(bois|deck|platelage|lame|pergola)/.test(label)) {
+      const woodBorder = isDefaultNeutral ? '#92400e' : rawColor;
+      return {
+        kind: 'wood',
+        typeLabel: 'Terrasse / Bois',
+        borderColor: woodBorder,
+        borderStyle: 'solid',
+        borderRadius: isThin ? '4px' : '8px',
+        style: {
+          backgroundColor: isDefaultNeutral ? 'rgba(217, 119, 6, 0.34)' : `${rawColor}56`,
+          backgroundImage:
+            'repeating-linear-gradient(0deg, rgba(120, 53, 15, 0.24) 0px, rgba(120, 53, 15, 0.24) 1px, transparent 1px, transparent 7px), repeating-linear-gradient(90deg, rgba(120, 53, 15, 0.1) 0px, rgba(120, 53, 15, 0.1) 1px, transparent 1px, transparent 28px)',
+          boxShadow: 'inset 0 1px 2px rgba(255,255,255,0.28), 0 2px 5px rgba(28,25,23,0.08)',
+        },
+      };
+    }
+
+    // Allée / Terrasse / Chemin pierre ou pavé
+    if (
+      structure?.type === 'path' ||
+      /(allée|allee|chemin|terrasse|dalle|pavage|pavé|pave|pierre|cour|gravier|parking)/.test(label)
+    ) {
+      const pathBorder = isDefaultNeutral ? '#78716c' : rawColor;
+      return {
+        kind: 'path',
+        typeLabel: 'Allée / Terrasse',
+        borderColor: pathBorder,
+        borderStyle: 'solid',
+        borderRadius: isThin ? '4px' : '8px',
+        style: {
+          backgroundColor: isDefaultNeutral ? 'rgba(214, 211, 209, 0.64)' : `${rawColor}48`,
+          backgroundImage:
+            'linear-gradient(to right, rgba(87, 83, 78, 0.2) 1px, transparent 1px), linear-gradient(to bottom, rgba(87, 83, 78, 0.2) 1px, transparent 1px)',
+          backgroundSize: '14px 10px',
+          boxShadow: 'inset 0 1px 3px rgba(255,255,255,0.35), 0 1px 4px rgba(28,25,23,0.08)',
+        },
+      };
+    }
+
+    // Mur / Muret maçonné
+    if (/(mur|muret|parpaing|brique|soutènement|soutenement)/.test(label)) {
+      return {
+        kind: 'wall',
+        typeLabel: 'Mur / Muret',
+        borderColor: rawColor,
+        borderStyle: 'solid',
+        borderRadius: isThin ? '3px' : '6px',
+        style: {
+          backgroundColor: `${rawColor}9c`,
+          backgroundImage:
+            'repeating-linear-gradient(90deg, rgba(255,255,255,0.28) 0px, rgba(255,255,255,0.28) 1.5px, transparent 1.5px, transparent 14px)',
+          boxShadow: '0 2px 4px rgba(28,25,23,0.16)',
+        },
+      };
+    }
+
+    // Clôture / Grillage (piquets réguliers + fil)
+    if (structure?.type === 'fence' || /(clôture|cloture|portail|grillage|piquet|palissade)/.test(label)) {
+      return {
+        kind: 'fence',
+        typeLabel: 'Clôture / Grillage',
+        borderColor: rawColor,
+        borderStyle: 'solid',
+        borderRadius: isThin ? '3px' : '6px',
+        style: {
+          backgroundColor: `${rawColor}55`,
+          backgroundImage:
+            'linear-gradient(to bottom, transparent calc(50% - 0.75px), rgba(255,255,255,0.65) 50%, transparent calc(50% + 0.75px)), repeating-linear-gradient(90deg, rgba(255,255,255,0.88) 0px, rgba(255,255,255,0.88) 3px, transparent 3px, transparent 15px)',
+          boxShadow: '0 1px 3px rgba(28,25,23,0.14)',
+        },
+      };
+    }
+
+    // Maison / Bâtiment / Abri (hachures architecturales discrètes)
+    return {
+      kind: 'building',
+      typeLabel: structure?.type === 'building' ? 'Bâtiment / Abri' : 'Élément fixe',
+      borderColor: rawColor,
+      borderStyle: 'solid',
+      borderRadius: isThin ? '4px' : '8px',
+      style: {
+        backgroundColor: `${rawColor}78`,
+        backgroundImage:
+          'repeating-linear-gradient(45deg, rgba(255,255,255,0.2) 0px, rgba(255,255,255,0.2) 2px, transparent 2px, transparent 8px)',
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.32), 0 3px 8px rgba(28,25,23,0.14)',
+      },
+    };
+  };
+
+  const getStructureTextureStyle = (structure: any): React.CSSProperties =>
+    getStructureVisualMeta(structure, false).style;
+
   const zoomToFit = () => {
-    if (!containerRef.current || !selectedTerrain) return;
-    const container = containerRef.current.parentElement;
+    if (!selectedTerrain) return;
+    const container = planScrollRef.current || containerRef.current?.parentElement;
     if (!container) return;
     
     const containerRect = container.getBoundingClientRect();
+    const { widthCm: terrainWidth, heightCm: terrainHeight } = getTerrainDimensionsCm();
     
-    let terrainWidth = selectedTerrain.attributes?.width || 1000;
-    let terrainHeight = selectedTerrain.attributes?.height || 1000;
-
-    if (selectedTerrain.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes.points)) {
-      terrainWidth = Math.max(...selectedTerrain.attributes.points.map((p: any) => p.x), 0) || 1000;
-      terrainHeight = Math.max(...selectedTerrain.attributes.points.map((p: any) => p.y), 0) || 1000;
-    }
-    
-    const padding = 60;
-    const availableWidth = Math.max(200, containerRect.width - padding);
-    const availableHeight = Math.max(200, containerRect.height - padding);
+    const availableWidth = Math.max(200, containerRect.width - 72);
+    const availableHeight = Math.max(200, containerRect.height - 64);
     
     const zoomX = availableWidth / terrainWidth;
     const zoomY = availableHeight / terrainHeight;
@@ -1526,7 +2277,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   };
 
   const centerOnOrchardContent = () => {
-    const parent = containerRef.current?.parentElement;
+    const parent = planScrollRef.current || containerRef.current?.parentElement;
     if (!parent) return;
     const pts: Array<{ x: number; y: number }> = [];
     placedTrees.forEach((t: any) => {
@@ -1550,11 +2301,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const contentW = Math.max(400, maxX - minX + 600);
     const contentH = Math.max(400, maxY - minY + 600);
     const rect = parent.getBoundingClientRect();
-    const fitZoom = Math.max(0.08, Math.min(2, Math.min((rect.width - 40) / contentW, (rect.height - 40) / contentH)));
+    const fitZoom = Math.max(0.08, Math.min(2, Math.min((rect.width - 64) / contentW, (rect.height - 60) / contentH)));
     setZoom(fitZoom);
     requestAnimationFrame(() => {
-      const centerX = ((minX + maxX) / 2) * fitZoom;
-      const centerY = ((minY + maxY) / 2) * fitZoom;
+      const centerX = ((minX + maxX) / 2) * fitZoom + 24;
+      const centerY = ((minY + maxY) / 2) * fitZoom + 20;
       parent.scrollTo({
         left: Math.max(0, centerX - parent.clientWidth / 2),
         top: Math.max(0, centerY - parent.clientHeight / 2),
@@ -1580,7 +2331,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const getActivePlacementMetrics = () => {
     if (draggingTreeId) {
       const tree = trees?.find(t => t.id === draggingTreeId);
-      const r = getTreeRadiusCm(tree, encyclopedia);
+      const r = getTreeRadiusCm(tree, encyclopedia, config, placedTrees);
       return { kind: 'tree' as const, excludeId: draggingTreeId, radiusX: r, radiusY: r };
     }
     if (draggingStructureId) {
@@ -1619,7 +2370,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const treeRef = (isMovingTree || isCopyingTree) && selectedTreeId
       ? trees?.find(t => t.id === selectedTreeId)
       : newTree;
-    const r = getTreeRadiusCm(treeRef, encyclopedia);
+    const r = getTreeRadiusCm(treeRef, encyclopedia, config, placedTrees);
     return {
       kind: 'tree' as const,
       excludeId: isMovingTree ? selectedTreeId || undefined : undefined,
@@ -1638,7 +2389,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (draggingTreeId || draggingStructureId || isAddingStructure || redrawingStructureId || isAddingTree || isMovingTree || isCopyingTree) {
       const scrollThreshold = 50;
       const scrollSpeed = 10;
-      const parent = containerRef.current.parentElement;
+      const parent = planScrollRef.current || containerRef.current.parentElement;
       if (parent) {
         const parentRect = parent.getBoundingClientRect();
         if (e.clientX < parentRect.left + scrollThreshold) parent.scrollLeft -= scrollSpeed;
@@ -1835,6 +2586,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleMouseLeave = () => {
     setMousePos(null);
+    setHoveredPlanItem(null);
     setActiveSnapTarget(null);
     setActiveAlignGuides([]);
     setDraggingStructureId(null);
@@ -1844,8 +2596,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   };
 
   const handleTreeMouseDown = (e: React.MouseEvent, treeId: string) => {
+    if (e.button === 1 || isHandActive || (isBgCalibrating && isBgDragMode) || draggingBgWarpIdx !== null) return;
     e.stopPropagation();
-    if (isMeasuring || isMovingTree || isCopyingTree || isAddingStructure || Boolean(redrawingStructureId)) return;
+    if (e.button !== 0 || isMeasuring || isMovingTree || isCopyingTree || isAddingStructure || Boolean(redrawingStructureId)) return;
     
     // Only start dragging if plan is not locked and tree is not locked
     const tree = trees?.find(t => t.id === treeId);
@@ -1869,6 +2622,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleTreeClick = (e: React.MouseEvent, treeId: string) => {
     e.stopPropagation();
+    if (
+      wasPanningRef.current ||
+      isHandActive ||
+      wasDraggingBgRef.current ||
+      wasDraggingBgWarpRef.current ||
+      (isBgCalibrating && isBgDragMode)
+    )
+      return;
     if (isMeasuring) {
       const tree = placedTrees.find(t => t.id === treeId);
       if (tree && tree.positionX !== undefined && tree.positionY !== undefined) {
@@ -1889,6 +2650,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
     e.stopPropagation();
+    if (
+      wasPanningRef.current ||
+      isHandActive ||
+      wasDraggingBgRef.current ||
+      wasDraggingBgWarpRef.current ||
+      (isBgCalibrating && isBgDragMode)
+    )
+      return;
     if (isMeasuring) {
       if (activeSnapTarget) {
         commitMeasurePoint({ x: activeSnapTarget.x, y: activeSnapTarget.y, label: activeSnapTarget.label });
@@ -1956,6 +2725,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       canonicalVariety = matchedVarietyObj?.value || varietyTrimmed;
     }
 
+    const resolvedSpacing =
+      parsePositiveSpacingCm(newTree.spacing) ??
+      resolveVarietySpacingCm({
+        speciesSpacing: encEntry?.spacing ?? configVeg?.attributes?.spacing,
+        variety: matchedVarietyObj,
+        rootstock: newTree.rootstock,
+        config,
+      });
+    const cleanRootstock = (newTree.rootstock || '').trim();
+
     const newId = uuidv4();
     const tree: Tree = {
       id: newId,
@@ -1969,7 +2748,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       photo: newTree.photo,
       positionX: newTree.positionX,
       positionY: newTree.positionY,
-      spacing: newTree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200) || 200,
+      spacing: resolvedSpacing,
+      ...(cleanRootstock ? { rootstock: cleanRootstock } : {}),
       isDeleted: false,
       notes: []
     };
@@ -2002,6 +2782,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       canonicalVariety = matchedVarietyObj?.value || varietyTrimmed;
     }
 
+    const cleanRootstock = (editTreeData.rootstock || '').trim();
+    const resolvedCatalogBeforeEdit = resolveVarietySpacingCm({
+      speciesSpacing: encEntry?.spacing ?? configVeg?.attributes?.spacing,
+      variety: matchedVarietyObj,
+      rootstock: cleanRootstock,
+      config,
+    });
+    const nextSpacing = parsePositiveSpacingCm(editTreeData.spacing) ?? resolvedCatalogBeforeEdit;
+
     await fb.update("trees", id, {
       species: canonicalSpecies,
       variety: canonicalVariety,
@@ -2010,7 +2799,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       datePlanted: editTreeData.datePlanted,
       comments: editTreeData.comments,
       photo: editTreeData.photo,
-      spacing: editTreeData.spacing || 200,
+      spacing: nextSpacing,
+      rootstock: cleanRootstock,
       isLocked: editTreeData.isLocked,
       ...(typeof editTreeData.positionX === 'number' && Number.isFinite(editTreeData.positionX)
         ? { positionX: Math.round(editTreeData.positionX) }
@@ -2020,21 +2810,45 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         : {}),
     });
 
+    if (nextSpacing !== resolvedCatalogBeforeEdit) {
+      await saveTreeCatalogSpacing(
+        {
+          id,
+          species: canonicalSpecies,
+          variety: canonicalVariety,
+          encyclopediaId: encEntry?.id || '',
+          varietyId: matchedVarietyObj?.id || '',
+          rootstock: cleanRootstock,
+        },
+        nextSpacing,
+        true
+      );
+    }
+
     setEditingTreeId(null);
     setIsEditingTree(false);
     setEditTreeData(null);
     setShowSpeciesCustomization(false);
   };
 
-  const handleDeleteTree = async (id: string) => {
+  const handleRemoveTreeFromPlan = async (tree: any) => {
+    if (!tree?.id) return;
+    const linkInfo = getTreeCatalogLinkInfo(tree);
+    const label = tree.variety ? `${tree.species} (${tree.variety})` : tree.species || 'cet arbre';
     setConfirmState({
       isOpen: true,
-      title: 'Supprimer l\'arbre',
-      message: 'Voulez-vous vraiment supprimer cet arbre du verger ?',
-      isDanger: true,
+      title: 'Retirer du plan',
+      message:
+        linkInfo.status === 'catalog'
+          ? `Voulez-vous retirer « ${label} » du plan ? La variété reste conservée dans le Catalogue et redeviendra disponible à replacer.`
+          : `Voulez-vous retirer « ${label} » du plan ?`,
+      isDanger: false,
       onConfirm: async () => {
-        await fb.delete("trees", id);
+        await fb.delete("trees", tree.id);
         setSelectedTreeId(null);
+        setIsEditingTree(false);
+        setIsMovingTree(false);
+        setIsCopyingTree(false);
       }
     });
   };
@@ -2102,6 +2916,157 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     [placedTrees, encyclopedia, config]
   );
 
+  const overlappingPlacedTreeIds = useMemo(() => {
+    const ids = new Set<string>();
+    const items = placedTrees.map((t: any) => ({
+      id: t.id,
+      x: Number(t.positionX) || 0,
+      y: Number(t.positionY) || 0,
+      r: getTreeRadiusCm(t, encyclopedia, config, placedTrees),
+    }));
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const dist = Math.hypot(items[i].x - items[j].x, items[i].y - items[j].y);
+        if (dist < items[i].r + items[j].r - 1) {
+          ids.add(items[i].id);
+          ids.add(items[j].id);
+        }
+      }
+    }
+    return ids;
+  }, [placedTrees, encyclopedia, config]);
+
+  const lockedPlacedCount = useMemo(
+    () => placedTrees.filter((t: any) => Boolean(t.isLocked)).length,
+    [placedTrees]
+  );
+
+  const legendSpeciesSummary = useMemo(() => {
+    const map = new Map<string, { species: string; count: number; color: string; icon: string }>();
+    placedTrees.forEach((t: any) => {
+      const speciesName = (t.species || 'Inconnu').trim() || 'Inconnu';
+      const key = speciesName.toLowerCase();
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const encEntry = encyclopedia?.find(
+          (e: any) => (e.name || '').toLowerCase().trim() === key
+        );
+        map.set(key, {
+          species: speciesName,
+          count: 1,
+          color: encEntry?.color || '#059669',
+          icon: encEntry?.icon || 'Trees',
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) =>
+      a.species.localeCompare(b.species, 'fr', { sensitivity: 'base' })
+    );
+  }, [placedTrees, encyclopedia]);
+
+  const saveTreeCatalogSpacing = async (
+    tree: any,
+    nextSpacingCm: number,
+    skipTreeUpdate = false
+  ) => {
+    const cleanSpacing = parsePositiveSpacingCm(nextSpacingCm);
+    if (!cleanSpacing || !tree) return;
+
+    const rawSpecies = (tree.species || '').trim();
+    const speciesLower = rawSpecies.toLowerCase();
+    const rawVariety = (tree.variety || '').trim();
+    const varietyLower = rawVariety.toLowerCase();
+
+    const matchedEnc = encyclopedia?.find(
+      (e: any) =>
+        (tree.encyclopediaId && e.id === tree.encyclopediaId && (e.name || '').toLowerCase().trim() === speciesLower) ||
+        (speciesLower && (e.name || '').toLowerCase().trim() === speciesLower)
+    );
+    const matchedConfigVeg = config?.find(
+      (c: any) =>
+        c?.type === 'vegetable' &&
+        ((tree.encyclopediaId && c.id === tree.encyclopediaId && (c.value || '').toLowerCase().trim() === speciesLower) ||
+          (speciesLower && (c.value || '').toLowerCase().trim() === speciesLower))
+    );
+    const parentIds = new Set<string>(
+      [matchedEnc?.id, matchedConfigVeg?.id].filter(Boolean) as string[]
+    );
+    const matchedVar =
+      rawVariety && Array.isArray(config) && parentIds.size > 0
+        ? (tree.varietyId
+            ? config.find(
+                (v: any) =>
+                  v?.type === 'variety' &&
+                  parentIds.has(v.parentId) &&
+                  v.id === tree.varietyId &&
+                  (v.value || '').toLowerCase().trim() === varietyLower
+              )
+            : undefined) ||
+          config.find(
+            (v: any) =>
+              v?.type === 'variety' &&
+              parentIds.has(v.parentId) &&
+              (v.value || '').toLowerCase().trim() === varietyLower
+          )
+        : undefined;
+
+    if (matchedVar) {
+      const nextAttrs: Record<string, any> = { ...(matchedVar.attributes || {}) };
+      const varPlantings = getVarietyPlantings(nextAttrs);
+      let plantingIndex: number | undefined;
+      if (varPlantings.length > 1 && tree.id) {
+        const canonicalSpLower = (matchedEnc?.name || matchedConfigVeg?.value || rawSpecies).toLowerCase().trim();
+        const varValLower = (matchedVar.value || rawVariety).toLowerCase().trim();
+        const sameVarTrees = placedTrees.filter(
+          (t: any) =>
+            (matchedVar.id && t.varietyId === matchedVar.id) ||
+            ((t.species || '').toLowerCase().trim() === canonicalSpLower &&
+              (t.variety || '').toLowerCase().trim() === varValLower)
+        );
+        const idx = sameVarTrees.findIndex((t: any) => t.id === tree.id);
+        if (idx >= 0 && idx < varPlantings.length) {
+          plantingIndex = idx;
+        }
+      }
+
+      if (varPlantings.length > 1 && plantingIndex !== undefined) {
+        const nextPlantings = varPlantings.map((p, idx) => {
+          const updated = idx === plantingIndex ? { ...p, spacingCm: cleanSpacing } : { ...p };
+          const cleaned: Record<string, any> = {};
+          if (updated.datePlanted) cleaned.datePlanted = updated.datePlanted;
+          if (updated.dateUnknown) cleaned.dateUnknown = true;
+          if (updated.location) cleaned.location = updated.location;
+          if (updated.rootstock) cleaned.rootstock = updated.rootstock;
+          if (updated.spacingCm) cleaned.spacingCm = updated.spacingCm;
+          return cleaned;
+        });
+        nextAttrs.plantings = nextPlantings;
+      } else {
+        nextAttrs.spacing = cleanSpacing;
+        delete nextAttrs.spacingCm;
+        if (Array.isArray(nextAttrs.plantings) && nextAttrs.plantings.length === 1) {
+          nextAttrs.plantings = [{ ...nextAttrs.plantings[0], spacingCm: cleanSpacing }];
+        }
+      }
+      await fb.update('config', matchedVar.id, { attributes: nextAttrs });
+    } else if (matchedEnc && !rawVariety) {
+      await fb.update('encyclopedia', matchedEnc.id, { spacing: String(cleanSpacing) });
+    } else if (matchedConfigVeg && !rawVariety) {
+      await fb.update('config', matchedConfigVeg.id, {
+        attributes: {
+          ...(matchedConfigVeg.attributes || {}),
+          spacing: String(cleanSpacing),
+        },
+      });
+    }
+
+    if (!skipTreeUpdate && tree.id) {
+      await fb.update('trees', tree.id, { spacing: cleanSpacing });
+    }
+  };
+
   const selectedTreeLinkInfo = useMemo(
     () => (selectedTreeDetails ? getTreeCatalogLinkInfo(selectedTreeDetails) : null),
     [selectedTreeDetails, encyclopedia, config]
@@ -2158,11 +3123,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       speciesData: (typeof catalogOrchardSpecies)[number];
       variety: string;
       varietyId?: string;
+      varietyObj?: any;
       declaredQty: number;
       placedCount: number;
       remainingCount: number;
       datePlanted: string;
       rootstock: string;
+      spacingCm: number;
       isSpeciesOnly: boolean;
     }> = [];
 
@@ -2186,22 +3153,38 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           const remainingCount = Math.max(0, declaredQty - placedCount);
           if (remainingCount > 0) {
             const plantings = getVarietyPlantings(v.attributes);
+            const nextSlotIdx = plantings.length > 0 ? Math.min(placedCount, plantings.length - 1) : undefined;
+            const nextSlot = nextSlotIdx !== undefined ? plantings[nextSlotIdx] : undefined;
             const datePlanted =
+              nextSlot?.datePlanted ||
               plantings.find((p) => p.datePlanted)?.datePlanted ||
               v.attributes?.datePlanted ||
               '';
-            const rootstock = plantings.find((p) => p.rootstock)?.rootstock || '';
+            const rootstock =
+              nextSlot?.rootstock ||
+              plantings.find((p) => p.rootstock)?.rootstock ||
+              v.attributes?.rootstock ||
+              '';
+            const spacingCm = resolveVarietySpacingCm({
+              speciesSpacing: sp.spacing,
+              variety: v,
+              rootstock,
+              plantingIndex: nextSlotIdx,
+              config,
+            });
 
             items.push({
               key: `${sp.id}_${v.id}`,
               speciesData: sp,
               variety: varName,
               varietyId: v.id,
+              varietyObj: v,
               declaredQty,
               placedCount,
               remainingCount,
               datePlanted,
               rootstock,
+              spacingCm,
               isSpeciesOnly: false,
             });
           }
@@ -2222,6 +3205,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             remainingCount: 1,
             datePlanted: '',
             rootstock: '',
+            spacingCm: sp.spacing || 200,
             isSpeciesOnly: true,
           });
         }
@@ -2240,14 +3224,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const rows: FieldToPlaceItem[] = [];
     let idx = 1;
     remainingToPlaceItems.forEach((item) => {
+      const plantings = item.varietyObj ? getVarietyPlantings(item.varietyObj.attributes) : [];
       for (let k = 0; k < item.remainingCount; k++) {
+        const slotIdx = plantings.length > 0 ? Math.min(item.placedCount + k, plantings.length - 1) : undefined;
+        const slot = slotIdx !== undefined ? plantings[slotIdx] : undefined;
+        const instRootstock = slot?.rootstock || item.rootstock || undefined;
+        const instSpacingCm = item.varietyObj
+          ? resolveVarietySpacingCm({
+              speciesSpacing: item.speciesData.spacing,
+              variety: item.varietyObj,
+              rootstock: instRootstock,
+              plantingIndex: slotIdx,
+              config,
+            })
+          : item.spacingCm;
         rows.push({
           key: `${item.key}_inst_${k}`,
           code: `P${idx++}`,
           species: item.speciesData.name,
           variety: item.variety,
-          rootstock: item.rootstock || undefined,
-          spacingCm: item.speciesData.spacing || 200,
+          rootstock: instRootstock,
+          spacingCm: instSpacingCm,
           instanceLabel: item.remainingCount > 1 ? `${k + 1}/${item.remainingCount}` : undefined,
           source: 'catalog',
         });
@@ -2261,12 +3258,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           code: `P${idx++}`,
           species: t.species || 'Arbre planifié',
           variety: t.variety || '',
+          rootstock: t.rootstock || undefined,
           spacingCm: Number(t.spacing) || 200,
           source: 'planned',
         });
       });
     return rows;
-  }, [remainingToPlaceItems, plannedTrees, selectedTerrainId]);
+  }, [remainingToPlaceItems, plannedTrees, selectedTerrainId, config]);
 
   const filteredRemainingToPlace = useMemo(() => {
     const q = toPlaceSearch.trim().toLowerCase();
@@ -2378,18 +3376,58 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
     if (catalogVars.length > 0 && !targetVarObj) return;
 
+    const varPlantings = targetVarObj ? getVarietyPlantings(targetVarObj.attributes) : [];
+    const nextRootstock =
+      (selectedTreeDetails.rootstock || '').trim() ||
+      varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock ||
+      targetVarObj?.attributes?.rootstock ||
+      '';
+    const nextSpacing = resolveVarietySpacingCm({
+      speciesSpacing: targetSp.spacing,
+      variety: targetVarObj,
+      rootstock: nextRootstock,
+      config,
+    });
+
     await fb.update('trees', selectedTreeDetails.id, {
       species: targetSp.name,
       variety: targetVarObj?.value || '',
       encyclopediaId: targetSp.encyclopediaId || targetSp.id || '',
       varietyId: targetVarObj?.id || '',
+      spacing: nextSpacing,
+      ...(nextRootstock ? { rootstock: nextRootstock } : {}),
     });
 
     setReattachFeedback(
-      `Rattachement validé : ${targetSp.name}${targetVarObj?.value ? ` → ${targetVarObj.value}` : ''}`
+      `Rattachement validé : ${targetSp.name}${targetVarObj?.value ? ` → ${targetVarObj.value}` : ''} (Ø ${nextSpacing} cm)`
     );
     setShowReattachPanel(false);
   };
+
+  const renderPanelLayoutToggle = () => (
+    <button
+      type="button"
+      onClick={toggleDetailsPanelPosition}
+      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-stone-200 bg-stone-50 hover:bg-emerald-50 hover:border-emerald-200 text-stone-600 hover:text-emerald-700 text-[11px] font-semibold transition-colors cursor-pointer shrink-0"
+      title={
+        detailsPanelPosition === 'right'
+          ? 'Passer le volet en largeur complète sous le plan'
+          : 'Replacer ce volet à droite du plan'
+      }
+    >
+      {detailsPanelPosition === 'right' ? (
+        <>
+          <PanelBottom className="w-3.5 h-3.5" />
+          <span>Sous le plan</span>
+        </>
+      ) : (
+        <>
+          <PanelRight className="w-3.5 h-3.5" />
+          <span>À droite</span>
+        </>
+      )}
+    </button>
+  );
 
   if (error) {
     return (
@@ -2418,7 +3456,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-2.5">
       <ConfirmModal 
         isOpen={confirmState.isOpen}
         onClose={() => setConfirmState(prev => ({ ...prev, isOpen: false }))}
@@ -2471,210 +3509,100 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         </div>
       )}
 
-      <header className="flex justify-between items-center flex-wrap gap-4 print:hidden">
-        <div>
-          <h1 className="text-3xl font-serif font-medium text-stone-900 flex items-center gap-3">
-            <Trees className="w-8 h-8 text-emerald-600" />
-            Mon Verger
-          </h1>
-          <p className="text-stone-500 mt-2">Gérez vos arbres fruitiers et arbustes sur votre terrain.</p>
-        </div>
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-stone-200">
-            <Grid3X3 className="w-4 h-4 text-stone-400" />
-            <select
-              value={gridSize}
-              onChange={async (e) => {
-                const newSize = Number(e.target.value);
-                if (selectedTerrainId) {
-                  const updatedAttributes = { ...selectedTerrain.attributes, scale: newSize };
-                  await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
-                }
-              }}
-              className="text-sm border-none bg-transparent outline-none text-stone-600 font-medium cursor-pointer"
-            >
-              <option value={5}>Grille 5cm</option>
-              <option value={10}>Grille 10cm</option>
-              <option value={20}>Grille 20cm</option>
-              <option value={50}>Grille 50cm</option>
-              <option value={100}>Grille 1m</option>
-            </select>
-          </div>
-          <button
-            onClick={() => setSnapToGrid(!snapToGrid)}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${snapToGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-white border-stone-200 text-stone-600'}`}
-            title={snapToGrid ? "Magnétisme activé" : "Magnétisme désactivé"}
-          >
-            <Magnet className="w-4 h-4" />
-            <span className="text-sm font-medium hidden sm:inline">Magnétisme</span>
-          </button>
-          <button
-            onClick={() => setIsPlanLocked(!isPlanLocked)}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${isPlanLocked ? 'bg-amber-50 border-amber-200 text-amber-700' : 'bg-white border-stone-200 text-stone-600'}`}
-            title={isPlanLocked ? "Plan verrouillé (clic pour sélectionner uniquement)" : "Plan déverrouillé (glisser-déposer activé)"}
-          >
-            {isPlanLocked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-            <span className="text-sm font-medium hidden sm:inline">{isPlanLocked ? 'Verrouillé' : 'Édition'}</span>
-          </button>
-
-          <div className="flex items-center gap-1 bg-white p-1 rounded-lg border border-stone-200">
-            <button
-              onClick={() => {
-                setToolMode('select');
-                setIsAddingTree(false);
-                setPendingPlacementNotice(null);
-              }}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-md transition-colors ${toolMode === 'select' ? 'bg-emerald-600 text-white shadow-sm' : 'text-stone-600 hover:bg-stone-50'}`}
-              title="Mode Sélection"
-            >
-              <MousePointer2 className="w-4 h-4" />
-              <span className="text-sm font-medium hidden sm:inline">Sélection</span>
-            </button>
-            {toolMode === 'add' ? (
+      <header className="flex flex-col gap-4 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+            <h1 className="text-2xl font-serif font-medium text-stone-900 flex items-center gap-2 whitespace-nowrap shrink-0">
+              <Trees className="w-7 h-7 text-emerald-600 shrink-0" />
+              Mon Verger
+            </h1>
+            <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium whitespace-nowrap shrink-0">
+              {placedTrees.length} arbre{placedTrees.length > 1 ? 's' : ''} • {structuresInCurrentTerrain.length} élément{structuresInCurrentTerrain.length > 1 ? 's' : ''}
+            </span>
+            {catalogOrchardSpecies.length > 0 && totalRemainingPlantsToPlace > 0 && (
               <button
+                type="button"
                 onClick={() => {
-                  setToolMode('select');
+                  setSelectedTreeId(null);
                   setIsAddingTree(false);
-                  setPendingPlacementNotice(null);
-                  setNewTree({});
+                  setIsEditingTree(false);
                 }}
-                className="flex items-center gap-2 px-3 py-1.5 rounded-md transition-colors bg-amber-500 text-white shadow-sm hover:bg-amber-600"
-                title="Annuler le placement en cours"
+                className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
+                title="Afficher la liste des plants du Catalogue restants à positionner sur le plan"
               >
-                <X className="w-4 h-4" />
-                <span className="text-sm font-medium hidden sm:inline">Annuler placement</span>
+                <Sprout className="w-3.5 h-3.5 shrink-0" />
+                <span>{totalRemainingPlantsToPlace} à positionner</span>
               </button>
-            ) : setCurrentView ? (
-              <button
-                onClick={() => setCurrentView('encyclopedia')}
-                className="flex items-center gap-2 px-3 py-1.5 rounded-md transition-colors text-emerald-700 hover:bg-emerald-50 font-medium cursor-pointer"
-                title="Ajouter ou choisir un arbre depuis le Catalogue des Plantes (évite les doublons)"
-              >
-                <BookOpen className="w-4 h-4" />
-                <span className="text-sm font-medium hidden sm:inline">Ajouter via Catalogue</span>
-              </button>
-            ) : null}
+            )}
           </div>
-          <div
-            className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-lg border border-stone-200"
-            title="Zoom fin (1% par 1% avec le curseur ou Ctrl + Molette sur le plan ; Maj + clic pour ±1%)"
-          >
-            <button
-              type="button"
-              onClick={(e) => stepZoom(-1, e.shiftKey)}
-              className="p-1 hover:bg-stone-100 rounded text-stone-600 cursor-pointer"
-              title="Zoom arrière fin"
-            >
-              <ZoomOut className="w-4 h-4" />
-            </button>
-            <input
-              type="range"
-              min={5}
-              max={400}
-              step={1}
-              value={Math.min(400, Math.max(5, Math.round(zoom * 100)))}
-              onChange={(e) => setZoom(Math.max(0.05, Math.min(5, Number(e.target.value) / 100)))}
-              className="w-20 sm:w-24 accent-emerald-600 cursor-pointer hidden md:block"
-              aria-label="Curseur de zoom fin"
-            />
-            <div className="flex items-center text-xs font-semibold text-stone-700">
-              <input
-                type="number"
-                min={5}
-                max={500}
-                step={1}
-                value={Math.round(zoom * 100)}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  if (!Number.isNaN(val)) {
-                    setZoom(Math.max(0.05, Math.min(5, val / 100)));
-                  }
-                }}
-                className="w-10 text-right bg-transparent outline-none focus:bg-stone-100 rounded px-0.5 tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                aria-label="Pourcentage de zoom"
-              />
-              <span>%</span>
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 ml-auto shrink-0">
+            <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200 h-[36px] items-center shrink-0">
+              <button 
+                onClick={() => setViewMode('plan')}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${viewMode === 'plan' ? 'bg-white text-emerald-600 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`}
+              >
+                <MapIcon className="w-3.5 h-3.5" />
+                Plan
+              </button>
+              <button 
+                onClick={() => setViewMode('list')}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${viewMode === 'list' ? 'bg-white text-emerald-600 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`}
+              >
+                <List className="w-3.5 h-3.5" />
+                Liste
+              </button>
             </div>
+            <select 
+              value={selectedTerrainId} 
+              onChange={e => {
+                setSelectedTerrainId(e.target.value);
+                setSelectedTreeId(null);
+                setIsAddingTree(false);
+                setIsAddingStructure(false);
+              }}
+              className="px-2.5 py-1.5 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white font-medium text-xs sm:text-sm h-[36px] max-w-[155px] truncate"
+            >
+              {terrains.map(t => (
+                <option key={t.id} value={t.id}>{t.value}</option>
+              ))}
+            </select>
+            
+            <div
+              className="flex items-center gap-1 bg-white rounded-lg border border-stone-200 px-2 py-1 h-[36px] shrink-0"
+              title="Échelle d'impression"
+            >
+              <span className="text-[11px] text-stone-500 font-medium whitespace-nowrap hidden sm:inline">Échelle :</span>
+              <select 
+                value={printScale}
+                onChange={e => setPrintScale(Number(e.target.value))}
+                className="text-xs sm:text-sm font-medium text-stone-700 bg-transparent outline-none cursor-pointer"
+              >
+                <option value={100}>100%</option>
+                <option value={75}>75%</option>
+                <option value={50}>50%</option>
+                <option value={35}>35%</option>
+                <option value={25}>25%</option>
+              </select>
+            </div>
+
+            <button 
+              onClick={() => printElement(viewMode === 'plan' ? 'orchard-plan-print-area' : 'orchard-list-print-area', viewMode === 'plan' ? 'Plan du Verger' : 'Liste du Verger', printScale)}
+              className="p-1.5 text-stone-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors border border-stone-200 bg-white h-[36px] w-[36px] flex items-center justify-center cursor-pointer shrink-0"
+              title="Imprimer le plan actuel"
+            >
+              <Printer className="w-4 h-4" />
+            </button>
+
             <button
               type="button"
-              onClick={(e) => stepZoom(1, e.shiftKey)}
-              className="p-1 hover:bg-stone-100 rounded text-stone-600 cursor-pointer"
-              title="Zoom avant fin"
+              onClick={() => setShowFieldPrintSheet(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-colors h-[36px] cursor-pointer whitespace-nowrap shrink-0"
+              title="Préparer et imprimer la fiche de relevé de cotes pour aller sur le terrain"
             >
-              <ZoomIn className="w-4 h-4" />
-            </button>
-            <button 
-              type="button"
-              onClick={zoomToFit}
-              className="p-1 hover:bg-stone-100 rounded text-emerald-600 border border-emerald-100 ml-0.5 cursor-pointer"
-              title="Zoom optimal (ajuster au terrain)"
-            >
-              <MapIcon className="w-4 h-4" />
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Fiche terrain</span>
             </button>
           </div>
-          <div className="flex bg-stone-100 p-1 rounded-xl border border-stone-200">
-            <button 
-              onClick={() => setViewMode('plan')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${viewMode === 'plan' ? 'bg-white text-emerald-600 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`}
-            >
-              <MapIcon className="w-4 h-4" />
-              Plan
-            </button>
-            <button 
-              onClick={() => setViewMode('list')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${viewMode === 'list' ? 'bg-white text-emerald-600 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`}
-            >
-              <List className="w-4 h-4" />
-              Liste
-            </button>
-          </div>
-          <select 
-            value={selectedTerrainId} 
-            onChange={e => {
-              setSelectedTerrainId(e.target.value);
-              setSelectedTreeId(null);
-              setIsAddingTree(false);
-              setIsAddingStructure(false);
-            }}
-            className="px-4 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white font-medium"
-          >
-            {terrains.map(t => (
-              <option key={t.id} value={t.id}>{t.value}</option>
-            ))}
-          </select>
-          
-          <div className="flex items-center gap-2 bg-white rounded-lg border border-stone-200 px-2 py-1 h-[42px]">
-            <span className="text-xs text-stone-500 font-medium whitespace-nowrap hidden sm:inline">Échelle impression:</span>
-            <select 
-              value={printScale}
-              onChange={e => setPrintScale(Number(e.target.value))}
-              className="text-sm font-medium text-stone-700 bg-transparent outline-none cursor-pointer"
-            >
-              <option value={100}>100%</option>
-              <option value={75}>75%</option>
-              <option value={50}>50%</option>
-              <option value={35}>35%</option>
-              <option value={25}>25%</option>
-            </select>
-          </div>
-
-          <button 
-            onClick={() => printElement(viewMode === 'plan' ? 'orchard-plan-print-area' : 'orchard-list-print-area', viewMode === 'plan' ? 'Plan du Verger' : 'Liste du Verger', printScale)}
-            className="p-2 text-stone-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors border border-stone-200 bg-white h-[42px] w-[42px] flex items-center justify-center cursor-pointer"
-            title="Imprimer le plan actuel"
-          >
-            <Printer className="w-5 h-5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowFieldPrintSheet(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-colors h-[42px] cursor-pointer"
-            title="Préparer et imprimer la fiche de relevé de cotes pour aller sur le terrain"
-          >
-            <ClipboardList className="w-4 h-4" />
-            <span className="hidden sm:inline">Fiche terrain</span>
-          </button>
         </div>
       </header>
 
@@ -2731,263 +3659,476 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
       {viewMode === 'plan' ? (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-4 gap-6" id="orchard-plan-print-area">
-            <div className="lg:col-span-3 bg-white p-6 rounded-2xl shadow-sm border border-stone-200/60 overflow-x-auto print:border-none print:shadow-none print:p-0">
-            <div className="mb-4 flex justify-between items-start flex-wrap gap-4 print:hidden">
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="font-medium text-stone-900">Plan du terrain: {selectedTerrain?.value}</h3>
-                  <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
-                    {placedTrees.length} arbre{placedTrees.length > 1 ? 's' : ''} • {structuresInCurrentTerrain.length} élément{structuresInCurrentTerrain.length > 1 ? 's' : ''}
-                  </span>
-                  {catalogOrchardSpecies.length > 0 && (
-                    totalRemainingPlantsToPlace > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedTreeId(null);
-                          setIsAddingTree(false);
-                          setIsEditingTree(false);
-                        }}
-                        className="inline-flex items-center gap-1.5 text-xs px-2.5 py-0.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors cursor-pointer shadow-2xs"
-                        title="Afficher la liste des plants du Catalogue restants à positionner sur le plan"
-                      >
-                        <Sprout className="w-3.5 h-3.5" />
-                        <span>{totalRemainingPlantsToPlace} à positionner</span>
-                      </button>
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
-                        title="Tous les plants du Catalogue (catégories activées) sont positionnés sur le plan"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Tout est positionné</span>
-                      </span>
-                    )
-                  )}
-                  {placedTrees.length > 0 && (
-                    unlinkedTreesInTerrain.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={selectNextUnlinkedTree}
-                        className="inline-flex items-center gap-1.5 text-xs px-2.5 py-0.5 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-semibold transition-colors cursor-pointer"
-                        title="Cliquer pour sélectionner le prochain arbre à rattacher au Catalogue des Plantes"
-                      >
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                        <span>{unlinkedTreesInTerrain.length} ancienne{unlinkedTreesInTerrain.length > 1 ? 's' : ''} fiche{unlinkedTreesInTerrain.length > 1 ? 's' : ''} à rattacher</span>
-                        <ArrowRight className="w-3 h-3" />
-                      </button>
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
-                        title="Tous les arbres de ce terrain sont rattachés au Catalogue des Plantes"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>100% lié au Catalogue</span>
-                      </span>
-                    )
-                  )}
-                  {placedTrees.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={centerOnOrchardContent}
-                      className="text-xs px-2.5 py-0.5 rounded-full bg-stone-100 hover:bg-emerald-50 text-stone-700 hover:text-emerald-700 border border-stone-200 font-medium transition-colors cursor-pointer"
-                      title="Ajuster le zoom et centrer sur vos arbres"
-                    >
-                      Centrer sur mes arbres
-                    </button>
-                  )}
-                </div>
-                <p className="text-sm text-stone-500">Tout nouvel arbre se place depuis le Catalogue des Plantes (« Placer au verger ») pour éviter les doublons.</p>
-              </div>
+          <div
+            className={`grid grid-cols-1 gap-6 ${detailsPanelPosition === 'right' ? 'lg:grid-cols-4' : ''}`}
+            id="orchard-plan-print-area"
+          >
+            <div className={`${detailsPanelPosition === 'right' ? 'lg:col-span-3' : ''} bg-white pt-4 px-6 pb-6 rounded-2xl shadow-sm border border-stone-200/60 overflow-x-auto print:border-none print:shadow-none print:p-0`}>
+            <div className="mb-3 space-y-2 print:hidden">
               {(isMovingTree || isCopyingTree) && (
-                <div className="bg-emerald-100 text-emerald-800 px-4 py-2 rounded-xl flex items-center gap-3 animate-pulse border border-emerald-200">
-                  <span className="text-sm font-medium">
+                <div className="bg-emerald-100 text-emerald-800 px-3.5 py-2 rounded-xl flex items-center justify-between gap-3 animate-pulse border border-emerald-200">
+                  <span className="text-xs font-medium">
                     {isMovingTree ? "Mode déplacement : Cliquez sur le plan" : "Mode copie : Cliquez sur le plan"}
                   </span>
                   <button 
                     onClick={() => { setIsMovingTree(false); setIsCopyingTree(false); }}
-                    className="p-1 hover:bg-emerald-200 rounded-full transition-colors"
+                    className="p-1 hover:bg-emerald-200 rounded-full transition-colors cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
               )}
-              <div className="flex gap-2">
-                <div className="flex items-center gap-2 bg-white px-3 py-2 rounded-xl border border-stone-200">
-                  <Grid3X3 className="w-4 h-4 text-stone-400" />
-                  <select
-                    value={gridSize}
-                    onChange={async (e) => {
-                      const newSize = Number(e.target.value);
-                      if (selectedTerrainId) {
-                        const updatedAttributes = { ...selectedTerrain.attributes, scale: newSize };
-                        await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
-                      }
-                    }}
-                    className="text-sm border-none bg-transparent outline-none text-stone-600 font-medium cursor-pointer"
-                  >
-                    <option value={2}>Grille 2cm</option>
-                    <option value={5}>Grille 5cm</option>
-                    <option value={10}>Grille 10cm</option>
-                    <option value={20}>Grille 20cm</option>
-                    <option value={25}>Grille 25cm</option>
-                    <option value={50}>Grille 50cm</option>
-                    <option value={100}>Grille 1m</option>
-                  </select>
-                </div>
-                <button
-                  onClick={() => setIsPlanLocked(!isPlanLocked)}
-                  className={`p-2 rounded-xl border transition-all ${isPlanLocked ? 'bg-amber-50 border-amber-200 text-amber-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={isPlanLocked ? "Plan verrouillé (cliquez pour déverrouiller)" : "Plan déverrouillé (cliquez pour verrouiller)"}
-                >
-                  {isPlanLocked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-                </button>
-                <button
-                  onClick={() => setShowGrid(!showGrid)}
-                  className={`p-2 rounded-xl border transition-all ${showGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={showGrid ? "Grille affichée" : "Grille masquée"}
-                >
-                  <List className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => {
-                    const next = !isMeasuring;
-                    setIsMeasuring(next);
-                    if (!next) {
-                      setMeasureStart(null);
-                      setActiveSnapTarget(null);
-                    }
-                  }}
-                  className={`p-2 rounded-xl border transition-all ${isMeasuring ? 'bg-blue-50 border-blue-200 text-blue-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={isMeasuring ? "Règle aimantée activée (cliquez pour quitter)" : "Règle aimantée (troncs & repères)"}
-                >
-                  <Ruler className="w-4 h-4" />
-                </button>
-                {savedMeasurements.length > 0 && (
-                  <button
-                    onClick={() => persistMeasurements([])}
-                    className="px-2.5 py-2 rounded-xl border border-blue-200 bg-blue-50/70 text-blue-700 hover:bg-blue-100 text-xs font-medium flex items-center gap-1 transition-all"
-                    title="Effacer toutes les mesures affichées sur ce terrain"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    <span>Mesures ({savedMeasurements.length})</span>
-                  </button>
-                )}
-                <button
-                  onClick={() => setShowCoordinates(!showCoordinates)}
-                  className={`p-2 rounded-xl border transition-all ${showCoordinates ? 'bg-emerald-50 border-emerald-200 text-emerald-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={showCoordinates ? "Coordonnées affichées" : "Coordonnées masquées"}
-                >
-                  <MapPin className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => setSnapToGrid(!snapToGrid)}
-                  className={`p-2 rounded-xl border transition-all ${snapToGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={snapToGrid ? "Magnétisme grille activé" : "Magnétisme grille désactivé"}
-                >
-                  <Magnet className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => setAlignGuidesEnabled(!alignGuidesEnabled)}
-                  className={`p-2 rounded-xl border transition-all ${alignGuidesEnabled ? 'bg-fuchsia-50 border-fuchsia-200 text-fuchsia-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
-                  title={alignGuidesEnabled ? "Guides d'alignement activés" : "Guides d'alignement désactivés"}
-                >
-                  <Crosshair className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !showPollinationLayer;
-                    setShowPollinationLayer(next);
-                    if (next) {
-                      setIsMeasuring(false);
-                      setMeasureStart(null);
-                      setActiveSnapTarget(null);
-                      setSurveyTarget(null);
-                      setEditingArrowCote(null);
-                      setIsEditingTree(false);
-                    }
-                  }}
-                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
-                    showPollinationLayer
-                      ? 'bg-pink-50 border-pink-300 text-pink-700 shadow-xs'
-                      : 'bg-white border-stone-200 text-stone-600 hover:bg-pink-50/40 hover:text-pink-700'
-                  }`}
-                  title={
-                    showPollinationLayer
-                      ? 'Masquer le calque de pollinisation'
-                      : 'Afficher le calque de pollinisation (qui pollinise qui selon la distance)'
-                  }
-                >
-                  <Flower2 className="w-4 h-4" />
-                  <span>Pollinisation</span>
-                </button>
-                {placedTrees.length > 0 && (
+
+              {/* Ligne 1 : Mode, Ajout, Verrouillage, Grille & Zoom */}
+              <div className="flex flex-wrap items-center justify-between gap-1.5 pb-2 border-b border-stone-100">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex items-center gap-0.5 bg-stone-50 p-0.5 rounded-xl border border-stone-200 h-[32px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolMode('select');
+                        setIsAddingTree(false);
+                        setPendingPlacementNotice(null);
+                      }}
+                      className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer h-[26px] whitespace-nowrap ${toolMode === 'select' ? 'bg-emerald-600 text-white shadow-xs' : 'text-stone-600 hover:bg-white'}`}
+                      title="Mode Sélection"
+                    >
+                      <MousePointer2 className="w-3.5 h-3.5" />
+                      <span>Sélection</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolMode((prev) => (prev === 'pan' ? 'select' : 'pan'));
+                        setIsAddingTree(false);
+                        setPendingPlacementNotice(null);
+                        setIsMeasuring(false);
+                        setMeasureStart(null);
+                      }}
+                      className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer h-[26px] whitespace-nowrap ${
+                        isHandActive
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'text-stone-600 hover:bg-white'
+                      }`}
+                      title="Déplacer le plan à la souris (Main) — ou maintenez Espace / bouton central"
+                    >
+                      <Hand className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Main</span>
+                    </button>
+                    {toolMode === 'add' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setToolMode('select');
+                          setIsAddingTree(false);
+                          setPendingPlacementNotice(null);
+                          setNewTree({});
+                        }}
+                        className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold transition-colors bg-amber-500 text-white shadow-xs hover:bg-amber-600 cursor-pointer h-[26px] whitespace-nowrap"
+                        title="Annuler le placement en cours"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Annuler</span>
+                      </button>
+                    ) : setCurrentView ? (
+                      <button
+                        type="button"
+                        onClick={() => setCurrentView('encyclopedia')}
+                        className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold transition-colors text-emerald-700 hover:bg-white cursor-pointer h-[26px] whitespace-nowrap"
+                        title="Ajouter ou choisir un arbre depuis le Catalogue des Plantes (évite les doublons)"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Catalogue</span>
+                      </button>
+                    ) : null}
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => openPollinationPrint(pollinationScope === 'selected' ? selectedTreeId : null)}
-                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-pink-200 bg-white text-pink-700 hover:bg-pink-50 text-xs font-semibold transition-all cursor-pointer"
-                    title="Imprimer la liste de pollinisation (tout le verger ou par sélection de variété)"
-                  >
-                    <Printer className="w-4 h-4" />
-                    <span className="hidden md:inline">Imprimer pollinisation</span>
-                  </button>
-                )}
-                <label className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-stone-100 text-stone-600 hover:bg-stone-200 cursor-pointer transition-all">
-                  <ImageIcon className="w-4 h-4" />
-                  {selectedTerrain?.attributes?.backgroundImage ? 'Changer le fond' : 'Ajouter un fond'}
-                  <input 
-                    type="file" 
-                    accept="image/*" 
-                    className="hidden" 
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (file && selectedTerrainId) {
-                        try {
-                          const base64 = await compressImage(file, 2048, 2048, 0.7);
-                          const updatedAttributes = { ...selectedTerrain.attributes, backgroundImage: base64 };
-                          await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
-                        } catch (error) {
-                          console.error("Failed to compress background:", error);
-                        }
-                      }
+                    onClick={() => {
+                      const next = !isAddingStructure;
+                      if (next && toolMode === 'pan') setToolMode('select');
+                      setIsAddingStructure(next);
+                      setRedrawingStructureId(null);
+                      setStructureLineStart(null);
+                      setActiveSnapTarget(null);
+                      setIsAddingTree(false);
+                      setSelectedTreeId(null);
                     }}
-                  />
-                </label>
-                {selectedTerrain?.attributes?.backgroundImage && (
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                      isAddingStructure 
+                        ? 'bg-emerald-600 border-emerald-600 text-white' 
+                        : 'bg-stone-50 border-stone-200 text-stone-700 hover:bg-stone-100'
+                    }`}
+                    title={isAddingStructure ? "Annuler l'ajout d'un élément fixe" : "Ajouter un élément fixe (bâtiment, allée, clôture...)"}
+                  >
+                    <Home className="w-3.5 h-3.5" />
+                    <span>{isAddingStructure ? 'Annuler' : 'Élément fixe'}</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
-                    onClick={async () => {
-                      if (selectedTerrainId) {
-                        const updatedAttributes = { ...selectedTerrain.attributes, backgroundImage: undefined };
-                        await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
+                    type="button"
+                    onClick={() => setIsPlanLocked(!isPlanLocked)}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-xl border text-xs font-semibold transition-colors h-[32px] cursor-pointer whitespace-nowrap ${isPlanLocked ? 'bg-amber-50 border-amber-200 text-amber-700' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                    title={isPlanLocked ? "Plan verrouillé (clic pour déverrouiller)" : "Plan déverrouillé (glisser-déposer activé)"}
+                  >
+                    {isPlanLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                    <span className="hidden sm:inline">{isPlanLocked ? 'Verrouillé' : 'Édition'}</span>
+                  </button>
+
+                  <div
+                    className="flex items-center gap-1 bg-white px-2 py-1 rounded-xl border border-stone-200 h-[32px]"
+                    title="Pas de la grille"
+                  >
+                    <Grid3X3 className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                    <select
+                      value={gridSize}
+                      onChange={async (e) => {
+                        const newSize = Number(e.target.value);
+                        if (selectedTerrainId) {
+                          const updatedAttributes = { ...selectedTerrain.attributes, scale: newSize };
+                          await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
+                        }
+                      }}
+                      className="text-xs border-none bg-transparent outline-none text-stone-700 font-semibold cursor-pointer"
+                      aria-label="Taille de la grille"
+                    >
+                      <option value={2}>2 cm</option>
+                      <option value={5}>5 cm</option>
+                      <option value={10}>10 cm</option>
+                      <option value={20}>20 cm</option>
+                      <option value={25}>25 cm</option>
+                      <option value={50}>50 cm</option>
+                      <option value={100}>1 m</option>
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowGrid(!showGrid)}
+                    className={`h-[32px] w-[32px] flex items-center justify-center rounded-xl border transition-all cursor-pointer shrink-0 ${showGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-600' : 'bg-white border-stone-200 text-stone-400 hover:text-stone-600'}`}
+                    title={showGrid ? "Grille affichée" : "Grille masquée"}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                  </button>
+
+                  <div
+                    className="flex items-center gap-1 bg-white px-1.5 py-1 rounded-xl border border-stone-200 h-[32px]"
+                    title="Zoom fin (1% par 1% avec le curseur ou Ctrl + Molette sur le plan ; Maj + clic pour ±1%)"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => stepZoom(-1, e.shiftKey)}
+                      className="p-0.5 hover:bg-stone-100 rounded text-stone-600 cursor-pointer"
+                      title="Zoom arrière fin"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      type="range"
+                      min={5}
+                      max={400}
+                      step={1}
+                      value={Math.min(400, Math.max(5, Math.round(zoom * 100)))}
+                      onChange={(e) => setZoom(Math.max(0.05, Math.min(5, Number(e.target.value) / 100)))}
+                      className="w-12 xl:w-16 accent-emerald-600 cursor-pointer hidden md:block"
+                      aria-label="Curseur de zoom fin"
+                    />
+                    <div className="flex items-center text-xs font-semibold text-stone-700">
+                      <input
+                        type="number"
+                        min={5}
+                        max={500}
+                        step={1}
+                        value={Math.round(zoom * 100)}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          if (!Number.isNaN(val)) {
+                            setZoom(Math.max(0.05, Math.min(5, val / 100)));
+                          }
+                        }}
+                        className="w-8 text-right bg-transparent outline-none focus:bg-stone-100 rounded px-0.5 tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        aria-label="Pourcentage de zoom"
+                      />
+                      <span>%</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => stepZoom(1, e.shiftKey)}
+                      className="p-0.5 hover:bg-stone-100 rounded text-stone-600 cursor-pointer"
+                      title="Zoom avant fin"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </button>
+                    <div className="hidden sm:flex items-center gap-0.5 pl-1 ml-0.5 border-l border-stone-200">
+                      {[0.15, 0.25, 0.5, 1].map((presetZoom) => {
+                        const pct = Math.round(presetZoom * 100);
+                        const isActivePreset = Math.round(zoom * 100) === pct;
+                        return (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => setZoomKeepingCenter(presetZoom)}
+                            className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums transition-colors cursor-pointer ${
+                              isActivePreset
+                                ? 'bg-emerald-600 text-white shadow-2xs'
+                                : 'text-stone-600 hover:bg-stone-100'
+                            }`}
+                            title={`Zoom rapide à ${pct}%`}
+                          >
+                            {pct}%
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <button 
+                      type="button"
+                      onClick={zoomToFit}
+                      className="p-1 hover:bg-stone-100 rounded text-emerald-600 border border-emerald-100 ml-0.5 cursor-pointer"
+                      title="Zoom optimal (ajuster au terrain)"
+                    >
+                      <MapIcon className="w-3.5 h-3.5" />
+                    </button>
+                    {placedTrees.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={centerOnOrchardContent}
+                        className="p-1 hover:bg-emerald-50 rounded text-emerald-600 border border-emerald-100 cursor-pointer"
+                        title="Ajuster le zoom et centrer sur mes arbres"
+                      >
+                        <Trees className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Ligne 2 : Précision, Repères, Pollinisation & Fond */}
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSnapToGrid(!snapToGrid)}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-xl border text-xs font-semibold transition-colors h-[32px] cursor-pointer whitespace-nowrap ${snapToGrid ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                    title={snapToGrid ? "Magnétisme grille activé" : "Magnétisme grille désactivé"}
+                  >
+                    <Magnet className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Magnétisme</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !isMeasuring;
+                      if (next && toolMode === 'pan') setToolMode('select');
+                      setIsMeasuring(next);
+                      if (!next) {
+                        setMeasureStart(null);
+                        setActiveSnapTarget(null);
                       }
                     }}
-                    className="p-2 text-red-500 hover:bg-red-50 rounded-xl border border-stone-200 bg-white"
-                    title="Supprimer l'image de fond"
+                    className={`h-[32px] w-[32px] flex items-center justify-center rounded-xl border transition-all cursor-pointer shrink-0 ${isMeasuring ? 'bg-blue-50 border-blue-200 text-blue-600' : 'bg-white border-stone-200 text-stone-500 hover:text-stone-700'}`}
+                    title={isMeasuring ? "Règle aimantée activée (cliquez pour quitter)" : "Règle aimantée (troncs & repères)"}
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <Ruler className="w-3.5 h-3.5" />
                   </button>
-                )}
-                <button
-                  onClick={() => {
-                    const next = !isAddingStructure;
-                    setIsAddingStructure(next);
-                    setRedrawingStructureId(null);
-                    setStructureLineStart(null);
-                    setActiveSnapTarget(null);
-                    setIsAddingTree(false);
-                    setSelectedTreeId(null);
-                  }}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${
-                    isAddingStructure 
-                      ? 'bg-emerald-600 text-white' 
-                      : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
-                  }`}
-                >
-                  <Home className="w-4 h-4" />
-                  {isAddingStructure ? 'Annuler l\'ajout' : 'Ajouter un élément fixe'}
-                </button>
+                  {savedMeasurements.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => persistMeasurements([])}
+                      className="px-2 py-1 rounded-xl border border-blue-200 bg-blue-50/70 text-blue-700 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1 transition-all h-[32px] cursor-pointer whitespace-nowrap"
+                      title="Effacer toutes les mesures affichées sur ce terrain"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Mesures ({savedMeasurements.length})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowCoordinates(!showCoordinates)}
+                    className={`h-[32px] w-[32px] flex items-center justify-center rounded-xl border transition-all cursor-pointer shrink-0 ${showCoordinates ? 'bg-emerald-50 border-emerald-200 text-emerald-600' : 'bg-white border-stone-200 text-stone-500 hover:text-stone-700'}`}
+                    title={showCoordinates ? "Coordonnées affichées" : "Coordonnées masquées"}
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAlignGuidesEnabled(!alignGuidesEnabled)}
+                    className={`h-[32px] w-[32px] flex items-center justify-center rounded-xl border transition-all cursor-pointer shrink-0 ${alignGuidesEnabled ? 'bg-fuchsia-50 border-fuchsia-200 text-fuchsia-600' : 'bg-white border-stone-200 text-stone-500 hover:text-stone-700'}`}
+                    title={alignGuidesEnabled ? "Guides d'alignement activés" : "Guides d'alignement désactivés"}
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSelectedCotes((v) => !v)}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-xl border text-xs font-semibold transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                      showSelectedCotes
+                        ? 'bg-teal-50 border-teal-300 text-teal-800 shadow-xs'
+                        : 'bg-white border-stone-200 text-stone-500 hover:bg-stone-100'
+                    }`}
+                    title="Afficher ou masquer les flèches de cotes sur le plan pour l'arbre sélectionné"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                    <span>{showSelectedCotes ? 'Flèches ON' : 'Flèches OFF'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTreeNames((prev) => {
+                        const next = !prev;
+                        try { localStorage.setItem('orchard_show_tree_names', String(next)); } catch {}
+                        return next;
+                      });
+                    }}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-xl border text-xs font-semibold transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                      showTreeNames
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        : 'bg-white border-stone-200 text-stone-500 hover:bg-stone-100'
+                    }`}
+                    title="Afficher ou masquer les noms (espèce et variété) sur le plan"
+                  >
+                    <Tag className="w-3.5 h-3.5" />
+                    <span>Noms</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className={`flex items-center rounded-xl border h-[32px] overflow-hidden ${showPollinationLayer ? 'border-pink-300 bg-pink-50' : 'border-stone-200 bg-white'}`}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showPollinationLayer;
+                        setShowPollinationLayer(next);
+                        if (next) {
+                          setIsMeasuring(false);
+                          setMeasureStart(null);
+                          setActiveSnapTarget(null);
+                          setSurveyTarget(null);
+                          setEditingArrowCote(null);
+                          setIsEditingTree(false);
+                        }
+                      }}
+                      className={`flex items-center gap-1 px-2.5 h-full text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        showPollinationLayer
+                          ? 'text-pink-700'
+                          : 'text-stone-600 hover:bg-pink-50/40 hover:text-pink-700'
+                      }`}
+                      title={
+                        showPollinationLayer
+                          ? 'Masquer le calque de pollinisation'
+                          : 'Afficher le calque de pollinisation (qui pollinise qui selon la distance)'
+                      }
+                    >
+                      <Flower2 className="w-3.5 h-3.5" />
+                      <span>Pollinisation</span>
+                    </button>
+                    {placedTrees.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openPollinationPrint(pollinationScope === 'selected' ? selectedTreeId : null)}
+                        className="flex items-center gap-1 px-2 h-full border-l border-pink-200/80 text-pink-700 hover:bg-pink-100/70 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+                        title="Imprimer la liste de pollinisation (tout le verger ou par sélection de variété)"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span className="hidden xl:inline">Impr.</span>
+                      </button>
+                    )}
+                  </div>
+                  <label
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold bg-stone-100 text-stone-700 hover:bg-stone-200 cursor-pointer transition-all h-[32px] whitespace-nowrap"
+                    title={selectedTerrain?.attributes?.backgroundImage ? "Changer l'image de fond du plan" : "Ajouter une image de fond au plan"}
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>{selectedTerrain?.attributes?.backgroundImage ? 'Changer fond' : 'Fond de plan'}</span>
+                    <input 
+                      type="file" 
+                      accept="image/*" 
+                      className="hidden" 
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (file && selectedTerrainId) {
+                          try {
+                            let base64 = await compressImage(file, 2048, 2048, 0.72);
+                            if (base64.length > 750_000) {
+                              base64 = await compressImage(file, 1600, 1600, 0.62);
+                            }
+                            const updatedAttributes = {
+                              ...selectedTerrain.attributes,
+                              backgroundImage: base64,
+                              backgroundVisible: true,
+                              backgroundRotation: 0,
+                              backgroundScale: 1,
+                              backgroundOffsetX: 0,
+                              backgroundOffsetY: 0,
+                              backgroundWarp: DEFAULT_BG_WARP.map((p) => ({ ...p })),
+                            };
+                            await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
+                            setBgVisible(true);
+                            setBgRotation(0);
+                            setBgScale(1);
+                            setBgOffsetX(0);
+                            setBgOffsetY(0);
+                            setBgWarp(DEFAULT_BG_WARP.map((p) => ({ ...p })));
+                            setIsBgCalibrating(true);
+                            setShowBgOutsideBounds(true);
+                          } catch (error) {
+                            console.error("Failed to compress background:", error);
+                          } finally {
+                            e.target.value = '';
+                          }
+                        }
+                      }}
+                    />
+                  </label>
+                  {selectedTerrain?.attributes?.backgroundImage && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={toggleBgVisible}
+                        className={`flex items-center gap-1 px-2 py-1 rounded-xl border text-xs font-semibold transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                          bgVisible
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100/70'
+                            : 'bg-white border-stone-200 text-stone-500 hover:bg-stone-100'
+                        }`}
+                        title={
+                          bgVisible
+                            ? "Masquer temporairement la photo de fond (sans la supprimer)"
+                            : "Réafficher la photo de fond enregistrée"
+                        }
+                      >
+                        {bgVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        <span>{bgVisible ? 'Fond ON' : 'Fond OFF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (selectedTerrainId) {
+                            const updatedAttributes = {
+                              ...selectedTerrain.attributes,
+                              backgroundImage: undefined,
+                              backgroundVisible: undefined,
+                              backgroundRotation: undefined,
+                              backgroundScale: undefined,
+                              backgroundOffsetX: undefined,
+                              backgroundOffsetY: undefined,
+                              backgroundWarp: undefined,
+                            };
+                            await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
+                            setIsBgCalibrating(false);
+                            setIsBgDragMode(false);
+                            setIsBgWarpMode(false);
+                          }
+                        }}
+                        className="h-[32px] w-[32px] flex items-center justify-center text-red-500 hover:bg-red-50 rounded-xl border border-stone-200 bg-white cursor-pointer shrink-0"
+                        title="Supprimer définitivement l'image de fond"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -3150,12 +4291,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             })()}
 
             {isAddingStructure && (() => {
-              const isLinearType = newStructure.type === 'fence';
+              const isLinearType =
+                newStructure.type === 'fence' ||
+                newStructure.type === 'hedge' ||
+                newStructure.type === 'path';
               return (
                 <div className="mb-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-4">
                   <div className="flex flex-wrap justify-between items-center gap-2">
                     <h4 className="text-sm font-medium text-emerald-800">Ajouter un élément fixe</h4>
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
                         onClick={() => {
@@ -3165,12 +4309,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             ...newStructure,
                             type: 'building',
                             icon: 'Home',
-                            color: newStructure.type === 'landmark' ? '#78716c' : newStructure.color,
-                            width: newStructure.type === 'fence' ? 200 : newStructure.width,
-                            height: newStructure.type === 'fence' ? 200 : newStructure.height,
+                            color: '#78716c',
+                            width: newStructure.type === 'fence' ? 400 : newStructure.width,
+                            height: newStructure.type === 'fence' ? 300 : newStructure.height,
                           });
                         }}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'building' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'building' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
                       >
                         <Home className="w-3.5 h-3.5" /> Bâtiment
                       </button>
@@ -3189,9 +4333,66 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             rotation: 0,
                           });
                         }}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'fence' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'fence' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
                       >
                         <Ruler className="w-3.5 h-3.5" /> Clôture / Mur
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setStructurePlacementMode('twoPoints');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'hedge',
+                            icon: 'Shrub',
+                            color: '#15803d',
+                            width: 400,
+                            height: 80,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'hedge' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                      >
+                        <Shrub className="w-3.5 h-3.5" /> Haie
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setStructurePlacementMode('point');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'path',
+                            icon: 'Square',
+                            color: '#a8a29e',
+                            width: 350,
+                            height: 140,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'path' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                      >
+                        <Grid3X3 className="w-3.5 h-3.5" /> Allée / Terrasse
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setStructurePlacementMode('point');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'water',
+                            icon: 'Droplets',
+                            color: '#0284c7',
+                            width: 200,
+                            height: 200,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'water' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                      >
+                        <Droplets className="w-3.5 h-3.5" /> Point d'eau
                       </button>
                       <button
                         type="button"
@@ -3206,7 +4407,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             rotation: 0,
                           });
                         }}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'landmark' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'landmark' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
                       >
                         <MapIcon className="w-3.5 h-3.5" /> Repère visuel
                       </button>
@@ -3411,16 +4612,864 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               <p className="text-stone-500 text-sm">Généré le {new Date().toLocaleDateString()}</p>
             </div>
 
+            {(() => {
+              const { widthCm: terrainWidthCm, heightCm: terrainHeightCm } = getTerrainDimensionsCm();
+              const canvasW = terrainWidthCm * zoom;
+              const canvasH = terrainHeightCm * zoom;
+              const rulerSteps = [50, 100, 200, 500, 1000, 2000, 5000];
+              const rulerStepCm = rulerSteps.find((s) => s * zoom >= 56) || 5000;
+              const scaleBarCm = rulerSteps.find((s) => s * zoom >= 56 && s * zoom <= 140) || rulerSteps.find((s) => s * zoom >= 44) || 1000;
+              const scaleBarPx = Math.max(36, Math.min(150, Math.round(scaleBarCm * zoom)));
+              const formatTickLabel = (cm: number) => (cm === 0 ? '0' : cm >= 100 ? `${cm / 100}m` : `${cm}cm`);
+              const hasBgImage = Boolean(selectedTerrain?.attributes?.backgroundImage) && bgVisible;
+              const isPolygonTerrain =
+                selectedTerrain?.attributes?.shape === 'polygon' &&
+                Array.isArray(selectedTerrain.attributes?.points) &&
+                selectedTerrain.attributes.points.length >= 3;
+              const minorGridCm = selectedTerrain?.attributes?.scale || 100;
+              const majorGridCm = minorGridCm < 100 ? 100 : 500;
+              const showMinorGrid = showGrid && minorGridCm * zoom >= 6;
+              const showMajorGrid = showGrid && majorGridCm * zoom >= 8;
+
+              const xTicks: number[] = [];
+              for (let x = 0; x <= terrainWidthCm; x += rulerStepCm) xTicks.push(x);
+              const yTicks: number[] = [];
+              for (let y = 0; y <= terrainHeightCm; y += rulerStepCm) yTicks.push(y);
+
+              return (
+            <div className="relative rounded-xl border border-stone-200 bg-stone-100 overflow-hidden print:border-none print:rounded-none print:overflow-visible">
+              {/* Interactive Fixed Compass */}
+              {(() => {
+                const rad = (northAngle * Math.PI) / 180;
+                const labelX = 20 + 14.5 * Math.sin(rad);
+                const labelY = 20 - 14.5 * Math.cos(rad);
+                const getNorthPositionHint = (deg: number) => {
+                  const d = ((deg % 360) + 360) % 360;
+                  if (d < 23 || d >= 338) return 'Nord en haut du plan';
+                  if (d < 68) return 'Nord en haut à droite';
+                  if (d < 113) return 'Nord à droite du plan';
+                  if (d < 158) return 'Nord en bas à droite';
+                  if (d < 203) return 'Nord en bas du plan';
+                  if (d < 248) return 'Nord en bas à gauche';
+                  if (d < 293) return 'Nord à gauche du plan';
+                  return 'Nord en haut à gauche';
+                };
+
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsCompassOpen((v) => !v);
+                      }}
+                      className={`absolute top-7 right-3 z-20 flex flex-col items-center bg-white/92 backdrop-blur-sm p-1 rounded-full shadow-sm border transition-all cursor-pointer select-none hover:scale-105 print:top-2 print:right-2 print:pointer-events-none ${
+                        isCompassOpen ? 'border-emerald-500 ring-2 ring-emerald-200' : 'border-stone-200/90 hover:border-emerald-400'
+                      }`}
+                      title={`Orientation du Nord : ${northAngle}° (${getNorthPositionHint(northAngle)}) — Cliquer pour orienter`}
+                      aria-label="Orienter la boussole du Nord"
+                    >
+                      <svg width="42" height="42" viewBox="0 0 40 40" aria-hidden="true">
+                        <circle cx="20" cy="20" r="18" fill="none" stroke="#e7e5e4" strokeWidth="1" />
+                        <line x1="20" y1="2" x2="20" y2="4.5" stroke="#d6d3d1" strokeWidth="1" />
+                        <line x1="38" y1="20" x2="35.5" y2="20" stroke="#d6d3d1" strokeWidth="1" />
+                        <line x1="20" y1="38" x2="20" y2="35.5" stroke="#d6d3d1" strokeWidth="1" />
+                        <line x1="2" y1="20" x2="4.5" y2="20" stroke="#d6d3d1" strokeWidth="1" />
+                        <g transform={`rotate(${northAngle} 20 20)`}>
+                          <polygon points="20,9.5 23.2,20 20,18.2 16.8,20" fill="#dc2626" />
+                          <polygon points="20,30.5 23.2,20 20,21.8 16.8,20" fill="#a8a29e" />
+                          <circle cx="20" cy="20" r="1.8" fill="#44403c" />
+                        </g>
+                        <text
+                          x={labelX}
+                          y={labelY}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize="7.5"
+                          fontWeight="800"
+                          fill="#dc2626"
+                        >
+                          N
+                        </text>
+                      </svg>
+                      {northAngle !== 0 && (
+                        <span className="text-[8.5px] font-mono font-bold text-stone-600 -mt-1 pb-0.5 leading-none">
+                          {northAngle}°
+                        </span>
+                      )}
+                    </button>
+
+                    {isCompassOpen && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute top-20 right-3 z-30 w-64 bg-white rounded-2xl shadow-xl border border-stone-200 p-3.5 text-xs text-stone-700 print:hidden"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-2.5">
+                          <div className="flex items-center gap-1.5 font-semibold text-stone-800">
+                            <Compass className="w-3.5 h-3.5 text-red-600" />
+                            <span>Orientation du Nord</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setIsCompassOpen(false)}
+                            className="p-1 rounded-lg hover:bg-stone-100 text-stone-400 hover:text-stone-600 cursor-pointer"
+                            title="Fermer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-emerald-700 font-medium bg-emerald-50 border border-emerald-100 rounded-lg px-2 py-1 mb-2.5 text-center">
+                          {getNorthPositionHint(northAngle)} ({northAngle}°)
+                        </p>
+
+                        <div className="flex items-center gap-2 mb-2.5">
+                          <input
+                            type="range"
+                            min={0}
+                            max={359}
+                            step={1}
+                            value={northAngle}
+                            onChange={(e) => setNorthAngle(Number(e.target.value))}
+                            onPointerUp={() => persistNorthAngle(northAngle)}
+                            className="flex-1 accent-red-600 cursor-pointer"
+                            aria-label="Angle du Nord en degrés"
+                          />
+                          <div className="flex items-center border border-stone-200 rounded-lg px-1.5 py-0.5 bg-stone-50">
+                            <input
+                              type="number"
+                              min={0}
+                              max={359}
+                              value={northAngle}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10);
+                                if (!Number.isNaN(val)) {
+                                  persistNorthAngle(val);
+                                }
+                              }}
+                              className="w-9 text-right bg-transparent outline-none font-mono font-semibold text-stone-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              aria-label="Valeur exacte en degrés"
+                            />
+                            <span className="text-stone-400 ml-0.5">°</span>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-4 gap-1 mb-2">
+                          {[
+                            { label: 'Haut', deg: 0 },
+                            { label: 'Droite', deg: 90 },
+                            { label: 'Bas', deg: 180 },
+                            { label: 'Gauche', deg: 270 },
+                          ].map((preset) => (
+                            <button
+                              key={preset.deg}
+                              type="button"
+                              onClick={() => persistNorthAngle(preset.deg)}
+                              className={`px-1.5 py-1 rounded-lg border text-[10px] font-semibold transition-colors cursor-pointer ${
+                                northAngle === preset.deg
+                                  ? 'bg-red-600 border-red-600 text-white'
+                                  : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-stone-100">
+                          <button
+                            type="button"
+                            onClick={() => persistNorthAngle(northAngle - 15)}
+                            className="flex-1 px-2 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-[11px] font-semibold text-stone-600 cursor-pointer"
+                          >
+                            -15°
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => persistNorthAngle(0)}
+                            className="px-2 py-1 rounded-lg hover:bg-stone-100 text-[11px] font-medium text-stone-500 cursor-pointer"
+                            title="Réinitialiser à 0°"
+                          >
+                            0°
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => persistNorthAngle(northAngle + 15)}
+                            className="flex-1 px-2 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-[11px] font-semibold text-stone-600 cursor-pointer"
+                          >
+                            +15°
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+
+              {/* Fixed Graphic Scale Bar */}
+              <div className="absolute bottom-3 left-8 z-20 bg-white/90 backdrop-blur-sm px-2.5 py-1.5 rounded-lg border border-stone-200/90 shadow-xs pointer-events-none select-none print:bottom-2 print:left-2">
+                <div className="flex items-center justify-between text-[9px] font-mono font-semibold text-stone-600 mb-0.5" style={{ width: scaleBarPx }}>
+                  <span>0</span>
+                  <span>{formatTickLabel(scaleBarCm)}</span>
+                </div>
+                <div className="flex h-1.5 rounded-xs overflow-hidden border border-stone-700/80" style={{ width: scaleBarPx }}>
+                  <div className="w-1/2 h-full bg-stone-800" />
+                  <div className="w-1/2 h-full bg-emerald-500/80" />
+                </div>
+              </div>
+
+              {/* Background Opacity & Calibration Control (when background image is active) */}
+              {hasBgImage && (
+                <>
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute top-7 left-8 z-20 flex items-center gap-2 bg-white/94 backdrop-blur-sm px-2.5 py-1 rounded-xl border border-stone-200/90 shadow-xs text-[11px] font-semibold text-stone-700 print:hidden"
+                  >
+                    <ImageIcon className="w-3 h-3 text-stone-500 shrink-0" />
+                    <span className="hidden sm:inline text-[10px] text-stone-500">Fond</span>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={1}
+                      step={0.05}
+                      value={bgOpacity}
+                      onChange={(e) => setBgOpacity(parseFloat(e.target.value))}
+                      onPointerUp={async () => {
+                        if (selectedTerrainId) {
+                          const updatedAttributes = { ...selectedTerrain.attributes, backgroundOpacity: bgOpacity };
+                          await fb.update("config", selectedTerrainId, { attributes: updatedAttributes });
+                        }
+                      }}
+                      className="w-16 accent-emerald-600 cursor-pointer"
+                      aria-label="Opacité de l'image de fond"
+                      title="Ajuster la transparence du fond de plan"
+                    />
+                    <span className="text-[10px] font-mono tabular-nums w-7 text-right">{Math.round(bgOpacity * 100)}%</span>
+                    <div className="h-3.5 w-px bg-stone-200" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsBgCalibrating((v) => {
+                          const next = !v;
+                          if (!next) {
+                            setIsBgDragMode(false);
+                            setIsBgWarpMode(false);
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                        isBgCalibrating
+                          ? 'bg-emerald-600 text-white shadow-2xs'
+                          : 'bg-stone-100 hover:bg-stone-200 text-stone-700'
+                      }`}
+                      title="Orienter, redimensionner et aligner la photo sur les limites du terrain"
+                    >
+                      <RotateCw className="w-3 h-3" />
+                      <span>Caler</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleBgVisible}
+                      className="p-1 rounded-lg text-stone-500 hover:text-stone-800 hover:bg-stone-100 transition-colors cursor-pointer"
+                      title="Masquer temporairement la photo (sans la supprimer)"
+                    >
+                      <EyeOff className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  {isBgCalibrating && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute top-16 left-8 z-30 w-72 max-w-[calc(100vw-48px)] bg-white/97 backdrop-blur-md rounded-2xl shadow-xl border border-stone-200 p-3.5 text-xs text-stone-700 space-y-3 print:hidden max-h-[65vh] overflow-y-auto"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold text-stone-800">
+                          <RotateCw className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Caler la photo de fond</span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const resetWarp = DEFAULT_BG_WARP.map((p) => ({ ...p }));
+                              setBgRotation(0);
+                              setBgScale(1);
+                              setBgOffsetX(0);
+                              setBgOffsetY(0);
+                              setBgWarp(resetWarp);
+                              persistBgCalibration({ rotation: 0, scale: 1, offsetX: 0, offsetY: 0, warp: resetWarp });
+                            }}
+                            className="px-1.5 py-0.5 rounded-md hover:bg-stone-100 text-[10.5px] font-medium text-stone-500 cursor-pointer"
+                            title="Réinitialiser rotation, échelle, position et perspective"
+                          >
+                            Réinit.
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsBgCalibrating(false);
+                              setIsBgDragMode(false);
+                              setIsBgWarpMode(false);
+                            }}
+                            className="p-1 rounded-lg hover:bg-stone-100 text-stone-400 hover:text-stone-600 cursor-pointer"
+                            title="Fermer (la photo sera découpée aux limites du terrain)"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsBgDragMode((v) => {
+                              const next = !v;
+                              if (next) setIsBgWarpMode(false);
+                              return next;
+                            });
+                          }}
+                          className={`w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer ${
+                            isBgDragMode
+                              ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                              : 'bg-emerald-50/70 border-emerald-200 text-emerald-800 hover:bg-emerald-100/70'
+                          }`}
+                        >
+                          <Hand className="w-3.5 h-3.5" />
+                          <span>
+                            {isBgDragMode
+                              ? 'Glisser sur le plan actif (cliquez pour quitter)'
+                              : 'Glisser la photo directement sur le plan'}
+                          </span>
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsBgWarpMode((v) => {
+                                const next = !v;
+                                if (next) setIsBgDragMode(false);
+                                return next;
+                              });
+                            }}
+                            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer ${
+                              isBgWarpMode
+                                ? 'bg-amber-600 border-amber-600 text-white shadow-xs'
+                                : 'bg-amber-50/80 border-amber-200 text-amber-900 hover:bg-amber-100/80'
+                            }`}
+                            title="Déformer indépendamment chacun des 4 coins (rattraper la perspective / bâtiments)"
+                          >
+                            <Crosshair className="w-3.5 h-3.5" />
+                            <span>
+                              {isBgWarpMode ? '4 coins actifs (glissez sur le plan)' : 'Ajuster 4 coins (perspective)'}
+                            </span>
+                          </button>
+                          {bgWarp.some((p) => Math.abs(p.dx) > 1e-4 || Math.abs(p.dy) > 1e-4) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const resetWarp = DEFAULT_BG_WARP.map((p) => ({ ...p }));
+                                setBgWarp(resetWarp);
+                                persistBgCalibration({ warp: resetWarp });
+                              }}
+                              className="px-2 py-1.5 rounded-xl border border-stone-200 bg-stone-50 hover:bg-stone-100 text-[10.5px] font-semibold text-stone-600 cursor-pointer shrink-0"
+                              title="Remettre les 4 coins à plat"
+                            >
+                              À plat
+                            </button>
+                          )}
+                        </div>
+                        <label className="flex items-center justify-between gap-2 px-1 text-[11px] text-stone-600 cursor-pointer select-none">
+                          <span>Voir hors limites pendant le calage</span>
+                          <input
+                            type="checkbox"
+                            checked={showBgOutsideBounds}
+                            onChange={(e) => setShowBgOutsideBounds(e.target.checked)}
+                            className="accent-emerald-600 cursor-pointer"
+                          />
+                        </label>
+                      </div>
+
+                      {/* Rotation */}
+                      <div className="space-y-1 pt-2 border-t border-stone-100">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-stone-700">Rotation</span>
+                          <div className="flex items-center border border-stone-200 rounded-lg px-1.5 py-0.5 bg-stone-50">
+                            <input
+                              type="number"
+                              min={-180}
+                              max={180}
+                              step={0.5}
+                              value={bgRotation}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                if (!Number.isNaN(val)) {
+                                  const clamped = Math.max(-180, Math.min(180, val));
+                                  setBgRotation(clamped);
+                                }
+                              }}
+                              onBlur={() => persistBgCalibration()}
+                              className="w-11 text-right bg-transparent outline-none font-mono font-semibold text-stone-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                            />
+                            <span className="text-stone-400 ml-0.5">°</span>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={0.5}
+                          value={bgRotation}
+                          onChange={(e) => setBgRotation(parseFloat(e.target.value))}
+                          onPointerUp={() => persistBgCalibration()}
+                          className="w-full accent-emerald-600 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-4 gap-1">
+                          {[-90, -1, 1, 90].map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              onClick={() => {
+                                const next = Math.max(-180, Math.min(180, Math.round((bgRotation + delta) * 10) / 10));
+                                setBgRotation(next);
+                                persistBgCalibration({ rotation: next });
+                              }}
+                              className="px-1.5 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-[10.5px] font-semibold text-stone-600 cursor-pointer"
+                            >
+                              {delta > 0 ? `+${delta}°` : `${delta}°`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Scale */}
+                      <div className="space-y-1 pt-2 border-t border-stone-100">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-stone-700">Échelle / Zoom photo</span>
+                          <div className="flex items-center border border-stone-200 rounded-lg px-1.5 py-0.5 bg-stone-50">
+                            <input
+                              type="number"
+                              min={20}
+                              max={1000}
+                              step={1}
+                              value={Math.round(bgScale * 100)}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                if (!Number.isNaN(val)) {
+                                  const next = Math.max(0.2, Math.min(10, val / 100));
+                                  setBgScale(next);
+                                }
+                              }}
+                              onBlur={() => persistBgCalibration()}
+                              className="w-11 text-right bg-transparent outline-none font-mono font-semibold text-stone-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                            />
+                            <span className="text-stone-400 ml-0.5">%</span>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={20}
+                          max={600}
+                          step={1}
+                          value={Math.min(600, Math.max(20, Math.round(bgScale * 100)))}
+                          onChange={(e) => setBgScale(parseFloat(e.target.value) / 100)}
+                          onPointerUp={() => persistBgCalibration()}
+                          className="w-full accent-emerald-600 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-3 gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = Math.max(0.2, Math.round((bgScale - 0.05) * 100) / 100);
+                              setBgScale(next);
+                              persistBgCalibration({ scale: next });
+                            }}
+                            className="px-1.5 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-[10.5px] font-semibold text-stone-600 cursor-pointer"
+                          >
+                            -5%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBgScale(1);
+                              persistBgCalibration({ scale: 1 });
+                            }}
+                            className="px-1.5 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-[10.5px] font-medium text-stone-600 cursor-pointer"
+                          >
+                            100%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = Math.min(10, Math.round((bgScale + 0.05) * 100) / 100);
+                              setBgScale(next);
+                              persistBgCalibration({ scale: next });
+                            }}
+                            className="px-1.5 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-[10.5px] font-semibold text-stone-600 cursor-pointer"
+                          >
+                            +5%
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Position X/Y */}
+                      <div className="space-y-1.5 pt-2 border-t border-stone-100">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-stone-700">
+                          <span>Décalage fin (X / Y)</span>
+                          <span className="font-mono text-[10px] text-stone-500">
+                            {bgOffsetX.toFixed(1)}% · {bgOffsetY.toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {[
+                            { label: '←', dx: -0.5, dy: 0 },
+                            { label: '→', dx: 0.5, dy: 0 },
+                            { label: '↑', dx: 0, dy: -0.5 },
+                            { label: '↓', dx: 0, dy: 0.5 },
+                          ].map((btn) => (
+                            <button
+                              key={btn.label}
+                              type="button"
+                              onClick={() => {
+                                const nextX = Math.round((bgOffsetX + btn.dx) * 10) / 10;
+                                const nextY = Math.round((bgOffsetY + btn.dy) * 10) / 10;
+                                setBgOffsetX(nextX);
+                                setBgOffsetY(nextY);
+                                persistBgCalibration({ offsetX: nextX, offsetY: nextY });
+                              }}
+                              className="px-2 py-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 text-xs font-bold text-stone-700 cursor-pointer"
+                            >
+                              {btn.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <p className="text-[10px] leading-snug text-stone-500 bg-stone-50 rounded-lg px-2 py-1.5 border border-stone-100">
+                        Alignez les haies, la maison et le décroché sur le contour vert, puis fermez pour découper proprement aux limites du terrain.
+                      </p>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Collapsible Mini-Legend & Quick Species Highlight Filter */}
+              {placedTrees.length > 0 && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-3 right-3 z-20 print:hidden flex flex-col items-end"
+                >
+                  {!isMiniLegendOpen ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMiniLegendOpen(true);
+                        try { localStorage.setItem('orchard_mini_legend_open', 'true'); } catch {}
+                      }}
+                      className={`flex items-center gap-1.5 bg-white/94 backdrop-blur-sm px-2.5 py-1.5 rounded-xl border shadow-sm text-[11px] font-semibold transition-all cursor-pointer hover:bg-white ${
+                        legendHighlightFilter
+                          ? 'border-emerald-400 text-emerald-800 ring-2 ring-emerald-200'
+                          : 'border-stone-200/90 text-stone-700'
+                      }`}
+                      title="Afficher la mini-légende et les filtres par espèce"
+                    >
+                      <Layers className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Légende ({legendSpeciesSummary.length})</span>
+                      {legendHighlightFilter && (
+                        <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      )}
+                      {overlappingPlacedTreeIds.size > 0 && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-red-500"
+                          title={`${overlappingPlacedTreeIds.size} arbre(s) en chevauchement d'envergure`}
+                        />
+                      )}
+                      <ChevronUp className="w-3.5 h-3.5 text-stone-400" />
+                    </button>
+                  ) : (
+                    <div className="w-[222px] max-w-[calc(100vw-48px)] bg-white/95 backdrop-blur-md rounded-2xl border border-stone-200/95 shadow-lg overflow-hidden text-xs text-stone-700">
+                      <div className="flex items-center justify-between gap-1.5 px-2.5 py-2 border-b border-stone-100 bg-stone-50/80">
+                        <div className="flex items-center gap-1.5 font-bold text-[11px] text-stone-800 min-w-0">
+                          <Layers className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span className="truncate">Légende du plan</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {legendHighlightFilter && (
+                            <button
+                              type="button"
+                              onClick={() => setLegendHighlightFilter(null)}
+                              className="px-1.5 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[10px] font-semibold cursor-pointer"
+                              title="Afficher tous les arbres sans filtre"
+                            >
+                              Tout
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsMiniLegendOpen(false);
+                              try { localStorage.setItem('orchard_mini_legend_open', 'false'); } catch {}
+                            }}
+                            className="p-0.5 rounded-lg hover:bg-stone-200/70 text-stone-400 hover:text-stone-700 cursor-pointer"
+                            title="Replier la mini-légende"
+                          >
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="max-h-[168px] overflow-y-auto px-1.5 py-1.5 space-y-0.5">
+                        {legendSpeciesSummary.map((item) => {
+                          const isActive =
+                            legendHighlightFilter?.kind === 'species' &&
+                            legendHighlightFilter.species.toLowerCase() === item.species.toLowerCase();
+                          const isOtherFiltered = Boolean(legendHighlightFilter) && !isActive;
+                          const SpeciesIcon = ICON_MAP[item.icon] || Trees;
+                          return (
+                            <button
+                              key={item.species}
+                              type="button"
+                              onClick={() =>
+                                setLegendHighlightFilter((prev) =>
+                                  prev?.kind === 'species' &&
+                                  prev.species.toLowerCase() === item.species.toLowerCase()
+                                    ? null
+                                    : { kind: 'species', species: item.species }
+                                )
+                              }
+                              className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg text-left transition-all cursor-pointer ${
+                                isActive
+                                  ? 'bg-emerald-50 text-emerald-900 ring-1 ring-emerald-300 font-semibold'
+                                  : isOtherFiltered
+                                    ? 'opacity-55 hover:opacity-100 hover:bg-stone-50 text-stone-600'
+                                    : 'hover:bg-stone-50 text-stone-700'
+                              }`}
+                              title={
+                                isActive
+                                  ? 'Cliquer pour réafficher tous les arbres'
+                                  : `Mettre en avant : ${item.species}`
+                              }
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 border border-white shadow-2xs"
+                                  style={{ backgroundColor: item.color }}
+                                >
+                                  {isEmoji(item.icon) ? (
+                                    <span className="text-[9px] leading-none">{item.icon}</span>
+                                  ) : (
+                                    <SpeciesIcon className="w-2.5 h-2.5 text-white" />
+                                  )}
+                                </span>
+                                <span className="text-[11px] truncate">{item.species}</span>
+                              </span>
+                              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-md bg-stone-100 text-stone-600 shrink-0">
+                                {item.count}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="border-t border-stone-100 bg-stone-50/75 px-1.5 py-1.5 space-y-1">
+                        <button
+                          type="button"
+                          disabled={overlappingPlacedTreeIds.size === 0}
+                          onClick={() =>
+                            setLegendHighlightFilter((prev) =>
+                              prev?.kind === 'overlap' ? null : { kind: 'overlap' }
+                            )
+                          }
+                          className={`w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[10.5px] transition-all ${
+                            overlappingPlacedTreeIds.size === 0
+                              ? 'text-stone-400 cursor-default'
+                              : legendHighlightFilter?.kind === 'overlap'
+                                ? 'bg-red-50 text-red-800 ring-1 ring-red-300 font-semibold cursor-pointer'
+                                : 'text-red-700 hover:bg-red-50/70 font-medium cursor-pointer'
+                          }`}
+                          title={
+                            overlappingPlacedTreeIds.size > 0
+                              ? "Mettre en avant les arbres dont les couronnes d'envergure se chevauchent"
+                              : "Aucun chevauchement d'envergure détecté"
+                          }
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span className="w-3 h-3 rounded-full border border-dashed border-red-500 bg-red-500/20 shrink-0" />
+                            <span className="truncate">Chevauchement</span>
+                          </span>
+                          <span className="font-mono font-semibold shrink-0">
+                            {overlappingPlacedTreeIds.size}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={lockedPlacedCount === 0}
+                          onClick={() =>
+                            setLegendHighlightFilter((prev) =>
+                              prev?.kind === 'locked' ? null : { kind: 'locked' }
+                            )
+                          }
+                          className={`w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[10.5px] transition-all ${
+                            lockedPlacedCount === 0
+                              ? 'text-stone-400 cursor-default'
+                              : legendHighlightFilter?.kind === 'locked'
+                                ? 'bg-amber-50 text-amber-900 ring-1 ring-amber-300 font-semibold cursor-pointer'
+                                : 'text-amber-800 hover:bg-amber-50/70 font-medium cursor-pointer'
+                          }`}
+                          title={
+                            lockedPlacedCount > 0
+                              ? 'Mettre en avant les arbres verrouillés'
+                              : 'Aucun arbre verrouillé'
+                          }
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span className="w-3.5 h-3.5 rounded-full bg-amber-500 text-white flex items-center justify-center shrink-0">
+                              <Lock className="w-2 h-2" />
+                            </span>
+                            <span className="truncate">Arbre verrouillé</span>
+                          </span>
+                          <span className="font-mono font-semibold shrink-0">
+                            {lockedPlacedCount}
+                          </span>
+                        </button>
+
+                        {unlinkedTreesInTerrain.length > 0 && (
+                          <div className="flex items-center justify-between gap-1.5 px-2 py-0.5 text-[10.5px] text-amber-700">
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+                              <span className="truncate">Hors catalogue</span>
+                            </span>
+                            <span className="font-mono font-semibold shrink-0">
+                              {unlinkedTreesInTerrain.length}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
             <div
               ref={planScrollRef}
-              className="flex-1 overflow-auto max-h-[75vh] min-h-[420px] bg-stone-100 rounded-xl border border-stone-200 relative print:max-h-none"
+              onMouseDownCapture={(e) => {
+                if (e.button === 1 || (e.button === 0 && isHandActive)) {
+                  const el = planScrollRef.current;
+                  if (!el) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setHoveredPlanItem(null);
+                  panStartRef.current = {
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                    scrollLeft: el.scrollLeft,
+                    scrollTop: el.scrollTop,
+                    moved: false,
+                  };
+                  setIsPanning(true);
+                  return;
+                }
+                if (e.button === 0 && isBgCalibrating && isBgDragMode) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setHoveredPlanItem(null);
+                  bgDragStartRef.current = {
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                    offsetX: bgOffsetX,
+                    offsetY: bgOffsetY,
+                    latestX: bgOffsetX,
+                    latestY: bgOffsetY,
+                    moved: false,
+                  };
+                  setIsDraggingBg(true);
+                }
+              }}
+              onClickCapture={(e) => {
+                if (wasPanningRef.current || wasDraggingBgRef.current) {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  wasPanningRef.current = false;
+                  wasDraggingBgRef.current = false;
+                }
+              }}
+              onAuxClick={(e) => {
+                if (e.button === 1) e.preventDefault();
+              }}
+              className="flex-1 overflow-auto max-h-[75vh] min-h-[420px] relative print:max-h-none print:overflow-visible"
             >
-              {/* Compass */}
-              <div className="absolute top-4 right-4 z-10 flex flex-col items-center bg-white/80 backdrop-blur-sm p-2 rounded-full shadow-sm border border-stone-200 pointer-events-none select-none">
-                <div className="text-[10px] font-bold text-red-600 mb-1">N</div>
-                <div className="w-0.5 h-8 bg-gradient-to-b from-red-500 to-stone-300 rounded-full"></div>
-                <div className="text-[10px] font-bold text-stone-400 mt-1">S</div>
-              </div>
+              <div className="grid grid-cols-[24px_max-content] grid-rows-[20px_max-content] min-w-max print:block">
+                {/* Corner */}
+                <div className="w-6 h-5 sticky top-0 left-0 z-30 bg-stone-200/95 border-r border-b border-stone-300/80 flex items-center justify-center text-[9px] font-mono font-semibold text-stone-500 select-none print:hidden">
+                  m
+                </div>
+
+                {/* Sticky Top Ruler */}
+                <div
+                  className="sticky top-0 z-20 h-5 bg-stone-50/95 backdrop-blur-xs border-b border-stone-300/80 select-none pointer-events-none print:hidden"
+                  style={{ width: canvasW }}
+                >
+                  <svg width={canvasW} height={20} className="block overflow-visible">
+                    {xTicks.map((cm) => {
+                      const xPx = cm * zoom;
+                      const halfX = (cm + rulerStepCm / 2) * zoom;
+                      return (
+                        <g key={`rx-${cm}`}>
+                          <line x1={xPx} y1={12} x2={xPx} y2={20} stroke="#78716c" strokeWidth={1} />
+                          {cm + rulerStepCm / 2 <= terrainWidthCm && (
+                            <line x1={halfX} y1={16} x2={halfX} y2={20} stroke="#a8a29e" strokeWidth={1} />
+                          )}
+                          {cm > 0 && cm * zoom < canvasW - 18 && (
+                            <text
+                              x={xPx + 3}
+                              y={11}
+                              fontSize="9"
+                              fontFamily="ui-monospace, SFMono-Regular, monospace"
+                              fill="#57534e"
+                            >
+                              {formatTickLabel(cm)}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+
+                {/* Sticky Left Ruler */}
+                <div
+                  className="sticky left-0 z-20 w-6 bg-stone-50/95 backdrop-blur-xs border-r border-stone-300/80 select-none pointer-events-none print:hidden"
+                  style={{ height: canvasH }}
+                >
+                  <svg width={24} height={canvasH} className="block overflow-visible">
+                    {yTicks.map((cm) => {
+                      const yPx = cm * zoom;
+                      const halfY = (cm + rulerStepCm / 2) * zoom;
+                      return (
+                        <g key={`ry-${cm}`}>
+                          <line x1={16} y1={yPx} x2={24} y2={yPx} stroke="#78716c" strokeWidth={1} />
+                          {cm + rulerStepCm / 2 <= terrainHeightCm && (
+                            <line x1={20} y1={halfY} x2={24} y2={halfY} stroke="#a8a29e" strokeWidth={1} />
+                          )}
+                          {cm > 0 && cm * zoom < canvasH - 14 && (
+                            <text
+                              x={13}
+                              y={yPx + 3}
+                              textAnchor="end"
+                              fontSize="8.5"
+                              fontFamily="ui-monospace, SFMono-Regular, monospace"
+                              fill="#57534e"
+                            >
+                              {cm >= 100 ? `${cm / 100}` : cm}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
 
               <div 
                 ref={containerRef}
@@ -3428,54 +5477,177 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 onMouseMove={handleMouseMove}
                 onMouseUp={handleMouseUp}
                 onMouseLeave={handleMouseLeave}
-                className="relative cursor-crosshair"
+                className={`relative ${
+                  isPanning
+                    ? 'cursor-grabbing select-none'
+                    : isHandActive
+                      ? 'cursor-grab'
+                      : isBgCalibrating && isBgDragMode
+                        ? 'cursor-move select-none'
+                        : isMeasuring ||
+                            toolMode === 'add' ||
+                            isAddingStructure ||
+                            isMovingTree ||
+                            isCopyingTree ||
+                            Boolean(redrawingStructureId)
+                          ? 'cursor-crosshair'
+                          : 'cursor-default'
+                }`}
                 style={{ 
-                  width: (() => {
-                    if (selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes.points)) {
-                      const maxX = Math.max(...selectedTerrain.attributes.points.map((p: any) => p.x), 0);
-                      return (maxX || 1000) * zoom;
-                    }
-                    return (selectedTerrain?.attributes?.width || 1000) * zoom;
-                  })(), 
-                  height: (() => {
-                    if (selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes.points)) {
-                      const maxY = Math.max(...selectedTerrain.attributes.points.map((p: any) => p.y), 0);
-                      return (maxY || 1000) * zoom;
-                    }
-                    return (selectedTerrain?.attributes?.height || 1000) * zoom;
-                  })()
+                  width: canvasW, 
+                  height: canvasH
                 }}
               >
-                {/* Terrain surface & grid (clipPath isolated here so labels/callouts are never clipped) */}
+                {/* Terrain surface, background image & architectural double grid (clipPath isolated here so labels/callouts are never clipped) */}
                 <div
-                  className="absolute inset-0 pointer-events-none"
+                  className={`absolute inset-0 pointer-events-none ${
+                    isBgCalibrating && showBgOutsideBounds ? 'overflow-visible print:overflow-hidden' : 'overflow-hidden'
+                  }`}
                   style={{
-                    backgroundSize: [
-                      showGrid ? `${(selectedTerrain?.attributes?.scale || 100) * zoom}px ${(selectedTerrain?.attributes?.scale || 100) * zoom}px` : null,
-                      showGrid ? `${(selectedTerrain?.attributes?.scale || 100) * zoom}px ${(selectedTerrain?.attributes?.scale || 100) * zoom}px` : null,
-                      selectedTerrain?.attributes?.backgroundImage ? 'contain' : null
-                    ].filter(Boolean).join(', '),
-                    backgroundPosition: [
-                      showGrid ? '0 0' : null,
-                      showGrid ? '0 0' : null,
-                      selectedTerrain?.attributes?.backgroundImage ? 'center' : null
-                    ].filter(Boolean).join(', '),
-                    backgroundRepeat: [
-                      showGrid ? 'repeat' : null,
-                      showGrid ? 'repeat' : null,
-                      selectedTerrain?.attributes?.backgroundImage ? 'no-repeat' : null
-                    ].filter(Boolean).join(', '),
-                    backgroundImage: [
-                      showGrid ? `linear-gradient(to right, rgba(0,0,0,0.2) 1px, transparent 1px)` : null,
-                      showGrid ? `linear-gradient(to bottom, rgba(0,0,0,0.2) 1px, transparent 1px)` : null,
-                      selectedTerrain?.attributes?.backgroundImage ? `url(${selectedTerrain.attributes.backgroundImage})` : null
-                    ].filter(Boolean).join(', '),
-                    backgroundColor: '#f5f5f4',
-                    clipPath: selectedTerrain?.attributes?.shape === 'polygon' && Array.isArray(selectedTerrain.attributes?.points) && selectedTerrain.attributes.points.length >= 3
-                      ? `polygon(${selectedTerrain.attributes.points.map((p: any) => `${p.x * zoom}px ${p.y * zoom}px`).join(', ')})`
-                      : 'none'
+                    backgroundColor: hasBgImage ? '#f8fafc' : '#f3f7ef',
+                    backgroundImage: hasBgImage
+                      ? undefined
+                      : 'radial-gradient(circle at 25% 20%, rgba(167, 243, 208, 0.14), transparent 55%), radial-gradient(circle at 80% 75%, rgba(217, 249, 157, 0.16), transparent 50%)',
+                    clipPath:
+                      isPolygonTerrain && !(isBgCalibrating && showBgOutsideBounds)
+                        ? `polygon(${selectedTerrain.attributes.points.map((p: any) => `${p.x * zoom}px ${p.y * zoom}px`).join(', ')})`
+                        : 'none'
                   }}
-                />
+                >
+                  {hasBgImage && (() => {
+                    const warpMatrix = computeWarpMatrix3d(canvasW, canvasH, bgWarp);
+                    return (
+                      <div
+                        className="absolute inset-0 pointer-events-none"
+                        style={{
+                          transformOrigin: '0 0',
+                          transform: warpMatrix,
+                        }}
+                      >
+                        <img
+                          src={selectedTerrain.attributes.backgroundImage}
+                          alt="Fond de plan"
+                          draggable={false}
+                          className="absolute left-1/2 top-1/2 w-full h-full max-w-none object-contain pointer-events-none select-none transition-opacity duration-75"
+                          style={{
+                            opacity: bgOpacity,
+                            transformOrigin: 'center center',
+                            transform: `translate(calc(-50% + ${bgOffsetX}%), calc(-50% + ${bgOffsetY}%)) rotate(${bgRotation}deg) scale(${bgScale})`,
+                          }}
+                        />
+                      </div>
+                    );
+                  })()}
+                  {showMinorGrid && (
+                    <div
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        backgroundSize: `${minorGridCm * zoom}px ${minorGridCm * zoom}px`,
+                        backgroundImage: hasBgImage
+                          ? 'linear-gradient(to right, rgba(15, 23, 42, 0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 23, 42, 0.12) 1px, transparent 1px)'
+                          : 'linear-gradient(to right, rgba(22, 101, 52, 0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(22, 101, 52, 0.08) 1px, transparent 1px)',
+                      }}
+                    />
+                  )}
+                  {showMajorGrid && (
+                    <div
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        backgroundSize: `${majorGridCm * zoom}px ${majorGridCm * zoom}px`,
+                        backgroundImage: hasBgImage
+                          ? 'linear-gradient(to right, rgba(15, 23, 42, 0.26) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 23, 42, 0.26) 1px, transparent 1px)'
+                          : 'linear-gradient(to right, rgba(22, 101, 52, 0.2) 1px, transparent 1px), linear-gradient(to bottom, rgba(22, 101, 52, 0.2) 1px, transparent 1px)',
+                      }}
+                    />
+                  )}
+                </div>
+
+                {/* Crisp Perimeter Outline for rectangle or L-shape/polygon terrain */}
+                <svg
+                  width={canvasW}
+                  height={canvasH}
+                  className="absolute inset-0 pointer-events-none z-[1] overflow-visible"
+                >
+                  {isPolygonTerrain ? (
+                    <polygon
+                      points={selectedTerrain.attributes.points.map((p: any) => `${p.x * zoom},${p.y * zoom}`).join(' ')}
+                      fill="none"
+                      stroke={isBgCalibrating ? '#10b981' : hasBgImage ? '#475569' : '#4d7c59'}
+                      strokeWidth={isBgCalibrating ? 2.5 : 2}
+                      strokeLinejoin="round"
+                    />
+                  ) : (
+                    <rect
+                      x={0}
+                      y={0}
+                      width={canvasW}
+                      height={canvasH}
+                      fill="none"
+                      stroke={isBgCalibrating ? '#10b981' : hasBgImage ? '#475569' : '#4d7c59'}
+                      strokeWidth={isBgCalibrating ? 2.5 : 2}
+                    />
+                  )}
+                </svg>
+
+                {/* 4-Corner Perspective Warp Handles (when active in background calibration) */}
+                {hasBgImage && isBgCalibrating && isBgWarpMode && (
+                  <>
+                    <svg
+                      width={canvasW}
+                      height={canvasH}
+                      className="absolute inset-0 pointer-events-none z-35 overflow-visible print:hidden"
+                    >
+                      <polygon
+                        points={BG_WARP_ANCHORS.map((a, idx) => {
+                          const x = (a.u + (bgWarp[idx]?.dx || 0)) * canvasW;
+                          const y = (a.v + (bgWarp[idx]?.dy || 0)) * canvasH;
+                          return `${x},${y}`;
+                        }).join(' ')}
+                        fill="rgba(245, 158, 11, 0.06)"
+                        stroke="#d97706"
+                        strokeWidth={1.75}
+                        strokeDasharray="6 4"
+                      />
+                    </svg>
+                    {BG_WARP_ANCHORS.map((anchor, idx) => {
+                      const xPx = (anchor.u + (bgWarp[idx]?.dx || 0)) * canvasW;
+                      const yPx = (anchor.v + (bgWarp[idx]?.dy || 0)) * canvasH;
+                      const isActiveCorner = draggingBgWarpIdx === idx;
+                      return (
+                        <div
+                          key={anchor.short}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0 || isHandActive) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setHoveredPlanItem(null);
+                            bgWarpDragRef.current = {
+                              idx,
+                              clientX: e.clientX,
+                              clientY: e.clientY,
+                              startDx: bgWarp[idx]?.dx || 0,
+                              startDy: bgWarp[idx]?.dy || 0,
+                              latestWarp: bgWarp,
+                              moved: false,
+                            };
+                            setDraggingBgWarpIdx(idx);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          className={`absolute z-40 -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 px-2 py-1 rounded-full shadow-lg border-2 text-[10px] font-bold select-none cursor-grab active:cursor-grabbing transition-transform print:hidden ${
+                            isActiveCorner
+                              ? 'bg-amber-600 border-white text-white scale-110'
+                              : 'bg-white/95 border-amber-500 text-amber-900 hover:scale-105'
+                          }`}
+                          style={{ left: xPx, top: yPx }}
+                          title={`Coin ${anchor.label} — glisser pour déformer ce secteur de la photo sans déplacer les autres coins`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-amber-500 border border-white shrink-0" />
+                          <span>{anchor.short}</span>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
                 {/* Render structures */}
                 {structuresInCurrentTerrain.map(structure => {
                   return structure.positions.map((p, idx) => {
@@ -3499,6 +5671,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       <div
                         key={`${structure.id}-${idx}`}
                         onMouseDown={(e) => {
+                          if (e.button === 1 || isHandActive) return;
                           if (isAddingStructure || Boolean(redrawingStructureId)) return;
                           e.stopPropagation();
                           if (e.button !== 0) return; // Only left click
@@ -3517,10 +5690,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           });
                           setDragStartMousePos({ x: mouseX, y: mouseY });
                           setDraggingStructureId(structure.id);
+                          setHoveredPlanItem(null);
                           setIsActuallyDragging(false);
                         }}
+                        onMouseEnter={() => {
+                          if (!draggingStructureId && !draggingTreeId && !isPanning) {
+                            setHoveredPlanItem({ kind: 'structure', structureId: structure.id, posIndex: idx });
+                          }
+                        }}
+                        onMouseLeave={() => {
+                          setHoveredPlanItem((prev) =>
+                            prev?.kind === 'structure' && prev.structureId === structure.id && prev.posIndex === idx
+                              ? null
+                              : prev
+                          );
+                        }}
                         onClick={(e) => handleStructureClick(e, structure.id)}
-                        className={`absolute flex items-center justify-center cursor-move hover:z-10 group ${isDragging ? 'z-30 opacity-70' : ''}`}
+                        className={`absolute flex items-center justify-center ${
+                          isPanning
+                            ? 'cursor-grabbing'
+                            : isHandActive
+                              ? 'cursor-grab'
+                              : isPlanLocked
+                                ? 'cursor-pointer'
+                                : 'cursor-move'
+                        } hover:z-10 group ${isDragging ? 'z-30 opacity-70' : ''}`}
                         style={{
                           left,
                           top,
@@ -3529,7 +5723,6 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           transform: rotation ? `rotate(${rotation}deg)` : undefined,
                           transformOrigin: 'center center',
                         }}
-                        title={`${structure.name}\n${structure.width}x${structure.height}cm${rotation ? ` · ${rotation}°` : ''}\nGlissez pour déplacer, Cliquez pour modifier`}
                       >
                         {isLandmark ? (
                           Icon ? (
@@ -3537,32 +5730,43 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           ) : (
                             <span className="text-xs font-medium text-stone-700 px-1 text-center leading-tight">{structure.name}</span>
                           )
-                        ) : (
-                          <div
-                            className={`relative flex items-center justify-center shadow-sm transition-shadow group-hover:ring-2 group-hover:ring-emerald-400 ${isDragging ? 'ring-2 ring-emerald-500' : ''}`}
-                            style={{
-                              width,
-                              height: visualHeight,
-                              backgroundColor: `${structure.color || '#78716c'}85`,
-                              border: `${isThin ? 1.5 : 2}px solid ${structure.color || '#78716c'}`,
-                              borderRadius: isThin ? '4px' : '8px',
-                            }}
-                          >
-                            {isThin ? (
-                              structure.name && (
-                                <span
-                                  className="absolute -top-5 left-1/2 -translate-x-1/2 bg-stone-800/85 text-white text-[10px] font-medium px-1.5 py-0.5 rounded shadow-sm whitespace-nowrap pointer-events-none"
-                                >
-                                  {structure.name}
-                                </span>
-                              )
-                            ) : (
-                              <span className="text-xs font-medium text-white drop-shadow-md px-1 text-center leading-tight">
-                                {structure.name}
-                              </span>
-                            )}
-                          </div>
-                        )}
+                        ) : (() => {
+                          const visualMeta = getStructureVisualMeta(structure, isThin);
+                          return (
+                            <div
+                              className={`relative flex items-center justify-center transition-shadow group-hover:ring-2 group-hover:ring-emerald-400 ${isDragging ? 'ring-2 ring-emerald-500' : ''}`}
+                              style={{
+                                width,
+                                height: visualHeight,
+                                ...visualMeta.style,
+                                border: `${isThin ? 1.5 : 2}px ${visualMeta.borderStyle} ${visualMeta.borderColor}`,
+                                borderRadius: visualMeta.borderRadius,
+                              }}
+                            >
+                              {isThin ? (
+                                structure.name && (
+                                  <span
+                                    className="absolute -top-5 left-1/2 -translate-x-1/2 bg-stone-800/85 text-white text-[10px] font-medium px-1.5 py-0.5 rounded shadow-sm whitespace-nowrap pointer-events-none"
+                                  >
+                                    {structure.name}
+                                  </span>
+                                )
+                              ) : (
+                                structure.name && (
+                                  <span
+                                    className={`text-[11px] font-semibold px-1.5 py-0.5 rounded shadow-xs text-center leading-tight max-w-full truncate ${
+                                      visualMeta.kind === 'water' || visualMeta.kind === 'path'
+                                        ? 'text-stone-900 bg-white/75 backdrop-blur-[1px] border border-white/80'
+                                        : 'text-white bg-stone-900/40 backdrop-blur-[1px]'
+                                    }`}
+                                  >
+                                    {structure.name}
+                                  </span>
+                                )
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {showCoordinates && !showPollinationLayer && (
                           <div
@@ -3600,7 +5804,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           placedTrees,
                           structuresInCurrentTerrain,
                           encyclopedia,
-                          activeMeta.excludeId
+                          activeMeta.excludeId,
+                          config
                         )
                       : null;
 
@@ -3608,7 +5813,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <>
                       {placedTrees.map(tree => {
                         const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree.species || '').toLowerCase().trim());
-                        const spacing = tree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
+                        const spacing = resolveTreeSpacingCm(tree, encyclopedia, config, placedTrees);
                         const radius = (spacing / 2) * zoom;
                         const customColor = encEntry?.color || '#059669';
                         const IconComponent = ICON_MAP[encEntry?.icon || ''] || Trees;
@@ -3626,6 +5831,23 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           Boolean(selectedTreeDetails) &&
                           !isSelected &&
                           !partnerInfo;
+                        const isLegendMatch = !legendHighlightFilter
+                          ? true
+                          : legendHighlightFilter.kind === 'species'
+                            ? (tree.species || '').toLowerCase().trim() ===
+                              legendHighlightFilter.species.toLowerCase().trim()
+                            : legendHighlightFilter.kind === 'overlap'
+                              ? overlappingPlacedTreeIds.has(tree.id)
+                              : Boolean(tree.isLocked);
+                        const isLegendDimmed = Boolean(legendHighlightFilter) && !isLegendMatch;
+                        const isLegendHighlighted = Boolean(legendHighlightFilter) && isLegendMatch;
+                        const legendHighlightRing = isLegendHighlighted && !isSelected
+                          ? legendHighlightFilter?.kind === 'overlap'
+                            ? 'ring-2 ring-red-500 ring-offset-1 z-10'
+                            : legendHighlightFilter?.kind === 'locked'
+                              ? 'ring-2 ring-amber-500 ring-offset-1 z-10'
+                              : 'ring-2 ring-emerald-400 ring-offset-1 z-10'
+                          : '';
                         const partnerRingClass =
                           partnerInfo && partnerInfo.direction !== 'incompatible'
                             ? partnerInfo.direction === 'incoming'
@@ -3635,31 +5857,132 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 : 'ring-2 ring-emerald-500 ring-offset-1 z-10'
                             : '';
                         
+                        const canopyPx = spacing * zoom;
+                        const isMicroZoom = canopyPx < 18;
+                        const badgeSize = isMicroZoom
+                          ? Math.max(6, Math.round(canopyPx * 0.36))
+                          : Math.max(10, Math.min(28, Math.round(canopyPx * 0.28)));
+                        const iconPx = Math.max(7, Math.round(badgeSize * 0.56));
+                        const speciesTrimmed = (tree.species || '').trim();
+                        const varietyTrimmed = (tree.variety || '').trim();
+                        const hasSpeciesPrefix =
+                          Boolean(speciesTrimmed && varietyTrimmed) &&
+                          varietyTrimmed.toLowerCase().startsWith(speciesTrimmed.toLowerCase());
+                        const displayTreeLabel =
+                          speciesTrimmed && varietyTrimmed
+                            ? hasSpeciesPrefix
+                              ? varietyTrimmed
+                              : `${speciesTrimmed} · ${varietyTrimmed}`
+                            : speciesTrimmed || varietyTrimmed || '';
+                        const shouldShowName =
+                          showTreeNames &&
+                          !showPollinationLayer &&
+                          !isPollinationDimmed &&
+                          !isLegendDimmed &&
+                          Boolean(displayTreeLabel) &&
+                          (canopyPx >= 15 || isSelected || isLegendHighlighted);
+
                         return (
                           <div
                             key={tree.id}
-                            onMouseDown={(e) => handleTreeMouseDown(e, tree.id)}
+                            onMouseDown={(e) => {
+                              setHoveredPlanItem(null);
+                              handleTreeMouseDown(e, tree.id);
+                            }}
+                            onMouseEnter={() => {
+                              if (!draggingTreeId && !draggingStructureId && !isPanning) {
+                                setHoveredPlanItem({ kind: 'tree', treeId: tree.id });
+                              }
+                            }}
+                            onMouseLeave={() => {
+                              setHoveredPlanItem((prev) =>
+                                prev?.kind === 'tree' && prev.treeId === tree.id ? null : prev
+                              );
+                            }}
                             onClick={(e) => handleTreeClick(e, tree.id)}
-                            className={`absolute rounded-full flex items-center justify-center shadow-md cursor-pointer hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-all group ${isSelected ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-110' : partnerRingClass} ${isOverlappingWithGhost ? 'ring-2 ring-red-500 ring-offset-1 z-20 animate-pulse' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              if (isMeasuring || isHandActive || wasPanningRef.current) return;
+                              setSurveyTarget(null);
+                              setSelectedTreeId(tree.id);
+                              setIsAddingTree(false);
+                              setIsEditingTree(false);
+                              centerOnTree(tree);
+                            }}
+                            className={`absolute rounded-full flex items-center justify-center ${
+                              isPanning ? 'cursor-grabbing' : isHandActive ? 'cursor-grab' : 'cursor-pointer'
+                            } hover:ring-2 hover:ring-emerald-400 hover:z-10 transition-all group ${
+                              isSelected
+                                ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-105'
+                                : partnerRingClass || legendHighlightRing
+                            } ${isOverlappingWithGhost ? 'ring-2 ring-red-500 ring-offset-1 z-20 animate-pulse' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
                             style={{
                               left,
                               top,
-                              width: spacing * zoom,
-                              height: spacing * zoom,
-                              opacity: isPollinationDimmed ? 0.38 : 1,
-                              backgroundColor: isOverlappingWithGhost ? 'rgba(239, 68, 68, 0.22)' : `${customColor}30`,
+                              width: canopyPx,
+                              height: canopyPx,
+                              opacity: isLegendDimmed ? 0.22 : isPollinationDimmed ? 0.38 : 1,
+                              filter: isLegendDimmed ? 'grayscale(55%)' : undefined,
+                              background: isOverlappingWithGhost
+                                ? 'rgba(239, 68, 68, 0.22)'
+                                : `radial-gradient(circle at 34% 30%, rgba(255,255,255,0.34) 0%, ${customColor}44 28%, ${customColor}28 64%, ${customColor}12 88%, ${customColor}08 100%)`,
                               border: isOverlappingWithGhost
                                 ? '2px dashed #ef4444'
                                 : isLegacyTree
                                 ? '2px dashed #d97706'
-                                : `2px solid ${customColor}`,
-                              boxShadow: isSelected ? `0 0 15px ${customColor}60` : 'none'
+                                : `${canopyPx < 24 ? 1.25 : 1.75}px solid ${customColor}`,
+                              boxShadow: isSelected
+                                ? `0 0 18px ${customColor}66, 0 4px 10px rgba(0,0,0,0.14)`
+                                : '0 4px 10px rgba(28, 25, 23, 0.11), inset 0 1px 6px rgba(255,255,255,0.36)'
                             }}
-                            title={`${tree.species} - ${tree.variety || 'Sans variété'}\nStatut: ${isLegacyTree ? `Ancienne fiche (${linkInfo.reason})` : 'Lié au Catalogue des Plantes'}\nEspacement: ${spacing}cm\nPosition: ${tree.positionX}cm, ${tree.positionY}cm\n${tree.isLocked ? 'Verrouillé' : 'Cliquez pour sélectionner'}`}
                           >
-                            {showCoordinates && !showPollinationLayer && (
-                              <div className="absolute -bottom-5 left-1/2 -translate-x-1/2 bg-emerald-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-sm whitespace-nowrap pointer-events-none z-20 font-mono border border-emerald-600">
-                                {Math.round(tree.positionX)}, {Math.round(tree.positionY)}
+                            {/* Subtle inner foliage crown ring at comfortable zoom */}
+                            {canopyPx >= 44 && !isOverlappingWithGhost && (
+                              <div
+                                className="absolute rounded-full pointer-events-none"
+                                style={{
+                                  inset: '16%',
+                                  border: `1px dashed ${customColor}42`,
+                                }}
+                              />
+                            )}
+                            {/* Hairline trunk center crosshair when zoomed in or selected */}
+                            {(canopyPx >= 34 || isSelected) && (
+                              <div
+                                className="absolute pointer-events-none"
+                                style={{
+                                  width: badgeSize + 10,
+                                  height: badgeSize + 10,
+                                }}
+                              >
+                                <div
+                                  className="absolute left-1/2 top-0 bottom-0 w-px -translate-x-1/2"
+                                  style={{ backgroundColor: 'rgba(107, 68, 35, 0.35)' }}
+                                />
+                                <div
+                                  className="absolute top-1/2 left-0 right-0 h-px -translate-y-1/2"
+                                  style={{ backgroundColor: 'rgba(107, 68, 35, 0.35)' }}
+                                />
+                              </div>
+                            )}
+                            {(shouldShowName || (showCoordinates && !showPollinationLayer)) && (
+                              <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 translate-y-full pt-0.5 flex flex-col items-center gap-0.5 pointer-events-none z-20">
+                                {shouldShowName && (
+                                  <div
+                                    className={`bg-white/92 backdrop-blur-[1px] text-stone-800 font-semibold rounded-md shadow-xs border border-stone-200/90 truncate leading-none ${
+                                      zoom < 0.22
+                                        ? 'text-[8.5px] px-1 py-[2px] max-w-[135px]'
+                                        : 'text-[9.5px] px-1.5 py-0.5 max-w-[180px]'
+                                    }`}
+                                  >
+                                    {displayTreeLabel}
+                                  </div>
+                                )}
+                                {showCoordinates && !showPollinationLayer && (
+                                  <div className="bg-emerald-800/90 text-white text-[9px] px-1.5 py-0.5 rounded-md shadow-xs whitespace-nowrap font-mono border border-emerald-600 leading-none">
+                                    {Math.round(tree.positionX)}, {Math.round(tree.positionY)}
+                                  </div>
+                                )}
                               </div>
                             )}
                             {isLegacyTree && (
@@ -3675,19 +5998,25 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 <Lock className="w-2.5 h-2.5" />
                               </div>
                             )}
-                            <div 
-                              className="w-8 h-8 rounded-full flex items-center justify-center opacity-90 group-hover:opacity-100 transition-opacity overflow-hidden shadow-inner" 
-                              style={{ 
+                            {/* Trunk point & zoom-adaptive species badge */}
+                            <div
+                              className="relative rounded-full flex items-center justify-center opacity-95 group-hover:opacity-100 transition-transform overflow-hidden"
+                              style={{
+                                width: badgeSize,
+                                height: badgeSize,
                                 background: `radial-gradient(circle at 30% 30%, ${customColor}, ${customColor}dd)`,
-                                boxShadow: `0 2px 4px rgba(0,0,0,0.2)`
+                                border: `${isMicroZoom ? 1 : 1.5}px solid #6b4423`,
+                                boxShadow: '0 0 0 1px rgba(255,255,255,0.85), 0 1px 4px rgba(0,0,0,0.24)',
                               }}
                             >
-                              {tree.photo ? (
-                                <img src={tree.photo} alt={tree.species} className="w-full h-full object-cover" />
-                              ) : isEmoji(encEntry?.icon || '') ? (
-                                <span className="text-xl">{encEntry?.icon}</span>
-                              ) : (
-                                <IconComponent className="w-5 h-5 text-white drop-shadow-sm" />
+                              {!isMicroZoom && (
+                                tree.photo ? (
+                                  <img src={tree.photo} alt={tree.species} className="w-full h-full object-cover" />
+                                ) : isEmoji(encEntry?.icon || '') ? (
+                                  <span style={{ fontSize: `${Math.max(8, Math.round(badgeSize * 0.58))}px`, lineHeight: 1 }}>{encEntry?.icon}</span>
+                                ) : (
+                                  <IconComponent className="text-white drop-shadow-xs" style={{ width: iconPx, height: iconPx }} />
+                                )
                               )}
                             </div>
                           </div>
@@ -3695,30 +6024,50 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       })}
 
                       {/* Render preview of tree being added */}
-                      {isAddingTree && newTree.positionX !== undefined && (
-                        <div
-                          className="absolute rounded-full flex items-center justify-center shadow-md opacity-70 ring-2 ring-emerald-400 ring-dashed z-20 pointer-events-none"
-                          style={{
-                            left: (newTree.positionX * zoom) - ((newTree.spacing || 200) / 2) * zoom,
-                            top: (newTree.positionY * zoom) - ((newTree.spacing || 200) / 2) * zoom,
-                            width: (newTree.spacing || 200) * zoom,
-                            height: (newTree.spacing || 200) * zoom,
-                            backgroundColor: `${newTree.color || '#10b981'}40`,
-                            border: `2px dashed ${newTree.color || '#10b981'}`,
-                          }}
-                        >
-                          <div 
-                            className="w-8 h-8 rounded-full flex items-center justify-center" 
-                            style={{ backgroundColor: newTree.color || '#10b981' }}
+                      {isAddingTree && newTree.positionX !== undefined && (() => {
+                        const previewPx = (newTree.spacing || 200) * zoom;
+                        const previewMicro = previewPx < 18;
+                        const previewBadge = previewMicro
+                          ? Math.max(6, Math.round(previewPx * 0.36))
+                          : Math.max(10, Math.min(28, Math.round(previewPx * 0.28)));
+                        const previewIconPx = Math.max(7, Math.round(previewBadge * 0.56));
+                        const previewColor = newTree.color || '#10b981';
+                        return (
+                          <div
+                            className="absolute rounded-full flex items-center justify-center shadow-md opacity-75 ring-2 ring-emerald-400 ring-dashed z-20 pointer-events-none"
+                            style={{
+                              left: (newTree.positionX * zoom) - previewPx / 2,
+                              top: (newTree.positionY * zoom) - previewPx / 2,
+                              width: previewPx,
+                              height: previewPx,
+                              background: `radial-gradient(circle at 34% 30%, rgba(255,255,255,0.34) 0%, ${previewColor}40 35%, ${previewColor}18 100%)`,
+                              border: `2px dashed ${previewColor}`,
+                            }}
                           >
-                            {isEmoji(newTree.icon) ? (
-                              <span className="text-xl">{newTree.icon}</span>
-                            ) : (
-                              React.createElement(ICON_MAP[newTree.icon || 'Trees'] || Trees, { className: "w-5 h-5 text-white" })
-                            )}
+                            <div
+                              className="rounded-full flex items-center justify-center"
+                              style={{
+                                width: previewBadge,
+                                height: previewBadge,
+                                backgroundColor: previewColor,
+                                border: `${previewMicro ? 1 : 1.5}px solid #6b4423`,
+                                boxShadow: '0 0 0 1px rgba(255,255,255,0.85)',
+                              }}
+                            >
+                              {!previewMicro && (
+                                isEmoji(newTree.icon) ? (
+                                  <span style={{ fontSize: `${Math.max(8, Math.round(previewBadge * 0.58))}px`, lineHeight: 1 }}>{newTree.icon}</span>
+                                ) : (
+                                  React.createElement(ICON_MAP[newTree.icon || 'Trees'] || Trees, {
+                                    className: 'text-white',
+                                    style: { width: previewIconPx, height: previewIconPx },
+                                  })
+                                )
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {/* Alignment Guides SVG */}
                       {activeAlignGuides.length > 0 && !isMeasuring && (
@@ -3972,7 +6321,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               draggingTreeId ? (() => {
                                 const tree = trees?.find(t => t.id === draggingTreeId);
                                 const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (tree?.species || '').toLowerCase().trim());
-                                const spacing = tree?.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
+                                const spacing = resolveTreeSpacingCm(tree, encyclopedia, config, placedTrees);
                                 const color = hasOverlap ? '#ef4444' : (encEntry?.color || '#10b981');
                                 return {
                                   left: mousePos.x - (spacing / 2) * zoom,
@@ -4015,8 +6364,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   transformOrigin: 'center center',
                                 };
                               })() : (toolMode === 'add' || isAddingTree || isMovingTree || isCopyingTree) ? (() => {
-                                const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim());
-                                const spacing = newTree.spacing || (encEntry?.spacing ? parseInt(encEntry.spacing) : 200);
+                                const treeRef = (isMovingTree || isCopyingTree) && selectedTreeId
+                                  ? trees?.find(t => t.id === selectedTreeId)
+                                  : newTree;
+                                const spacing = resolveTreeSpacingCm(treeRef, encyclopedia, config, placedTrees);
                                 const color = hasOverlap ? '#ef4444' : (newTree.color || '#10b981');
                                 return {
                                   left: mousePos.x - (spacing / 2) * zoom,
@@ -4412,8 +6763,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               const toY = lnk.direction === 'outgoing' ? oy : sy;
                               const sign = idx % 2 === 0 ? 1 : -1;
                               const curve = evalQuadCurve(fromX, fromY, toX, toY, sign * (18 + (idx % 3) * 8));
-                              const rawName = lnk.otherTree.variety || lnk.otherTree.species || 'Arbre';
-                              const trimmedVar = rawName.length > 22 ? `${rawName.slice(0, 21)}…` : rawName;
+                              const spName = (lnk.otherTree.species || '').trim();
+                              const varName = (lnk.otherTree.variety || '').trim();
+                              const rawName =
+                                spName && varName
+                                  ? varName.toLowerCase().startsWith(spName.toLowerCase())
+                                    ? varName
+                                    : `${spName} · ${varName}`
+                                  : spName || varName || 'Arbre';
+                              const trimmedVar = rawName.length > 28 ? `${rawName.slice(0, 27)}…` : rawName;
                               const badgeText =
                                 lnk.direction === 'mutual'
                                   ? `↔ ${trimmedVar}`
@@ -4858,7 +7216,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             : null;
                           const posX = activeSurveyCand ? activeSurveyCand.x : origPosX;
                           const posY = activeSurveyCand ? activeSurveyCand.y : origPosY;
-                          const radius = getTreeRadiusCm(selectedTreeDetails, encyclopedia);
+                          const radius = getTreeRadiusCm(selectedTreeDetails, encyclopedia, config, placedTrees);
                           const survey = computeTreeFullSurvey(
                             posX,
                             posY,
@@ -4867,7 +7225,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             placedTrees,
                             structuresInCurrentTerrain,
                             encyclopedia,
-                            selectedTreeDetails.id
+                            selectedTreeDetails.id,
+                            config
                           );
 
                           const savedSureCotes: SureCoteRecord[] = Array.isArray(selectedTreeDetails.sureCotes)
@@ -5021,7 +7380,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               const tx = Number(trObj.positionX);
                               const ty = Number(trObj.positionY);
                               const centerDistCm = Math.round(Math.hypot(posX - tx, posY - ty));
-                              const tRadius = getTreeRadiusCm(trObj, encyclopedia);
+                              const tRadius = getTreeRadiusCm(trObj, encyclopedia, config, placedTrees);
                               const edgeGapCm = Math.round(centerDistCm - tRadius - radius);
                               return {
                                 id: trObj.id,
@@ -5062,7 +7421,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           const obstaclesPx: ObstacleBoxPx[] = [];
                           placedTrees.forEach((t: any) => {
                             if (t.positionX === undefined || t.positionY === undefined) return;
-                            const tr = getTreeRadiusCm(t, encyclopedia);
+                            const tr = getTreeRadiusCm(t, encyclopedia, config, placedTrees);
                             const size = Math.max(36, tr * 2 * zoom);
                             obstaclesPx.push({
                               x: t.positionX * zoom,
@@ -5671,8 +8030,267 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     </>
                   );
                 })()}
+
+                {/* Instant hover info card for trees & structures */}
+                {hoveredPlanItem &&
+                  !draggingTreeId &&
+                  !draggingStructureId &&
+                  !isPanning &&
+                  !isDraggingBg &&
+                  draggingBgWarpIdx === null &&
+                  !isMeasuring &&
+                  !editingArrowCote &&
+                  (() => {
+                    const scrollEl = planScrollRef.current;
+                    const scrollLeft = scrollEl?.scrollLeft ?? 0;
+                    const scrollTop = scrollEl?.scrollTop ?? 0;
+                    const visibleW = scrollEl?.clientWidth ?? canvasW;
+
+                    const clampX = (rawX: number) => {
+                      const minX = Math.max(130, scrollLeft + 130);
+                      const maxX = Math.max(minX, Math.min(canvasW - 130, scrollLeft + visibleW - 130));
+                      return Math.min(maxX, Math.max(minX, rawX));
+                    };
+
+                    if (hoveredPlanItem.kind === 'tree') {
+                      const tree = placedTrees.find((t) => t.id === hoveredPlanItem.treeId);
+                      if (!tree) return null;
+
+                      const encEntry = encyclopedia?.find(
+                        (e) => (e.name || '').toLowerCase().trim() === (tree.species || '').toLowerCase().trim()
+                      );
+                      const customColor = encEntry?.color || '#059669';
+                      const IconComponent = ICON_MAP[encEntry?.icon || ''] || Trees;
+                      const spacing = resolveTreeSpacingCm(tree, encyclopedia, config, placedTrees);
+                      const radius = (spacing / 2) * zoom;
+                      const cx = clampX((Number(tree.positionX) || 0) * zoom);
+                      const topEdge = (Number(tree.positionY) || 0) * zoom - radius;
+                      const bottomEdge = (Number(tree.positionY) || 0) * zoom + radius;
+                      const placeBelow = topEdge - scrollTop < 125;
+                      const linkInfo = getTreeCatalogLinkInfo(tree);
+                      const isLegacy = linkInfo.status !== 'catalog';
+                      const partnerInfo = pollinationPartnerMap.get(tree.id);
+                      const compassDir = getCompassDirection(Number(tree.positionX) || 0, Number(tree.positionY) || 0);
+
+                      let formattedDate = '';
+                      if (tree.datePlanted) {
+                        const d = new Date(tree.datePlanted);
+                        formattedDate = Number.isNaN(d.getTime())
+                          ? String(tree.datePlanted)
+                          : d.toLocaleDateString('fr-FR');
+                      }
+                      const notesCount = Array.isArray(tree.notes) ? tree.notes.length : 0;
+
+                      return (
+                        <div
+                          className="absolute z-50 pointer-events-none print:hidden"
+                          style={{
+                            left: cx,
+                            top: placeBelow ? bottomEdge + 12 : topEdge - 10,
+                            transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+                          }}
+                        >
+                          <div className="w-[248px] bg-white/97 backdrop-blur-md rounded-2xl shadow-xl border border-stone-200/95 p-3 text-xs text-stone-700">
+                            <div className="flex items-start gap-2.5">
+                              <div
+                                className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 border border-white shadow-xs"
+                                style={{
+                                  background: `radial-gradient(circle at 30% 30%, ${customColor}, ${customColor}dd)`,
+                                }}
+                              >
+                                {isEmoji(encEntry?.icon || '') ? (
+                                  <span className="text-base leading-none">{encEntry?.icon}</span>
+                                ) : (
+                                  <IconComponent className="w-4 h-4 text-white" />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-bold text-stone-900 truncate">
+                                    {tree.species || 'Arbre'}
+                                  </span>
+                                  {tree.isLocked && (
+                                    <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                                  )}
+                                  {isLegacy && (
+                                    <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+                                  )}
+                                </div>
+                                <div className="text-[11px] font-semibold text-emerald-700 truncate">
+                                  {tree.variety || <span className="italic text-stone-400 font-normal">Sans variété</span>}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="mt-2 pt-2 border-t border-stone-100 grid grid-cols-2 gap-x-2.5 gap-y-1 text-[11px]">
+                              <div>
+                                <span className="text-stone-400">Envergure : </span>
+                                <span className="font-mono font-semibold text-stone-800">{formatMetersLabel(spacing)}</span>
+                              </div>
+                              <div>
+                                <span className="text-stone-400">Pos : </span>
+                                <span className="font-mono font-medium text-stone-700">
+                                  {Math.round(tree.positionX)}×{Math.round(tree.positionY)}
+                                </span>
+                              </div>
+                              <div className="col-span-2 flex items-center gap-1.5">
+                                <Compass className="w-3 h-3 text-red-600 shrink-0" />
+                                <span className="text-stone-400">Orientation : </span>
+                                <span className="font-semibold text-stone-800">
+                                  {compassDir.label}
+                                  {compassDir.bearingDeg !== null ? ` (${compassDir.bearingDeg}°)` : ''}
+                                </span>
+                              </div>
+                              {tree.rootstock && (
+                                <div className="col-span-2 truncate">
+                                  <span className="text-stone-400">Porte-greffe : </span>
+                                  <span className="font-medium text-stone-800">{tree.rootstock}</span>
+                                </div>
+                              )}
+                              {formattedDate && (
+                                <div className="col-span-2">
+                                  <span className="text-stone-400">Plantation : </span>
+                                  <span className="font-medium text-stone-800">{formattedDate}</span>
+                                </div>
+                              )}
+                              {partnerInfo && (
+                                <div className="col-span-2 text-[10.5px] font-semibold text-pink-700 bg-pink-50 border border-pink-100 rounded-md px-1.5 py-0.5 mt-0.5">
+                                  {partnerInfo.direction === 'incompatible'
+                                    ? `Incompatible · ${partnerInfo.qualityLabel}`
+                                    : `${partnerInfo.qualityLabel} · ${formatMetersLabel(partnerInfo.distanceCm)}`}
+                                </div>
+                              )}
+                              {(tree.comments || notesCount > 0) && (
+                                <div className="col-span-2 text-[10.5px] text-stone-500 truncate mt-0.5">
+                                  {tree.comments ? tree.comments : `${notesCount} note${notesCount > 1 ? 's' : ''}`}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="mt-2 pt-1.5 border-t border-stone-100 text-[10px] text-stone-400 flex items-center justify-between">
+                              <span>Clic : fiche · 2× : centrer</span>
+                              <span>{tree.isLocked || isPlanLocked ? 'Position figée' : 'Glisser : déplacer'}</span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (hoveredPlanItem.kind === 'structure') {
+                      const structure = structuresInCurrentTerrain.find(
+                        (s) => s.id === hoveredPlanItem.structureId
+                      );
+                      const pos = structure?.positions?.[hoveredPlanItem.posIndex];
+                      if (!structure || !pos) return null;
+
+                      const isLandmark = structure.type === 'landmark';
+                      const visualMeta = getStructureVisualMeta(structure, false);
+                      const typeLabel = visualMeta.typeLabel;
+                      const rotation = isLandmark ? 0 : Number(structure.rotation) || 0;
+                      const visualH = isLandmark
+                        ? (structure.height || 40) * zoom
+                        : Math.max(10, (structure.height || 200) * zoom);
+                      const cx = clampX((Number(pos.x) || 0) * zoom);
+                      const topEdge = (Number(pos.y) || 0) * zoom - visualH / 2;
+                      const bottomEdge = (Number(pos.y) || 0) * zoom + visualH / 2;
+                      const placeBelow = topEdge - scrollTop < 115;
+                      const compassDir = getCompassDirection(Number(pos.x) || 0, Number(pos.y) || 0);
+                      const StructIcon =
+                        isLandmark && structure.icon && ICON_MAP[structure.icon as keyof typeof ICON_MAP]
+                          ? ICON_MAP[structure.icon as keyof typeof ICON_MAP]
+                          : visualMeta.kind === 'water'
+                            ? Droplets
+                            : visualMeta.kind === 'hedge'
+                              ? Shrub
+                              : visualMeta.kind === 'path' || visualMeta.kind === 'wood'
+                                ? Grid3X3
+                                : visualMeta.kind === 'fence' || visualMeta.kind === 'wall'
+                                  ? Ruler
+                                  : isLandmark
+                                    ? MapPin
+                                    : Home;
+
+                      return (
+                        <div
+                          className="absolute z-50 pointer-events-none print:hidden"
+                          style={{
+                            left: cx,
+                            top: placeBelow ? bottomEdge + 10 : topEdge - 10,
+                            transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+                          }}
+                        >
+                          <div className="w-[232px] bg-white/97 backdrop-blur-md rounded-2xl shadow-xl border border-stone-200/95 p-3 text-xs text-stone-700">
+                            <div className="flex items-start gap-2.5">
+                              <div
+                                className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border border-stone-200 shadow-xs"
+                                style={{
+                                  backgroundColor: isLandmark
+                                    ? '#f5f5f4'
+                                    : visualMeta.borderColor,
+                                }}
+                              >
+                                <StructIcon
+                                  className={`w-4 h-4 ${isLandmark ? 'text-stone-700' : 'text-white'}`}
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-stone-900 truncate">
+                                  {structure.name || typeLabel}
+                                </div>
+                                <div className="text-[10.5px] font-medium text-stone-500">
+                                  {typeLabel}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="mt-2 pt-2 border-t border-stone-100 grid grid-cols-2 gap-x-2.5 gap-y-1 text-[11px]">
+                              {!isLandmark && (
+                                <div className="col-span-2">
+                                  <span className="text-stone-400">Dimensions : </span>
+                                  <span className="font-mono font-semibold text-stone-800">
+                                    {formatMetersLabel(structure.width || 0)} × {formatMetersLabel(structure.height || 0)}
+                                  </span>
+                                </div>
+                              )}
+                              <div>
+                                <span className="text-stone-400">Pos : </span>
+                                <span className="font-mono font-medium text-stone-700">
+                                  {Math.round(pos.x)}×{Math.round(pos.y)}
+                                </span>
+                              </div>
+                              {!isLandmark && rotation !== 0 && (
+                                <div>
+                                  <span className="text-stone-400">Angle : </span>
+                                  <span className="font-mono font-medium text-stone-800">{rotation}°</span>
+                                </div>
+                              )}
+                              <div className="col-span-2 flex items-center gap-1.5">
+                                <Compass className="w-3 h-3 text-red-600 shrink-0" />
+                                <span className="text-stone-400">Orientation : </span>
+                                <span className="font-semibold text-stone-800">
+                                  {compassDir.label}
+                                  {compassDir.bearingDeg !== null ? ` (${compassDir.bearingDeg}°)` : ''}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="mt-2 pt-1.5 border-t border-stone-100 text-[10px] text-stone-400 flex items-center justify-between">
+                              <span>Cliquer : modifier</span>
+                              <span>{isPlanLocked ? 'Plan figé' : 'Glisser : déplacer'}</span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return null;
+                  })()}
+              </div>
               </div>
             </div>
+            </div>
+              );
+            })()}
             {(() => {
               if (showPollinationLayer && !isAddingTree && !draggingTreeId) {
                 return (
@@ -5753,7 +8371,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         placedTrees,
                         structuresInCurrentTerrain,
                         encyclopedia,
-                        activeMeta.excludeId
+                        activeMeta.excludeId,
+                        config
                       )
                     : null;
                 const nearestTree = prox?.nearestTrees[0];
@@ -5771,6 +8390,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span className="font-semibold text-stone-900 font-mono">
                         Centre : {cmX} cm, {cmY} cm
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-stone-700">
+                        <Compass className="w-3 h-3 text-red-600 shrink-0" />
+                        <span>{getCompassDirection(cmX, cmY).label}</span>
                       </span>
                       <span className="text-stone-500 font-mono">
                         Bords : G {bordG} · D {bordD} · H {bordH} · B {bordB} cm
@@ -5838,16 +8461,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (species || '').toLowerCase().trim());
                   const customColor = encEntry?.color || '#10b981';
                   const IconComponent = ICON_MAP[encEntry?.icon || ''] || Trees;
+                  const varietiesForSpecies = Array.from(
+                    new Set(
+                      treesInCurrentTerrain
+                        .filter((t) => (t.species || '').trim() === (species || '').trim() && t.variety)
+                        .map((t) => String(t.variety).trim())
+                        .filter(Boolean)
+                    )
+                  );
                   return (
                     <div key={`print-legend-${species}-${idx}`} className="flex items-center gap-3">
-                      <div className="w-6 h-6 rounded-full flex items-center justify-center" style={{ backgroundColor: customColor }}>
+                      <div className="w-6 h-6 rounded-full flex items-center justify-center shrink-0" style={{ backgroundColor: customColor }}>
                         {isEmoji(encEntry?.icon || '') ? (
                           <span className="text-sm">{encEntry?.icon}</span>
                         ) : (
                           <IconComponent className="w-4 h-4 text-white" />
                         )}
                       </div>
-                      <span className="text-stone-700 font-medium">{species}</span>
+                      <span className="text-stone-700 font-medium">
+                        {species}
+                        {varietiesForSpecies.length > 0 ? ` (${varietiesForSpecies.join(', ')})` : ''}
+                      </span>
                     </div>
                   );
                 })}
@@ -5882,77 +8516,82 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 surveyTarget.kind === 'structure';
 
               return (
-                <OrchardSurveyPanel
-                  title={targetTitle}
-                  subtitle={targetSubtitle}
-                  unit={surveyUnit}
-                  onUnitChange={handleSurveyUnitSwitch}
-                  borderValues={surveyBorders}
-                  onBorderChange={(side, val) => {
-                    setSurveyBorders((prev) => ({ ...prev, [side]: val }));
-                    const cid = `border-${side}`;
-                    if (val.trim()) {
-                      setSurveySureIds((prev) => (prev.includes(cid) ? prev : [...prev, cid]));
-                    } else {
-                      setSurveySureIds((prev) => prev.filter((x) => x !== cid));
-                    }
-                  }}
-                  extraConstraints={surveyExtras}
-                  onAddExtra={(item) => {
-                    setSurveyExtras((prev) => [...prev, item]);
-                    setSurveySureIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
-                  }}
-                  onUpdateExtra={(id, patch) => {
-                    setSurveyExtras((prev) =>
-                      prev.map((item) =>
-                        item.id === id ? ({ ...item, ...patch } as SurveyExtraInput) : item
-                      )
-                    );
-                    if ('value' in patch) {
-                      const v = String(patch.value || '');
-                      if (v.trim()) {
-                        setSurveySureIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+                <div className="space-y-2">
+                  <div className="flex justify-end">
+                    {renderPanelLayoutToggle()}
+                  </div>
+                  <OrchardSurveyPanel
+                    title={targetTitle}
+                    subtitle={targetSubtitle}
+                    unit={surveyUnit}
+                    onUnitChange={handleSurveyUnitSwitch}
+                    borderValues={surveyBorders}
+                    onBorderChange={(side, val) => {
+                      setSurveyBorders((prev) => ({ ...prev, [side]: val }));
+                      const cid = `border-${side}`;
+                      if (val.trim()) {
+                        setSurveySureIds((prev) => (prev.includes(cid) ? prev : [...prev, cid]));
                       } else {
-                        setSurveySureIds((prev) => prev.filter((x) => x !== id));
+                        setSurveySureIds((prev) => prev.filter((x) => x !== cid));
                       }
+                    }}
+                    extraConstraints={surveyExtras}
+                    onAddExtra={(item) => {
+                      setSurveyExtras((prev) => [...prev, item]);
+                      setSurveySureIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
+                    }}
+                    onUpdateExtra={(id, patch) => {
+                      setSurveyExtras((prev) =>
+                        prev.map((item) =>
+                          item.id === id ? ({ ...item, ...patch } as SurveyExtraInput) : item
+                        )
+                      );
+                      if ('value' in patch) {
+                        const v = String(patch.value || '');
+                        if (v.trim()) {
+                          setSurveySureIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+                        } else {
+                          setSurveySureIds((prev) => prev.filter((x) => x !== id));
+                        }
+                      }
+                    }}
+                    onRemoveExtra={(id) => {
+                      setSurveyExtras((prev) => prev.filter((item) => item.id !== id));
+                      setSurveySureIds((prev) => prev.filter((x) => x !== id));
+                    }}
+                    onResetAll={() => {
+                      setSurveyBorders({ left: '', right: '', top: '', bottom: '' });
+                      setSurveyExtras([]);
+                      setSurveySureIds([]);
+                      setSurveyCandidateIdx(0);
+                    }}
+                    onPrefillCurrent={isExisting ? prefillSurveyFromCurrent : undefined}
+                    currentPosition={getSurveyCurrentPosition()}
+                    sureIds={surveySureSet}
+                    onToggleSure={toggleSurveySureId}
+                    recalculatedSurvey={recalculatedTreeSurvey}
+                    placedTrees={surveyTreeOptions}
+                    structures={surveyStructureOptions}
+                    solveResult={surveySolveResult}
+                    selectedCandidateIndex={surveyCandidateIdx}
+                    onSelectCandidateIndex={setSurveyCandidateIdx}
+                    onApply={handleApplySurveyPosition}
+                    onCancel={() => {
+                      setEditingArrowCote(null);
+                      setSurveyTarget(null);
+                    }}
+                    applyLabel={
+                      surveyTarget.kind === 'selectedTree' ||
+                      surveyTarget.kind === 'editTree' ||
+                      surveyTarget.kind === 'structure'
+                        ? 'Appliquer cette position précise'
+                        : 'Positionner ici'
                     }
-                  }}
-                  onRemoveExtra={(id) => {
-                    setSurveyExtras((prev) => prev.filter((item) => item.id !== id));
-                    setSurveySureIds((prev) => prev.filter((x) => x !== id));
-                  }}
-                  onResetAll={() => {
-                    setSurveyBorders({ left: '', right: '', top: '', bottom: '' });
-                    setSurveyExtras([]);
-                    setSurveySureIds([]);
-                    setSurveyCandidateIdx(0);
-                  }}
-                  onPrefillCurrent={isExisting ? prefillSurveyFromCurrent : undefined}
-                  currentPosition={getSurveyCurrentPosition()}
-                  sureIds={surveySureSet}
-                  onToggleSure={toggleSurveySureId}
-                  recalculatedSurvey={recalculatedTreeSurvey}
-                  placedTrees={surveyTreeOptions}
-                  structures={surveyStructureOptions}
-                  solveResult={surveySolveResult}
-                  selectedCandidateIndex={surveyCandidateIdx}
-                  onSelectCandidateIndex={setSurveyCandidateIdx}
-                  onApply={handleApplySurveyPosition}
-                  onCancel={() => {
-                    setEditingArrowCote(null);
-                    setSurveyTarget(null);
-                  }}
-                  applyLabel={
-                    surveyTarget.kind === 'selectedTree' ||
-                    surveyTarget.kind === 'editTree' ||
-                    surveyTarget.kind === 'structure'
-                      ? 'Appliquer cette position précise'
-                      : 'Positionner ici'
-                  }
-                  isSubjectStructure={
-                    surveyTarget.kind === 'structure' || surveyTarget.kind === 'newStructure'
-                  }
-                />
+                    isSubjectStructure={
+                      surveyTarget.kind === 'structure' || surveyTarget.kind === 'newStructure'
+                    }
+                  />
+                </div>
               );
             })()}
 
@@ -5960,31 +8599,38 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               <>
             {isAddingTree && newTree.positionX !== undefined && (
               <div className="bg-white p-6 rounded-2xl shadow-sm border border-stone-200/60">
-                <h2 className="text-lg font-medium text-stone-900 mb-1 flex items-center gap-2">
-                  <MapPin className="w-5 h-5 text-emerald-600" />
-                  Placer un arbre du catalogue
-                </h2>
+                <div className="flex items-start justify-between gap-2 mb-1">
+                  <h2 className="text-lg font-medium text-stone-900 flex items-center gap-2">
+                    <MapPin className="w-5 h-5 text-emerald-600" />
+                    Placer un arbre du catalogue
+                  </h2>
+                  {renderPanelLayoutToggle()}
+                </div>
                 <p className="text-xs text-stone-500 mb-4">
                   Sélection strictement liée au Catalogue des Plantes pour éviter tout doublon.
                 </p>
-                <form onSubmit={handleSaveTree} className="space-y-4">
+                <form
+                  onSubmit={handleSaveTree}
+                  className={detailsPanelPosition === 'bottom' ? 'grid grid-cols-1 lg:grid-cols-2 gap-6 items-start' : 'space-y-4'}
+                >
+                  <div className="space-y-4">
                   {(() => {
                     const posX = Number(newTree.positionX) || 0;
                     const posY = Number(newTree.positionY) || 0;
-                    const radius = getTreeRadiusCm(newTree, encyclopedia);
+                    const radius = getTreeRadiusCm(newTree, encyclopedia, config, placedTrees);
                     const bounds = getTerrainBoundsAtPoint(posX, posY);
                     const distG = Math.round(posX - bounds.minX);
                     const distH = Math.round(posY - bounds.minY);
                     const distD = Math.round(bounds.maxX - posX);
                     const distB = Math.round(bounds.maxY - posY);
-                    const prox = computeProximityAnalysis(posX, posY, radius, placedTrees, structuresInCurrentTerrain, encyclopedia);
+                    const prox = computeProximityAnalysis(posX, posY, radius, placedTrees, structuresInCurrentTerrain, encyclopedia, undefined, config);
                     const refOptions = [
                       ...placedTrees.map((t: any) => ({
                         key: `tree:${t.id}`,
                         label: `${t.species}${t.variety ? ` (${t.variety})` : ''} — ${Math.round(t.positionX)}cm, ${Math.round(t.positionY)}cm`,
                         x: Number(t.positionX),
                         y: Number(t.positionY),
-                        suggestedDist: Math.round(getTreeRadiusCm(t, encyclopedia) + radius),
+                        suggestedDist: Math.round(getTreeRadiusCm(t, encyclopedia, config, placedTrees) + radius),
                       })),
                       ...structuresInCurrentTerrain.map((s: any) => ({
                         key: `struct:${s.id}`,
@@ -6158,15 +8804,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       onChange={e => {
                         const val = e.target.value;
                         const existing = encyclopedia?.find((c: any) => (c.name || '').toLowerCase() === val.toLowerCase());
+                        const spCatalog = fruitTreeCatalog.find(s => s.name.toLowerCase() === val.toLowerCase());
                         const allowedVars = getCatalogVarietiesForSpecies(val);
                         const keepVariety = allowedVars.find(v => v.toLowerCase() === (newTree.variety || '').toLowerCase()) || '';
+                        const varObjs = getCatalogVarietyObjectsForSpecies(val);
+                        const varObj = keepVariety
+                          ? varObjs.find((v: any) => (v.value || '').toLowerCase() === keepVariety.toLowerCase())
+                          : undefined;
+                        const varPlantings = varObj ? getVarietyPlantings(varObj.attributes) : [];
+                        const nextRootstock = varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock || varObj?.attributes?.rootstock || '';
+                        const nextSpacing = resolveVarietySpacingCm({
+                          speciesSpacing: existing?.spacing ?? spCatalog?.spacing,
+                          variety: varObj,
+                          rootstock: nextRootstock,
+                          config,
+                        });
                         setNewTree({
                           ...newTree,
                           species: existing?.name || val,
                           variety: keepVariety,
+                          varietyId: varObj?.id || undefined,
+                          encyclopediaId: existing?.id || spCatalog?.encyclopediaId || undefined,
+                          rootstock: nextRootstock,
                           color: existing?.color || '#10b981',
                           icon: existing?.icon || 'Trees',
-                          spacing: existing?.spacing ? parseInt(existing.spacing) : (newTree.spacing || 200)
+                          spacing: nextSpacing
                         });
                       }}
                       className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white"
@@ -6191,68 +8853,106 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
                   <div>
                     <label className="block text-sm font-medium text-stone-700 mb-1">Variété (du catalogue)</label>
-                    <select
-                      value={newTree.variety || ''}
-                      onChange={e => setNewTree({ ...newTree, variety: e.target.value })}
-                      disabled={!newTree.species}
-                      className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white disabled:bg-stone-100"
-                    >
-                      <option value="">Aucune variété spécifique</option>
-                      {(() => {
-                        const speciesVarieties = newTree.species ? getCatalogVarietiesForSpecies(newTree.species) : [];
-                        const list = [...speciesVarieties];
-                        if (newTree.variety && !list.some(v => v.toLowerCase() === newTree.variety.toLowerCase())) {
-                          list.unshift(newTree.variety);
-                        }
-                        return list.map(v => (
-                          <option key={v} value={v}>{v}</option>
-                        ));
-                      })()}
-                    </select>
+                    {(() => {
+                      const applyAddVarietySelection = (nextVarName: string) => {
+                        const enc = encyclopedia?.find((c: any) => (c.name || '').toLowerCase() === (newTree.species || '').toLowerCase());
+                        const spCatalog = fruitTreeCatalog.find(s => s.name.toLowerCase() === (newTree.species || '').toLowerCase());
+                        const varObjs = newTree.species ? getCatalogVarietyObjectsForSpecies(newTree.species) : [];
+                        const varObj = nextVarName
+                          ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === nextVarName.toLowerCase().trim())
+                          : undefined;
+                        const varPlantings = varObj ? getVarietyPlantings(varObj.attributes) : [];
+                        const placedForVar = varObj
+                          ? (trees || []).filter((t: any) => !t.isDeleted && t.status !== 'planned' && t.positionX !== undefined && (t.varietyId === varObj.id || ((t.species || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim() && (t.variety || '').toLowerCase().trim() === nextVarName.toLowerCase().trim()))).length
+                          : 0;
+                        const slotIdx = varPlantings.length > 0 ? Math.min(placedForVar, varPlantings.length - 1) : undefined;
+                        const slot = slotIdx !== undefined ? varPlantings[slotIdx] : undefined;
+                        const resolvedRs = slot?.rootstock || varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock || varObj?.attributes?.rootstock || '';
+                        const resolvedDate = slot?.datePlanted || varPlantings.find((p) => p.datePlanted)?.datePlanted || varObj?.attributes?.datePlanted || newTree.datePlanted || '';
+                        const resolvedSpacing = resolveVarietySpacingCm({
+                          speciesSpacing: enc?.spacing ?? spCatalog?.spacing,
+                          variety: varObj,
+                          rootstock: resolvedRs,
+                          plantingIndex: slotIdx,
+                          config,
+                        });
+                        setNewTree({
+                          ...newTree,
+                          variety: varObj?.value || nextVarName,
+                          varietyId: varObj?.id || undefined,
+                          rootstock: resolvedRs,
+                          datePlanted: resolvedDate,
+                          spacing: resolvedSpacing,
+                        });
+                      };
 
-                    {/* Variety chips for selected species */}
-                    {newTree.species && (() => {
-                      const speciesVarieties = getCatalogVarietiesForSpecies(newTree.species);
-                      if (speciesVarieties.length === 0) return null;
                       return (
-                        <div className="mt-2">
-                          <span className="text-[11px] font-medium text-stone-400 block mb-1">Variétés du catalogue :</span>
-                          <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto pr-1">
-                            {speciesVarieties.map(v => {
-                              const countOnPlan = treesInCurrentTerrain.filter((t: any) => 
-                                (t.species || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim() &&
-                                (t.variety || '').toLowerCase().trim() === (v || '').toLowerCase().trim()
-                              ).length;
-                              const isSelected = (newTree.variety || '').toLowerCase().trim() === (v || '').toLowerCase().trim();
-                              return (
-                                <button
-                                  key={v}
-                                  type="button"
-                                  onClick={() => setNewTree({ ...newTree, variety: v })}
-                                  className={`px-2 py-1 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer ${
-                                    isSelected 
-                                      ? 'bg-emerald-600 text-white shadow-xs' 
-                                      : 'bg-stone-100 text-stone-700 hover:bg-stone-200 border border-stone-200/60'
-                                  }`}
-                                >
-                                  <span>{v}</span>
-                                  {countOnPlan > 0 ? (
-                                    <span className={`text-[10px] px-1 rounded-full font-bold flex items-center gap-0.5 ${
-                                      isSelected ? 'bg-emerald-800 text-emerald-100' : 'bg-emerald-100 text-emerald-700'
-                                    }`}>
-                                      <MapPin className="w-2.5 h-2.5" />
-                                      {countOnPlan}
-                                    </span>
-                                  ) : (
-                                    <span className="text-[10px] text-stone-400 opacity-70">
-                                      0
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
+                        <>
+                          <select
+                            value={newTree.variety || ''}
+                            onChange={e => applyAddVarietySelection(e.target.value)}
+                            disabled={!newTree.species}
+                            className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white disabled:bg-stone-100"
+                          >
+                            <option value="">Aucune variété spécifique</option>
+                            {(() => {
+                              const speciesVarieties = newTree.species ? getCatalogVarietiesForSpecies(newTree.species) : [];
+                              const list = [...speciesVarieties];
+                              if (newTree.variety && !list.some(v => v.toLowerCase() === newTree.variety.toLowerCase())) {
+                                list.unshift(newTree.variety);
+                              }
+                              return list.map(v => (
+                                <option key={v} value={v}>{v}</option>
+                              ));
+                            })()}
+                          </select>
+
+                          {/* Variety chips for selected species */}
+                          {newTree.species && (() => {
+                            const speciesVarieties = getCatalogVarietiesForSpecies(newTree.species);
+                            if (speciesVarieties.length === 0) return null;
+                            return (
+                              <div className="mt-2">
+                                <span className="text-[11px] font-medium text-stone-400 block mb-1">Variétés du catalogue :</span>
+                                <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto pr-1">
+                                  {speciesVarieties.map(v => {
+                                    const countOnPlan = treesInCurrentTerrain.filter((t: any) => 
+                                      (t.species || '').toLowerCase().trim() === (newTree.species || '').toLowerCase().trim() &&
+                                      (t.variety || '').toLowerCase().trim() === (v || '').toLowerCase().trim()
+                                    ).length;
+                                    const isSelected = (newTree.variety || '').toLowerCase().trim() === (v || '').toLowerCase().trim();
+                                    return (
+                                      <button
+                                        key={v}
+                                        type="button"
+                                        onClick={() => applyAddVarietySelection(v)}
+                                        className={`px-2 py-1 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer ${
+                                          isSelected 
+                                            ? 'bg-emerald-600 text-white shadow-xs' 
+                                            : 'bg-stone-100 text-stone-700 hover:bg-stone-200 border border-stone-200/60'
+                                        }`}
+                                      >
+                                        <span>{v}</span>
+                                        {countOnPlan > 0 ? (
+                                          <span className={`text-[10px] px-1 rounded-full font-bold flex items-center gap-0.5 ${
+                                            isSelected ? 'bg-emerald-800 text-emerald-100' : 'bg-emerald-100 text-emerald-700'
+                                          }`}>
+                                            <MapPin className="w-2.5 h-2.5" />
+                                            {countOnPlan}
+                                          </span>
+                                        ) : (
+                                          <span className="text-[10px] text-stone-400 opacity-70">
+                                            0
+                                          </span>
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </>
                       );
                     })()}
 
@@ -6266,6 +8966,53 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         <span>Ajouter une espèce ou variété manquante dans le Catalogue des Plantes</span>
                       </button>
                     )}
+                  </div>
+                  </div>
+
+                  <div className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-sm font-medium text-stone-700 mb-1">Porte-greffe</label>
+                      <select
+                        value={newTree.rootstock || ''}
+                        onChange={e => {
+                          const nextRs = e.target.value;
+                          const enc = encyclopedia?.find((c: any) => (c.name || '').toLowerCase() === (newTree.species || '').toLowerCase());
+                          const spCatalog = fruitTreeCatalog.find(s => s.name.toLowerCase() === (newTree.species || '').toLowerCase());
+                          const varObjs = newTree.species ? getCatalogVarietyObjectsForSpecies(newTree.species) : [];
+                          const varObj = newTree.variety
+                            ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === (newTree.variety || '').toLowerCase().trim())
+                            : undefined;
+                          const nextSpacing = resolveVarietySpacingCm({
+                            speciesSpacing: enc?.spacing ?? spCatalog?.spacing,
+                            variety: varObj,
+                            rootstock: nextRs,
+                            config,
+                          });
+                          setNewTree({ ...newTree, rootstock: nextRs, spacing: nextSpacing });
+                        }}
+                        className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white"
+                      >
+                        <option value="">— Non défini —</option>
+                        {newTree.rootstock && !rootstockOptions.includes(newTree.rootstock) && (
+                          <option value={newTree.rootstock}>{newTree.rootstock}</option>
+                        )}
+                        {rootstockOptions.map(opt => (
+                          <option key={opt} value={opt}>{opt}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-stone-700 mb-1">Envergure / Espacement (cm)</label>
+                      <input
+                        type="number"
+                        min="40"
+                        step="10"
+                        value={newTree.spacing || 200}
+                        onChange={e => setNewTree({ ...newTree, spacing: parsePositiveSpacingCm(e.target.value) || 200 })}
+                        className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white"
+                      />
+                    </div>
                   </div>
 
                   <div>
@@ -6340,6 +9087,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       Placer sur le plan
                     </button>
                   </div>
+                  </div>
                 </form>
               </div>
             )}
@@ -6348,17 +9096,24 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               <>
                 <div className="bg-white p-6 rounded-2xl shadow-sm border border-stone-200/60 overflow-hidden">
                   {isEditingTree ? (
-                    <form onSubmit={handleUpdateTree} className="space-y-4">
-                      <div className="flex justify-between items-center mb-2">
+                    <form
+                      onSubmit={handleUpdateTree}
+                      className={detailsPanelPosition === 'bottom' ? 'grid grid-cols-1 lg:grid-cols-2 gap-6 items-start' : 'space-y-4'}
+                    >
+                      <div className={`flex justify-between items-center gap-2 ${detailsPanelPosition === 'bottom' ? 'lg:col-span-2 mb-0 pb-3 border-b border-stone-100' : 'mb-2'}`}>
                         <h3 className="font-medium text-stone-900">Modifier l'arbre</h3>
-                        <button 
-                          type="button"
-                          onClick={() => setIsEditingTree(false)}
-                          className="text-stone-400 hover:text-stone-600"
-                        >
-                          <X className="w-5 h-5" />
-                        </button>
+                        <div className="flex items-center gap-2">
+                          {renderPanelLayoutToggle()}
+                          <button 
+                            type="button"
+                            onClick={() => setIsEditingTree(false)}
+                            className="text-stone-400 hover:text-stone-600 p-1 rounded-lg hover:bg-stone-100 cursor-pointer"
+                          >
+                            <X className="w-5 h-5" />
+                          </button>
+                        </div>
                       </div>
+                      <div className="space-y-4">
                       
                       <div>
                         <label className="block text-xs font-medium text-stone-600 mb-1">Espèce (du catalogue)</label>
@@ -6368,14 +9123,24 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           onChange={e => {
                             const val = e.target.value;
                             const existing = encyclopedia?.find((c: any) => (c.name || '').toLowerCase() === val.toLowerCase());
+                            const spCatalog = fruitTreeCatalog.find(s => s.name.toLowerCase() === val.toLowerCase());
                             const allowedVars = getCatalogVarietiesForSpecies(val);
                             const keepVar = allowedVars.find(v => v.toLowerCase() === (editTreeData.variety || '').toLowerCase()) || '';
+                            const varObjs = getCatalogVarietyObjectsForSpecies(val);
+                            const varObj = keepVar ? varObjs.find((v: any) => (v.value || '').toLowerCase() === keepVar.toLowerCase()) : undefined;
+                            const nextSpacing = resolveVarietySpacingCm({
+                              speciesSpacing: existing?.spacing ?? spCatalog?.spacing,
+                              variety: varObj,
+                              rootstock: editTreeData.rootstock,
+                              config,
+                            });
                             setEditTreeData({
                               ...editTreeData,
                               species: existing?.name || val,
                               variety: keepVar,
                               color: existing?.color || editTreeData.color,
-                              icon: existing?.icon || editTreeData.icon
+                              icon: existing?.icon || editTreeData.icon,
+                              spacing: nextSpacing
                             });
                           }}
                           className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
@@ -6399,7 +9164,30 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         <label className="block text-xs font-medium text-stone-600 mb-1">Variété (du catalogue)</label>
                         <select
                           value={editTreeData.variety || ''}
-                          onChange={e => setEditTreeData({ ...editTreeData, variety: e.target.value })}
+                          onChange={e => {
+                            const nextVar = e.target.value;
+                            const enc = encyclopedia?.find((c: any) => (c.name || '').toLowerCase() === (editTreeData.species || '').toLowerCase());
+                            const spCatalog = fruitTreeCatalog.find(s => s.name.toLowerCase() === (editTreeData.species || '').toLowerCase());
+                            const varObjs = getCatalogVarietyObjectsForSpecies(editTreeData.species || '');
+                            const varObj = nextVar
+                              ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === nextVar.toLowerCase().trim())
+                              : undefined;
+                            const varPlantings = varObj ? getVarietyPlantings(varObj.attributes) : [];
+                            const nextRs = editTreeData.rootstock || varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock || varObj?.attributes?.rootstock || '';
+                            const nextSpacing = resolveVarietySpacingCm({
+                              speciesSpacing: enc?.spacing ?? spCatalog?.spacing,
+                              variety: varObj,
+                              rootstock: nextRs,
+                              config,
+                            });
+                            setEditTreeData({
+                              ...editTreeData,
+                              variety: varObj?.value || nextVar,
+                              varietyId: varObj?.id || '',
+                              rootstock: nextRs,
+                              spacing: nextSpacing
+                            });
+                          }}
                           className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
                         >
                           <option value="">Aucune variété spécifique</option>
@@ -6422,6 +9210,42 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </select>
                       </div>
 
+                      <div>
+                        <label className="block text-xs font-medium text-stone-600 mb-1">Porte-greffe</label>
+                        <select
+                          value={editTreeData.rootstock || ''}
+                          onChange={e => {
+                            const nextRs = e.target.value;
+                            const enc = encyclopedia?.find((c: any) => (c.name || '').toLowerCase() === (editTreeData.species || '').toLowerCase());
+                            const spCatalog = fruitTreeCatalog.find(s => s.name.toLowerCase() === (editTreeData.species || '').toLowerCase());
+                            const varObjs = getCatalogVarietyObjectsForSpecies(editTreeData.species || '');
+                            const varObj = editTreeData.variety
+                              ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === (editTreeData.variety || '').toLowerCase().trim())
+                              : undefined;
+                            const nextSpacing = resolveVarietySpacingCm({
+                              speciesSpacing: enc?.spacing ?? spCatalog?.spacing,
+                              variety: varObj,
+                              rootstock: nextRs,
+                              config,
+                            });
+                            setEditTreeData({
+                              ...editTreeData,
+                              rootstock: nextRs,
+                              spacing: nextSpacing
+                            });
+                          }}
+                          className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                        >
+                          <option value="">— Non défini —</option>
+                          {editTreeData.rootstock && !rootstockOptions.includes(editTreeData.rootstock) && (
+                            <option value={editTreeData.rootstock}>{editTreeData.rootstock}</option>
+                          )}
+                          {rootstockOptions.map(opt => (
+                            <option key={opt} value={opt}>{opt}</option>
+                          ))}
+                        </select>
+                      </div>
+
                       <div className="grid grid-cols-2 gap-4">
                         <div>
                           <label className="block text-xs font-medium text-stone-600 mb-1">Date de plantation</label>
@@ -6436,23 +9260,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           <label className="block text-xs font-medium text-stone-600 mb-1">Envergure (cm)</label>
                           <input
                             type="number"
-                            min="50"
+                            min="40"
                             step="10"
                             value={editTreeData.spacing || 200}
-                            onChange={e => setEditTreeData({...editTreeData, spacing: parseInt(e.target.value) || 200})}
+                            onChange={e => setEditTreeData({...editTreeData, spacing: parsePositiveSpacingCm(e.target.value) || 200})}
                             className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500"
                           />
+                          <p className="mt-1 text-[10px] text-stone-500">
+                            Modifier ici met à jour la référence du Catalogue.
+                          </p>
                         </div>
                       </div>
+                      </div>
 
+                      <div className="space-y-4">
                       {editTreeData.positionX !== undefined && (() => {
                         const posX = Number(editTreeData.positionX) || 0;
                         const posY = Number(editTreeData.positionY) || 0;
                         const bounds = getTerrainBoundsAtPoint(posX, posY);
                         const distG = Math.round(posX - bounds.minX);
                         const distH = Math.round(posY - bounds.minY);
-                        const radius = getTreeRadiusCm(editTreeData, encyclopedia);
-                        const prox = computeProximityAnalysis(posX, posY, radius, placedTrees, structuresInCurrentTerrain, encyclopedia, editingTreeId || selectedTreeId || undefined);
+                        const radius = (parsePositiveSpacingCm(editTreeData.spacing) ?? resolveTreeSpacingCm(editTreeData, encyclopedia, config, placedTrees)) / 2;
+                        const prox = computeProximityAnalysis(posX, posY, radius, placedTrees, structuresInCurrentTerrain, encyclopedia, editingTreeId || selectedTreeId || undefined, config);
 
                         return (
                           <div className="bg-stone-50 p-3 rounded-xl border border-stone-200 space-y-2">
@@ -6608,6 +9437,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           Enregistrer
                         </button>
                       </div>
+                      </div>
                     </form>
                   ) : showPollinationLayer ? (
                     <div className="space-y-3">
@@ -6630,14 +9460,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </p>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedTreeId(null)}
-                          className="p-1 rounded-lg text-stone-400 hover:text-stone-600 hover:bg-stone-100 transition-colors shrink-0 cursor-pointer"
-                          title="Fermer la sélection"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {renderPanelLayoutToggle()}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTreeId(null)}
+                            className="p-1 rounded-lg text-stone-400 hover:text-stone-600 hover:bg-stone-100 transition-colors shrink-0 cursor-pointer"
+                            title="Fermer la sélection"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
 
                       {selectedTreePollinationAnalysis ? (() => {
@@ -6652,7 +9485,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           pollinatedBy.filter((p) => p.distanceQuality !== 'too_far').length === 0;
 
                         return (
-                          <div className="space-y-3 text-xs">
+                          <div className={detailsPanelPosition === 'bottom' ? 'grid grid-cols-1 lg:grid-cols-3 gap-4 items-start text-xs' : 'space-y-3 text-xs'}>
+                            <div className="space-y-3">
                             <div className="bg-pink-50/70 rounded-xl p-3 border border-pink-200/80 space-y-2">
                               <div className="flex items-center justify-between gap-2 flex-wrap">
                                 <span
@@ -6694,6 +9528,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 )}
                               </div>
                             )}
+                            </div>
 
                             <div className="space-y-1.5">
                               <div className="text-[10px] font-bold uppercase tracking-wider text-purple-900">
@@ -6762,6 +9597,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               )}
                             </div>
 
+                            <div className="space-y-3">
                             <div className="space-y-1.5">
                               <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">
                                 Qui il pollinise ({pollinates.length})
@@ -6860,6 +9696,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 ))}
                               </div>
                             )}
+                            </div>
                           </div>
                         );
                       })() : (
@@ -6868,11 +9705,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </div>
                       )}
 
-                      <div className="pt-2 border-t border-stone-100 space-y-2">
+                      <div className={`pt-2 border-t border-stone-100 ${detailsPanelPosition === 'bottom' ? 'flex flex-wrap gap-2' : 'space-y-2'}`}>
                         <button
                           type="button"
                           onClick={() => openPollinationPrint(selectedTreeDetails.id)}
-                          className="w-full py-2 px-3 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5"
+                          className={`${detailsPanelPosition === 'bottom' ? 'px-4' : 'w-full px-3'} py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5`}
                         >
                           <Printer className="w-3.5 h-3.5" />
                           <span>Imprimer pollinisation (variété ou verger)</span>
@@ -6880,520 +9717,398 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         <button
                           type="button"
                           onClick={() => setShowPollinationLayer(false)}
-                          className="w-full py-2 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-medium transition-colors cursor-pointer"
+                          className={`${detailsPanelPosition === 'bottom' ? 'px-4' : 'w-full px-3'} py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-medium transition-colors cursor-pointer`}
                         >
                           Quitter le filtre Pollinisation (fiche complète &amp; cotes)
                         </button>
                       </div>
                     </div>
-                  ) : (
-                    <>
-                      {totalRemainingPlantsToPlace > 0 && (
-                        <div className="pb-2.5 mb-3 border-b border-stone-100">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedTreeId(null);
-                              setIsEditingTree(false);
-                            }}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800 hover:underline cursor-pointer"
-                          >
-                            <Sprout className="w-3.5 h-3.5 shrink-0" />
-                            <span>← Liste à positionner ({totalRemainingPlantsToPlace})</span>
-                          </button>
-                        </div>
-                      )}
+                  ) : (() => {
+                    const resolvedCatalogSpacing = resolveTreeSpacingCm(selectedTreeDetails, encyclopedia, config, placedTrees);
+                    const isEditingInline = inlineSpacingEdit?.treeId === selectedTreeDetails.id;
+                    const notesCount = selectedTreeDetails.notes?.length || 0;
 
-                      <div className="space-y-3 mb-3">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 mb-0.5 flex-wrap">
-                            <h2 className="text-xl font-medium text-stone-900 break-words">{selectedTreeDetails.species}</h2>
-                            {selectedTreeDetails.isLocked && (
-                              <span className="px-2 py-0.5 bg-amber-50 text-amber-600 text-[10px] font-bold uppercase tracking-wider rounded-full border border-amber-100 flex items-center gap-1 shrink-0">
-                                <Lock className="w-2.5 h-2.5" />
-                                Figé
-                              </span>
-                            )}
-                          </div>
-                          {selectedTreeDetails.variety ? (
-                            <p className="text-stone-600 font-medium text-sm break-words">{selectedTreeDetails.variety}</p>
-                          ) : (
-                            <p className="text-stone-400 italic text-xs">Aucune variété attribuée</p>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-1 bg-stone-50 p-1 rounded-xl border border-stone-200/70">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (selectedTreeDetails.species || '').toLowerCase().trim());
-                              setIsEditingTree(true);
-                              setEditTreeData({
-                                ...selectedTreeDetails,
-                                color: encEntry?.color || '#10b981',
-                                icon: encEntry?.icon || 'Trees'
-                              });
-                            }}
-                            className="flex-1 flex items-center justify-center text-stone-500 hover:text-emerald-600 py-1.5 rounded-lg hover:bg-white transition-colors cursor-pointer"
-                            title="Modifier l'arbre"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await fb.update("trees", selectedTreeDetails.id, { isLocked: !selectedTreeDetails.isLocked });
-                            }}
-                            className={`flex-1 flex items-center justify-center py-1.5 rounded-lg transition-colors cursor-pointer ${selectedTreeDetails.isLocked ? 'text-amber-600 bg-amber-100/80' : 'text-stone-500 hover:text-amber-600 hover:bg-white'}`}
-                            title={selectedTreeDetails.isLocked ? "Déverrouiller l'arbre" : "Verrouiller l'arbre"}
-                          >
-                            {selectedTreeDetails.isLocked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsMovingTree(true);
-                              setIsCopyingTree(false);
-                            }}
-                            className={`flex-1 flex items-center justify-center py-1.5 rounded-lg transition-colors cursor-pointer ${isMovingTree ? 'bg-emerald-600 text-white shadow-sm' : 'text-stone-500 hover:text-emerald-600 hover:bg-white'}`}
-                            title="Déplacer l'arbre"
-                          >
-                            <MapIcon className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsCopyingTree(true);
-                              setIsMovingTree(false);
-                            }}
-                            className={`flex-1 flex items-center justify-center py-1.5 rounded-lg transition-colors cursor-pointer ${isCopyingTree ? 'bg-emerald-600 text-white shadow-sm' : 'text-stone-500 hover:text-emerald-600 hover:bg-white'}`}
-                            title="Copier l'arbre"
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteTree(selectedTreeDetails.id)}
-                            className="flex-1 flex items-center justify-center text-stone-500 hover:text-red-500 py-1.5 rounded-lg hover:bg-white transition-colors cursor-pointer"
-                            title="Supprimer l'arbre"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Catalog vs Legacy Status Banner + Validated Re-attachment */}
-                      {selectedTreeLinkInfo && (
-                        <div className={`mb-4 rounded-xl border p-3 text-xs space-y-2.5 ${
-                          selectedTreeLinkInfo.status === 'catalog'
-                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
-                            : 'bg-amber-50/90 border-amber-300 text-amber-950'
-                        }`}>
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-start gap-2 min-w-0">
-                              {selectedTreeLinkInfo.status === 'catalog' ? (
-                                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                              ) : (
-                                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                              )}
-                              <div className="min-w-0">
-                                <div className="font-bold flex items-center gap-1.5 flex-wrap">
-                                  <span>
-                                    {selectedTreeLinkInfo.status === 'catalog'
-                                      ? 'Lié au Catalogue des Plantes'
-                                      : selectedTreeLinkInfo.status === 'category_disabled'
-                                        ? 'Catégorie exclue du plan'
-                                        : 'Ancienne fiche (hors catalogue)'}
-                                  </span>
+                    const infosBlock = (
+                      <div className="space-y-3">
+                        {/* Catalog vs Legacy Status Banner + Validated Re-attachment */}
+                        {selectedTreeLinkInfo && (
+                          <div className={`rounded-xl border p-3 text-xs space-y-2.5 ${
+                            selectedTreeLinkInfo.status === 'catalog'
+                              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                              : 'bg-amber-50/90 border-amber-300 text-amber-950'
+                          }`}>
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-start gap-2 min-w-0">
+                                {selectedTreeLinkInfo.status === 'catalog' ? (
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                ) : (
+                                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="font-bold flex items-center gap-1.5 flex-wrap">
+                                    <span>
+                                      {selectedTreeLinkInfo.status === 'catalog'
+                                        ? 'Lié au Catalogue des Plantes'
+                                        : selectedTreeLinkInfo.status === 'category_disabled'
+                                          ? 'Catégorie exclue du plan'
+                                          : 'Ancienne fiche (hors catalogue)'}
+                                    </span>
+                                  </div>
+                                  <p className={`text-[11px] mt-0.5 leading-snug ${
+                                    selectedTreeLinkInfo.status === 'catalog' ? 'text-emerald-800' : 'text-amber-800'
+                                  }`}>
+                                    {selectedTreeLinkInfo.reason}
+                                  </p>
                                 </div>
-                                <p className={`text-[11px] mt-0.5 leading-snug ${
-                                  selectedTreeLinkInfo.status === 'catalog' ? 'text-emerald-800' : 'text-amber-800'
-                                }`}>
-                                  {selectedTreeLinkInfo.reason}
-                                </p>
                               </div>
                             </div>
-                          </div>
 
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {selectedTreeLinkInfo.matchedEnc && setCurrentView && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openPlantInCatalog(
-                                    selectedTreeLinkInfo.matchedEnc.name,
-                                    selectedTreeLinkInfo.matchedEnc.id,
-                                    'varieties'
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-stone-50 text-stone-700 border border-stone-200 font-medium transition-colors cursor-pointer"
-                              >
-                                <BookOpen className="w-3 h-3 text-emerald-600" />
-                                <span>Voir la fiche Catalogue</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setShowReattachPanel(prev => !prev)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold transition-colors cursor-pointer ${
-                                selectedTreeLinkInfo.status === 'catalog'
-                                  ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800'
-                                  : 'bg-amber-600 hover:bg-amber-700 text-white shadow-2xs'
-                              }`}
-                            >
-                              <Link2 className="w-3 h-3" />
-                              <span>
-                                {showReattachPanel
-                                  ? 'Masquer le rattachement'
-                                  : selectedTreeLinkInfo.status === 'catalog'
-                                    ? 'Changer de variété Catalogue'
-                                    : 'Rattacher au Catalogue'}
-                              </span>
-                            </button>
-                            {unlinkedTreesInTerrain.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={selectNextUnlinkedTree}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 font-semibold transition-colors cursor-pointer"
-                                title="Passer à l'arbre suivant à rattacher sur ce terrain"
-                              >
-                                <span>Suivant ({unlinkedTreesInTerrain.length})</span>
-                                <ArrowRight className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-
-                          {reattachFeedback && (
-                            <div className="p-2 rounded-lg bg-emerald-100 border border-emerald-300 text-emerald-900 font-semibold flex items-center gap-1.5">
-                              <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                              <span>{reattachFeedback}</span>
-                            </div>
-                          )}
-
-                          {showReattachPanel && (
-                            <div className="pt-2.5 border-t border-stone-200/80 space-y-2.5 bg-white/90 rounded-xl p-2.5">
-                              <div className="font-semibold text-stone-800 text-[11px] uppercase tracking-wider">
-                                Attribution & Validation Catalogue
-                              </div>
-
-                              <div>
-                                <label className="block text-[11px] font-medium text-stone-600 mb-1">
-                                  1. Espèce du Catalogue
-                                </label>
-                                <select
-                                  value={reattachSpecies}
-                                  onChange={(e) => {
-                                    const nextSp = e.target.value;
-                                    setReattachSpecies(nextSp);
-                                    const nextVars = getCatalogVarietyObjectsForSpecies(nextSp);
-                                    const exactVar = selectedTreeDetails.variety
-                                      ? nextVars.find(
-                                          (v: any) =>
-                                            (v.value || '').toLowerCase().trim() ===
-                                            selectedTreeDetails.variety.toLowerCase().trim()
-                                        )
-                                      : undefined;
-                                    setReattachVariety(exactVar?.value || '');
-                                  }}
-                                  className="w-full px-2.5 py-1.5 rounded-lg border border-stone-300 text-xs bg-white text-stone-900 focus:ring-2 focus:ring-emerald-500 outline-none"
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {selectedTreeLinkInfo.matchedEnc && setCurrentView && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openPlantInCatalog(
+                                      selectedTreeLinkInfo.matchedEnc.name,
+                                      selectedTreeLinkInfo.matchedEnc.id,
+                                      'varieties'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-stone-50 text-stone-700 border border-stone-200 font-medium transition-colors cursor-pointer"
                                 >
-                                  <option value="">-- Sélectionner une espèce du Catalogue --</option>
-                                  {catalogOrchardSpecies.map((sp) => (
-                                    <option key={sp.id} value={sp.name}>
-                                      {sp.name} ({sp.category})
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
+                                  <BookOpen className="w-3 h-3 text-emerald-600" />
+                                  <span>Voir la fiche Catalogue</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setShowReattachPanel(prev => !prev)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold transition-colors cursor-pointer ${
+                                  selectedTreeLinkInfo.status === 'catalog'
+                                    ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800'
+                                    : 'bg-amber-600 hover:bg-amber-700 text-white shadow-2xs'
+                                }`}
+                              >
+                                <Link2 className="w-3 h-3" />
+                                <span>
+                                  {showReattachPanel
+                                    ? 'Masquer le rattachement'
+                                    : selectedTreeLinkInfo.status === 'catalog'
+                                      ? 'Changer de variété Catalogue'
+                                      : 'Rattacher au Catalogue'}
+                                </span>
+                              </button>
+                              {unlinkedTreesInTerrain.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={selectNextUnlinkedTree}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 font-semibold transition-colors cursor-pointer"
+                                  title="Passer à l'arbre suivant à rattacher sur ce terrain"
+                                >
+                                  <span>Suivant ({unlinkedTreesInTerrain.length})</span>
+                                  <ArrowRight className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
 
-                              {reattachSpecies && (() => {
-                                const catalogVars = getCatalogVarietyObjectsForSpecies(reattachSpecies);
-                                const targetSp = catalogOrchardSpecies.find(
-                                  (s) => s.name.toLowerCase() === reattachSpecies.toLowerCase()
-                                );
-                                const bestFuzzyVar =
-                                  selectedTreeDetails.variety && !reattachVariety
-                                    ? catalogVars
-                                        .map((v: any) => ({
-                                          item: v,
-                                          score: computeVarietySimilarity(
-                                            selectedTreeDetails.variety,
-                                            v.value || ''
-                                          ),
-                                        }))
-                                        .sort((a, b) => b.score - a.score)
-                                        .find((r) => r.score >= 60)
+                            {reattachFeedback && (
+                              <div className="p-2 rounded-lg bg-emerald-100 border border-emerald-300 text-emerald-900 font-semibold flex items-center gap-1.5">
+                                <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                                <span>{reattachFeedback}</span>
+                              </div>
+                            )}
+
+                            {showReattachPanel && (
+                              <div className="pt-2.5 border-t border-stone-200/80 space-y-2.5 bg-white/90 rounded-xl p-2.5">
+                                <div className="font-semibold text-stone-800 text-[11px] uppercase tracking-wider">
+                                  Attribution & Validation Catalogue
+                                </div>
+
+                                <div>
+                                  <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                                    1. Espèce du Catalogue
+                                  </label>
+                                  <select
+                                    value={reattachSpecies}
+                                    onChange={(e) => {
+                                      const nextSp = e.target.value;
+                                      setReattachSpecies(nextSp);
+                                      const nextVars = getCatalogVarietyObjectsForSpecies(nextSp);
+                                      const exactVar = selectedTreeDetails.variety
+                                        ? nextVars.find(
+                                            (v: any) =>
+                                              (v.value || '').toLowerCase().trim() ===
+                                              selectedTreeDetails.variety.toLowerCase().trim()
+                                          )
+                                        : undefined;
+                                      setReattachVariety(exactVar?.value || '');
+                                    }}
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-300 text-xs bg-white text-stone-900 focus:ring-2 focus:ring-emerald-500 outline-none"
+                                  >
+                                    <option value="">-- Sélectionner une espèce du Catalogue --</option>
+                                    {catalogOrchardSpecies.map((sp) => (
+                                      <option key={sp.id} value={sp.name}>
+                                        {sp.name} ({sp.category})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                {reattachSpecies && (() => {
+                                  const catalogVars = getCatalogVarietyObjectsForSpecies(reattachSpecies);
+                                  const targetSp = catalogOrchardSpecies.find(
+                                    (s) => s.name.toLowerCase() === reattachSpecies.toLowerCase()
+                                  );
+                                  const bestFuzzyVar =
+                                    selectedTreeDetails.variety && !reattachVariety
+                                      ? catalogVars
+                                          .map((v: any) => ({
+                                            item: v,
+                                            score: computeVarietySimilarity(
+                                              selectedTreeDetails.variety,
+                                              v.value || ''
+                                            ),
+                                          }))
+                                          .sort((a, b) => b.score - a.score)
+                                          .find((r) => r.score >= 60)
+                                      : undefined;
+
+                                  const selectedVarObj = reattachVariety
+                                    ? catalogVars.find(
+                                        (v: any) =>
+                                          (v.value || '').toLowerCase() === reattachVariety.toLowerCase()
+                                      )
                                     : undefined;
 
-                                const selectedVarObj = reattachVariety
-                                  ? catalogVars.find(
-                                      (v: any) =>
-                                        (v.value || '').toLowerCase() === reattachVariety.toLowerCase()
-                                    )
-                                  : undefined;
+                                  const canValidate =
+                                    Boolean(targetSp) &&
+                                    (catalogVars.length === 0 || Boolean(selectedVarObj));
 
-                                const canValidate =
-                                  Boolean(targetSp) &&
-                                  (catalogVars.length === 0 || Boolean(selectedVarObj));
+                                  const alreadyPlacedForVar = selectedVarObj
+                                    ? treesInCurrentTerrain.filter(
+                                        (t: any) =>
+                                          t.id !== selectedTreeDetails.id &&
+                                          (t.species || '').toLowerCase().trim() ===
+                                            reattachSpecies.toLowerCase().trim() &&
+                                          (t.variety || '').toLowerCase().trim() ===
+                                            (selectedVarObj.value || '').toLowerCase().trim()
+                                      ).length
+                                    : 0;
+                                  const declaredQty = selectedVarObj
+                                    ? Math.max(1, Number(selectedVarObj.attributes?.quantity ?? 1) || 1)
+                                    : 1;
+                                  const varPlantings = selectedVarObj
+                                    ? getVarietyPlantings(selectedVarObj.attributes)
+                                    : [];
+                                  const firstRootstock = varPlantings.find((p) => p.rootstock)?.rootstock;
+                                  const firstDate = varPlantings.find((p) => p.datePlanted)?.datePlanted;
 
-                                const alreadyPlacedForVar = selectedVarObj
-                                  ? treesInCurrentTerrain.filter(
-                                      (t: any) =>
-                                        t.id !== selectedTreeDetails.id &&
-                                        (t.species || '').toLowerCase().trim() ===
-                                          reattachSpecies.toLowerCase().trim() &&
-                                        (t.variety || '').toLowerCase().trim() ===
-                                          (selectedVarObj.value || '').toLowerCase().trim()
-                                    ).length
-                                  : 0;
-                                const declaredQty = selectedVarObj
-                                  ? Math.max(1, Number(selectedVarObj.attributes?.quantity ?? 1) || 1)
-                                  : 1;
-                                const varPlantings = selectedVarObj
-                                  ? getVarietyPlantings(selectedVarObj.attributes)
-                                  : [];
-                                const firstRootstock = varPlantings.find((p) => p.rootstock)?.rootstock;
-                                const firstDate = varPlantings.find((p) => p.datePlanted)?.datePlanted;
-
-                                return (
-                                  <>
-                                    <div>
-                                      <label className="block text-[11px] font-medium text-stone-600 mb-1">
-                                        2. Variété du Catalogue ({catalogVars.length} disponible{catalogVars.length > 1 ? 's' : ''})
-                                      </label>
-                                      {catalogVars.length > 0 ? (
-                                        <select
-                                          value={reattachVariety}
-                                          onChange={(e) => setReattachVariety(e.target.value)}
-                                          className="w-full px-2.5 py-1.5 rounded-lg border border-stone-300 text-xs bg-white text-stone-900 focus:ring-2 focus:ring-emerald-500 outline-none"
-                                        >
-                                          <option value="">-- Choisir la variété exacte --</option>
-                                          {catalogVars.map((v: any) => (
-                                            <option key={v.id} value={v.value}>
-                                              {v.value}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      ) : (
-                                        <div className="p-2 rounded-lg bg-stone-50 border border-stone-200 text-[11px] text-stone-600">
-                                          Aucune variété enregistrée pour « {reattachSpecies} » dans le Catalogue.
-                                        </div>
-                                      )}
-
-                                      {bestFuzzyVar && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setReattachVariety(bestFuzzyVar.item.value)}
-                                          className="mt-1.5 w-full text-left px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] flex items-center justify-between gap-2 cursor-pointer"
-                                        >
-                                          <span>
-                                            Suggestion proche : <strong>{bestFuzzyVar.item.value}</strong> ({bestFuzzyVar.score}%)
-                                          </span>
-                                          <span className="font-bold underline shrink-0">Sélectionner</span>
-                                        </button>
-                                      )}
-
-                                      {setCurrentView && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            openPlantInCatalog(
-                                              reattachSpecies,
-                                              targetSp?.encyclopediaId,
-                                              'varieties'
-                                            )
-                                          }
-                                          className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
-                                        >
-                                          <Plus className="w-3 h-3" />
-                                          <span>Variété manquante ? Ajouter dans le Catalogue des Plantes</span>
-                                        </button>
-                                      )}
-                                    </div>
-
-                                    {/* Before / After Validation Summary */}
-                                    {canValidate && (
-                                      <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 space-y-2">
-                                        <div className="text-[11px] font-bold text-emerald-900">
-                                          Vérification avant validation :
-                                        </div>
-                                        <div className="grid grid-cols-1 gap-1 text-[11px] bg-white rounded-md p-2 border border-emerald-100">
-                                          <div className="text-stone-500">
-                                            <span className="font-semibold text-stone-700">Actuel sur plan :</span>{' '}
-                                            {selectedTreeDetails.species} —{' '}
-                                            {selectedTreeDetails.variety || <em className="text-stone-400">(aucune)</em>}
-                                          </div>
-                                          <div className="text-emerald-800 font-semibold">
-                                            <span>Cible Catalogue :</span>{' '}
-                                            {targetSp?.name} — {selectedVarObj ? selectedVarObj.value : '(fiche espèce)'}
-                                          </div>
-                                        </div>
-
-                                        {selectedVarObj && (
-                                          <div className="text-[11px] text-stone-700 space-y-0.5">
-                                            <div>
-                                              • Quantité catalogue : <strong>{declaredQty}</strong> • Déjà sur le plan (autres) :{' '}
-                                              <strong>{alreadyPlacedForVar}</strong> → après validation :{' '}
-                                              <strong className={alreadyPlacedForVar + 1 > declaredQty ? 'text-amber-700' : 'text-emerald-700'}>
-                                                {alreadyPlacedForVar + 1} / {declaredQty}
-                                              </strong>
-                                            </div>
-                                            {firstRootstock && (
-                                              <div>
-                                                • Porte-greffe catalogue : <strong>{firstRootstock}</strong>
-                                              </div>
-                                            )}
-                                            {firstDate && (
-                                              <div>
-                                                • Date catalogue : <strong>{formatDateShortFR(firstDate) || firstDate}</strong>
-                                              </div>
-                                            )}
+                                  return (
+                                    <>
+                                      <div>
+                                        <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                                          2. Variété du Catalogue ({catalogVars.length} disponible{catalogVars.length > 1 ? 's' : ''})
+                                        </label>
+                                        {catalogVars.length > 0 ? (
+                                          <select
+                                            value={reattachVariety}
+                                            onChange={(e) => setReattachVariety(e.target.value)}
+                                            className="w-full px-2.5 py-1.5 rounded-lg border border-stone-300 text-xs bg-white text-stone-900 focus:ring-2 focus:ring-emerald-500 outline-none"
+                                          >
+                                            <option value="">-- Choisir la variété exacte --</option>
+                                            {catalogVars.map((v: any) => (
+                                              <option key={v.id} value={v.value}>
+                                                {v.value}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        ) : (
+                                          <div className="p-2 rounded-lg bg-stone-50 border border-stone-200 text-[11px] text-stone-600">
+                                            Aucune variété enregistrée pour « {reattachSpecies} » dans le Catalogue.
                                           </div>
                                         )}
 
-                                        <button
-                                          type="button"
-                                          onClick={handleValidateReattach}
-                                          className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-                                        >
-                                          <CheckCircle2 className="w-4 h-4" />
-                                          <span>Valider ce rattachement au Catalogue</span>
-                                        </button>
+                                        {bestFuzzyVar && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setReattachVariety(bestFuzzyVar.item.value)}
+                                            className="mt-1.5 w-full text-left px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] flex items-center justify-between gap-2 cursor-pointer"
+                                          >
+                                            <span>
+                                              Suggestion proche : <strong>{bestFuzzyVar.item.value}</strong> ({bestFuzzyVar.score}%)
+                                            </span>
+                                            <span className="font-bold underline shrink-0">Sélectionner</span>
+                                          </button>
+                                        )}
+
+                                        {setCurrentView && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              openPlantInCatalog(
+                                                reattachSpecies,
+                                                targetSp?.encyclopediaId,
+                                                'varieties'
+                                              )
+                                            }
+                                            className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                                          >
+                                            <Plus className="w-3 h-3" />
+                                            <span>Variété manquante ? Ajouter dans le Catalogue des Plantes</span>
+                                          </button>
+                                        )}
                                       </div>
-                                    )}
-                                  </>
-                                );
-                              })()}
+
+                                      {canValidate && (
+                                        <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 space-y-2">
+                                          <div className="text-[11px] font-bold text-emerald-900">
+                                            Vérification avant validation :
+                                          </div>
+                                          <div className="grid grid-cols-1 gap-1 text-[11px] bg-white rounded-md p-2 border border-emerald-100">
+                                            <div className="text-stone-500">
+                                              <span className="font-semibold text-stone-700">Actuel sur plan :</span>{' '}
+                                              {selectedTreeDetails.species} —{' '}
+                                              {selectedTreeDetails.variety || <em className="text-stone-400">(aucune)</em>}
+                                            </div>
+                                            <div className="text-emerald-800 font-semibold">
+                                              <span>Cible Catalogue :</span>{' '}
+                                              {targetSp?.name} — {selectedVarObj ? selectedVarObj.value : '(fiche espèce)'}
+                                            </div>
+                                          </div>
+
+                                          {selectedVarObj && (
+                                            <div className="text-[11px] text-stone-700 space-y-0.5">
+                                              <div>
+                                                • Quantité catalogue : <strong>{declaredQty}</strong> • Déjà sur le plan (autres) :{' '}
+                                                <strong>{alreadyPlacedForVar}</strong> → après validation :{' '}
+                                                <strong className={alreadyPlacedForVar + 1 > declaredQty ? 'text-amber-700' : 'text-emerald-700'}>
+                                                  {alreadyPlacedForVar + 1} / {declaredQty}
+                                                </strong>
+                                              </div>
+                                              {firstRootstock && (
+                                                <div>
+                                                  • Porte-greffe catalogue : <strong>{firstRootstock}</strong>
+                                                </div>
+                                              )}
+                                              {firstDate && (
+                                                <div>
+                                                  • Date catalogue : <strong>{formatDateShortFR(firstDate) || firstDate}</strong>
+                                                </div>
+                                              )}
+                                            </div>
+                                          )}
+
+                                          <button
+                                            type="button"
+                                            onClick={handleValidateReattach}
+                                            className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                                          >
+                                            <CheckCircle2 className="w-4 h-4" />
+                                            <span>Valider ce rattachement au Catalogue</span>
+                                          </button>
+                                        </div>
+                                      )}
+                                    </>
+                                  );
+                                })()}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {selectedTreeDetails.photo && (
+                          <img src={selectedTreeDetails.photo} alt={selectedTreeDetails.species} className="w-full h-44 object-cover rounded-xl" />
+                        )}
+
+                        <div className="space-y-2 text-sm">
+                          {selectedTreeDetails.datePlanted && (
+                            <div className="flex justify-between py-2 border-b border-stone-100">
+                              <span className="text-stone-500">Planté le</span>
+                              <span className="font-medium text-stone-900">
+                                {new Date(selectedTreeDetails.datePlanted).toLocaleDateString('fr-FR')}
+                              </span>
+                            </div>
+                          )}
+                          {(() => {
+                            const catPlantings = selectedTreeLinkInfo?.matchedVar
+                              ? getVarietyPlantings(selectedTreeLinkInfo.matchedVar.attributes)
+                              : [];
+                            const displayedRootstock =
+                              (selectedTreeDetails.rootstock || '').trim() ||
+                              (catPlantings.length === 1 ? catPlantings[0]?.rootstock : '') ||
+                              '';
+                            if (!displayedRootstock) return null;
+                            return (
+                              <div className="flex justify-between gap-2 py-2 border-b border-stone-100">
+                                <span className="text-stone-500 shrink-0">Porte-greffe</span>
+                                <span className="font-medium text-emerald-800 text-right truncate">
+                                  {displayedRootstock}
+                                </span>
+                              </div>
+                            );
+                          })()}
+                          <div className="flex items-center justify-between gap-2 py-2 border-b border-stone-100 flex-wrap">
+                            <span className="text-stone-500">Envergure (Catalogue)</span>
+                            {isEditingInline ? (
+                              <form
+                                onSubmit={async (e) => {
+                                  e.preventDefault();
+                                  const parsed = parsePositiveSpacingCm(inlineSpacingEdit.value);
+                                  if (!parsed) return;
+                                  await saveTreeCatalogSpacing(selectedTreeDetails, parsed);
+                                  setInlineSpacingEdit(null);
+                                }}
+                                className="flex items-center gap-1"
+                              >
+                                <input
+                                  type="number"
+                                  min="40"
+                                  step="10"
+                                  autoFocus
+                                  value={inlineSpacingEdit.value}
+                                  onChange={(e) => setInlineSpacingEdit({ treeId: selectedTreeDetails.id, value: e.target.value })}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') setInlineSpacingEdit(null);
+                                  }}
+                                  className="w-20 px-2 py-1 text-xs font-semibold rounded-md border border-emerald-300 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-right"
+                                />
+                                <span className="text-xs text-stone-500">cm</span>
+                                <button
+                                  type="submit"
+                                  className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                                  title="Enregistrer dans le Catalogue"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setInlineSpacingEdit(null)}
+                                  className="p-1 rounded-md bg-stone-100 hover:bg-stone-200 text-stone-600 cursor-pointer"
+                                  title="Annuler"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setInlineSpacingEdit({ treeId: selectedTreeDetails.id, value: String(resolvedCatalogSpacing) })}
+                                className="inline-flex items-center gap-1.5 font-medium text-stone-900 hover:text-emerald-700 px-2 py-0.5 rounded-md hover:bg-emerald-50 border border-transparent hover:border-emerald-200 transition-colors cursor-pointer"
+                                title="Cliquer pour modifier l'envergure directement dans le Catalogue"
+                              >
+                                <span>{resolvedCatalogSpacing} cm</span>
+                                <Edit2 className="w-3 h-3 text-stone-400" />
+                              </button>
+                            )}
+                          </div>
+                          {selectedTreeDetails.comments && (
+                            <div className="py-2">
+                              <span className="text-stone-500 block mb-1">Commentaires</span>
+                              <p className="text-stone-900 whitespace-pre-wrap">{selectedTreeDetails.comments}</p>
                             </div>
                           )}
                         </div>
-                      )}
 
-                      {selectedTreeDetails.photo && (
-                        <img src={selectedTreeDetails.photo} alt={selectedTreeDetails.species} className="w-full h-48 object-cover rounded-xl mb-4" />
-                      )}
-
-                      <div className="space-y-3 text-sm">
-                        {selectedTreeDetails.datePlanted && (
-                          <div className="flex justify-between py-2 border-b border-stone-100">
-                            <span className="text-stone-500">Planté le</span>
-                            <span className="font-medium text-stone-900">
-                              {new Date(selectedTreeDetails.datePlanted).toLocaleDateString('fr-FR')}
-                            </span>
-                          </div>
-                        )}
-                        {selectedTreeDetails.spacing && (
-                          <div className="flex justify-between py-2 border-b border-stone-100">
-                            <span className="text-stone-500">Envergure</span>
-                            <span className="font-medium text-stone-900">
-                              {selectedTreeDetails.spacing} cm
-                            </span>
-                          </div>
-                        )}
-                        {selectedTreeDetails.positionX !== undefined && (() => {
-                          const posX = Number(selectedTreeDetails.positionX) || 0;
-                          const posY = Number(selectedTreeDetails.positionY) || 0;
-                          const radius = getTreeRadiusCm(selectedTreeDetails, encyclopedia);
-                          const survey = computeTreeFullSurvey(
-                            posX,
-                            posY,
-                            radius,
-                            terrainGeometry,
-                            placedTrees,
-                            structuresInCurrentTerrain,
-                            encyclopedia,
-                            selectedTreeDetails.id
-                          );
-                          return (
-                            <div className="bg-stone-50/90 rounded-xl border border-stone-200/80 p-3 space-y-2.5 text-xs">
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span className="font-semibold text-stone-800 flex items-center gap-1.5">
-                                  <Ruler className="w-3.5 h-3.5 text-emerald-600" />
-                                  Relevé des cotes actuelles
-                                </span>
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => setShowSelectedCotes((v) => !v)}
-                                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
-                                      showSelectedCotes
-                                        ? 'bg-teal-50 border-teal-300 text-teal-800'
-                                        : 'bg-white border-stone-200 text-stone-500 hover:bg-stone-100'
-                                    }`}
-                                    title="Afficher ou masquer les flèches de cotes sur le plan"
-                                  >
-                                    {showSelectedCotes ? 'Flèches : ON' : 'Flèches : OFF'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(selectedTreeDetails.isLocked)}
-                                    onClick={() =>
-                                      openSurveyForTarget({
-                                        kind: 'selectedTree',
-                                        treeId: selectedTreeDetails.id,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-stone-300 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
-                                    title={
-                                      selectedTreeDetails.isLocked
-                                        ? "Déverrouillez l'arbre pour le recaler"
-                                        : 'Vérifier ou recalculer sa position à partir de nouvelles cotes'
-                                    }
-                                  >
-                                    <Compass className="w-3 h-3" />
-                                    <span>Vérifier / Recaler</span>
-                                  </button>
-                                </div>
-                              </div>
-
-                              <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono bg-white rounded-lg p-2 border border-stone-200/70">
-                                <div>G : <strong>{formatMetersLabel(survey.borders.left)}</strong></div>
-                                <div>D : <strong>{formatMetersLabel(survey.borders.right)}</strong></div>
-                                <div>H : <strong>{formatMetersLabel(survey.borders.top)}</strong></div>
-                                <div>B : <strong>{formatMetersLabel(survey.borders.bottom)}</strong></div>
-                              </div>
-
-                              {survey.structures.length > 0 && (
-                                <div className="space-y-1">
-                                  <div className="text-[10px] font-bold uppercase tracking-wider text-sky-800">
-                                    Éléments fixes proches
-                                  </div>
-                                  {survey.structures.map((st) => (
-                                    <div key={st.id} className="flex items-center justify-between gap-2 text-[11px]">
-                                      <span className="text-stone-700 truncate">{st.name}</span>
-                                      <span className="font-mono font-medium text-sky-800 shrink-0">
-                                        {st.isLandmark
-                                          ? `${formatMetersLabel(st.centerDistCm)}`
-                                          : `bord ${formatMetersLabel(st.edgeDistCm)}`}
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-
-                              {survey.trees.length > 0 && (
-                                <div className="space-y-1">
-                                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">
-                                    Arbres voisins (entraxe)
-                                  </div>
-                                  {survey.trees.map((tr) => (
-                                    <div key={tr.id} className="flex items-center justify-between gap-2 text-[11px]">
-                                      <span className="text-stone-700 truncate">{tr.name}</span>
-                                      <span className="font-mono shrink-0">
-                                        <strong>{formatMetersLabel(tr.centerDistCm)}</strong>{' '}
-                                        <span className={tr.isOverlapping ? 'text-red-600 font-semibold' : 'text-emerald-700'}>
-                                          ({tr.isOverlapping ? `${tr.edgeGapCm}cm` : `+${tr.edgeGapCm}cm`})
-                                        </span>
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })()}
-
-                        {/* Pollination — Who pollinates whom */}
                         {selectedTreePollinationAnalysis && (() => {
                           const {
                             targetProfile,
@@ -7410,7 +10125,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <div className="flex items-center justify-between gap-2 flex-wrap">
                                 <span className="font-semibold text-pink-900 flex items-center gap-1.5">
                                   <Flower2 className="w-3.5 h-3.5 text-pink-600" />
-                                  Pollinisation (qui pollinise qui)
+                                  Pollinisation
                                 </span>
                                 <div className="flex items-center gap-1.5">
                                   <button
@@ -7478,7 +10193,6 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 </div>
                               )}
 
-                              {/* Section 1: Who pollinates this tree */}
                               <div className="space-y-1.5">
                                 <div className="text-[10px] font-bold uppercase tracking-wider text-purple-900">
                                   Qui le pollinise ({pollinatedBy.length})
@@ -7546,7 +10260,6 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 )}
                               </div>
 
-                              {/* Section 2: Whom this tree pollinates */}
                               <div className="space-y-1.5">
                                 <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">
                                   Qui il pollinise ({pollinates.length})
@@ -7616,7 +10329,6 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 )}
                               </div>
 
-                              {/* Section 3: Same-species non-compatible */}
                               {sameFamilyIncompatibles.length > 0 && (
                                 <div className="pt-1.5 border-t border-pink-200/70 space-y-1.5">
                                   <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
@@ -7649,181 +10361,434 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </div>
                           );
                         })()}
-                        {selectedTreeDetails.comments && (
-                          <div className="py-2">
-                            <span className="text-stone-500 block mb-1">Commentaires</span>
-                            <p className="text-stone-900 whitespace-pre-wrap">{selectedTreeDetails.comments}</p>
-                          </div>
-                        )}
                       </div>
-                    </>
-                  )}
-                </div>
+                    );
 
-                {/* Notes Section (hidden in Pollination-only view) */}
-                {!showPollinationLayer && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-serif font-medium text-lg text-stone-900">Notes & Suivi</h3>
-                    <button 
-                      onClick={() => setShowNoteForm(!showNoteForm)}
-                      className="text-emerald-600 hover:text-emerald-700 text-sm font-medium flex items-center gap-1"
-                    >
-                      <Plus className="w-4 h-4" />
-                      Ajouter une note
-                    </button>
-                  </div>
-
-                  {showNoteForm && (
-                    <form onSubmit={handleAddNote} className="bg-white p-4 rounded-xl shadow-sm border border-emerald-200 border-dashed space-y-3">
-                      <textarea 
-                        value={newNoteText}
-                        onChange={e => setNewNoteText(e.target.value)}
-                        rows={2}
-                        className="w-full px-3 py-2 text-sm rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none resize-none"
-                        placeholder="Comment se porte cet arbre ?"
-                      />
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                          <label className="flex items-center gap-1.5 text-xs text-stone-600 hover:text-stone-900 cursor-pointer transition-colors">
-                            <Camera className="w-4 h-4" />
-                            <span>{newNotePhotos.length > 0 ? `${newNotePhotos.length} photo(s)` : 'Photo'}</span>
-                            <input type="file" accept="image/*" className="hidden" onChange={handleNotePhotoUpload} />
-                          </label>
-                          {newNotePhotos.length > 0 && (
-                            <button type="button" onClick={() => setNewNotePhotos([])} className="text-red-500 text-[10px] hover:underline">
-                              Retirer tout
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex gap-2">
-                          <button type="button" onClick={() => setShowNoteForm(false)} className="px-3 py-1 text-xs font-medium text-stone-600 hover:bg-stone-100 rounded-lg">
-                            Annuler
-                          </button>
-                          <button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 rounded-lg text-xs font-medium shadow-sm">
-                            Enregistrer
-                          </button>
-                        </div>
-                      </div>
-                    </form>
-                  )}
-
-                  <div className="space-y-3">
-                    {(!selectedTreeDetails.notes || selectedTreeDetails.notes.length === 0) ? (
-                      <p className="text-stone-400 italic text-sm text-center py-4">Aucune note pour cet arbre.</p>
-                    ) : (
-                      [...selectedTreeDetails.notes].sort((a, b) => {
-                        const ta = parseSafeDate(getNoteLatestDate(a.date, a.updates))?.getTime() ?? 0;
-                        const tb = parseSafeDate(getNoteLatestDate(b.date, b.updates))?.getTime() ?? 0;
-                        return tb - ta;
-                      }).map((note) => {
-                        const sortedUpdates = getSortedUpdates(note.updates);
-                        const latestDate = getNoteLatestDate(note.date, sortedUpdates);
-                        const hasUpdates = sortedUpdates.length > 0;
-                        return (
-                        <div key={note.id} className="bg-white p-4 rounded-xl shadow-sm border border-stone-200/60">
-                          <div className="flex items-center justify-between mb-2 gap-2 flex-wrap">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              {hasUpdates ? (
-                                <>
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 inline-flex items-center gap-1">
-                                    <History className="w-3 h-3 text-amber-600" />
-                                    MÀJ : {formatDateShortFR(latestDate)} ({sortedUpdates.length})
-                                  </span>
-                                  <time className="text-[11px] font-medium text-stone-500">
-                                    Orig. : {formatDateShortFR(note.date) || new Date(note.date).toLocaleDateString('fr-FR')}
-                                  </time>
-                                </>
-                              ) : (
-                                <time className="text-xs font-medium text-emerald-600">
-                                  {formatDateShortFR(note.date) || new Date(note.date).toLocaleDateString('fr-FR')}
-                                </time>
-                              )}
+                    const cotesBlock = selectedTreeDetails.positionX !== undefined ? (() => {
+                      const posX = Number(selectedTreeDetails.positionX) || 0;
+                      const posY = Number(selectedTreeDetails.positionY) || 0;
+                      const radius = getTreeRadiusCm(selectedTreeDetails, encyclopedia, config, placedTrees);
+                      const survey = computeTreeFullSurvey(
+                        posX,
+                        posY,
+                        radius,
+                        terrainGeometry,
+                        placedTrees,
+                        structuresInCurrentTerrain,
+                        encyclopedia,
+                        selectedTreeDetails.id,
+                        config
+                      );
+                      return (
+                        <div className="bg-stone-50/90 rounded-xl border border-stone-200/80 p-3 space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-semibold text-stone-800 flex items-center gap-1.5">
+                              <Ruler className="w-3.5 h-3.5 text-emerald-600" />
+                              Relevé des cotes actuelles
+                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const curr = note.successStatus || 'none';
-                                  const next: 'none' | 'success' | 'failure' = curr === 'none' ? 'success' : curr === 'success' ? 'failure' : 'none';
-                                  handleSetTreeNoteSuccess(note.id, next);
-                                }}
-                                title="Cliquer pour changer le statut (Réussite / Échec / Sans statut)"
-                                className={`text-[10px] px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1 transition-all cursor-pointer ${
-                                  note.successStatus === 'success'
-                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                                    : note.successStatus === 'failure'
-                                    ? 'bg-red-50 text-red-700 border border-red-200 hover:bg-red-100'
-                                    : 'bg-stone-100 text-stone-500 hover:bg-stone-200/60'
-                                }`}
+                                disabled={Boolean(selectedTreeDetails.isLocked)}
+                                onClick={() =>
+                                  openSurveyForTarget({
+                                    kind: 'selectedTree',
+                                    treeId: selectedTreeDetails.id,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-stone-300 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+                                title={
+                                  selectedTreeDetails.isLocked
+                                    ? "Déverrouillez l'arbre pour le recaler"
+                                    : 'Vérifier ou recalculer sa position à partir de nouvelles cotes'
+                                }
                               >
-                                {note.successStatus === 'success' && <CheckCircle2 className="w-3 h-3 text-emerald-600" />}
-                                {note.successStatus === 'failure' && <XCircle className="w-3 h-3 text-red-600" />}
-                                {note.successStatus === 'success' ? 'Réussite' : note.successStatus === 'failure' ? 'Échec' : 'Sans statut'}
-                              </button>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setFollowUpNoteId(note.id)}
-                                className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors inline-flex items-center gap-1"
-                                title="Ajouter ou consulter le suivi daté"
-                              >
-                                <History className="w-3 h-3" />
-                                <span>+ Suivi</span>
-                              </button>
-                              <button 
-                                onClick={() => {
-                                  setConfirmState({
-                                    isOpen: true,
-                                    title: 'Supprimer la note',
-                                    message: 'Voulez-vous vraiment supprimer cette note ?',
-                                    isDanger: true,
-                                    onConfirm: async () => {
-                                      await fb.update("trees", selectedTreeId!, {
-                                        notes: selectedTreeDetails.notes!.filter(n => n.id !== note.id)
-                                      });
-                                    }
-                                  });
-                                }}
-                                className="text-stone-400 hover:text-red-500 transition-colors p-0.5"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Compass className="w-3 h-3" />
+                                <span>Vérifier / Recaler</span>
                               </button>
                             </div>
                           </div>
-                          {note.text && <p className="text-stone-700 text-sm whitespace-pre-wrap mb-2">{note.text}</p>}
-                          {hasUpdates && (
-                            <div className="mt-2 pt-2 border-t border-amber-100 space-y-1.5 border-l-2 border-amber-300 pl-2.5 ml-0.5 mb-2">
-                              {sortedUpdates.map(u => (
-                                <div key={u.id} className="text-xs text-stone-700 bg-amber-50/60 rounded-lg px-2 py-1.5 border border-amber-100">
-                                  <span className="inline-block font-bold text-amber-900 bg-amber-100/80 px-1.5 py-0.5 rounded text-[10px] mr-1.5">
-                                    {formatDateShortFR(u.date) || u.date}
+
+                          <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono bg-white rounded-lg p-2 border border-stone-200/70">
+                            <div>G : <strong>{formatMetersLabel(survey.borders.left)}</strong></div>
+                            <div>D : <strong>{formatMetersLabel(survey.borders.right)}</strong></div>
+                            <div>H : <strong>{formatMetersLabel(survey.borders.top)}</strong></div>
+                            <div>B : <strong>{formatMetersLabel(survey.borders.bottom)}</strong></div>
+                          </div>
+
+                          {survey.structures.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-800">
+                                Éléments fixes proches
+                              </div>
+                              {survey.structures.map((st) => (
+                                <div key={st.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-stone-700 truncate">{st.name}</span>
+                                  <span className="font-mono font-medium text-sky-800 shrink-0">
+                                    {st.isLandmark
+                                      ? `${formatMetersLabel(st.centerDistCm)}`
+                                      : `bord ${formatMetersLabel(st.edgeDistCm)}`}
                                   </span>
-                                  <span className="whitespace-pre-wrap">{u.text}</span>
                                 </div>
                               ))}
                             </div>
                           )}
-                          {note.photos && note.photos.length > 0 && (
-                            <div className="grid grid-cols-2 gap-2">
-                              {note.photos.map((photo, index) => (
-                                <img key={index} src={photo} alt="Note" className="rounded-lg border border-stone-100" />
+
+                          {survey.trees.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">
+                                Arbres voisins (entraxe)
+                              </div>
+                              {survey.trees.map((tr) => (
+                                <div key={tr.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-stone-700 truncate">{tr.name}</span>
+                                  <span className="font-mono shrink-0">
+                                    <strong>{formatMetersLabel(tr.centerDistCm)}</strong>{' '}
+                                    <span className={tr.isOverlapping ? 'text-red-600 font-semibold' : 'text-emerald-700'}>
+                                      ({tr.isOverlapping ? `${tr.edgeGapCm}cm` : `+${tr.edgeGapCm}cm`})
+                                    </span>
+                                  </span>
+                                </div>
                               ))}
                             </div>
                           )}
                         </div>
-                        );
-                      })
-                    )}
-                  </div>
+                      );
+                    })() : (
+                      <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-500 italic">
+                        Positionnez cet arbre sur le plan pour afficher ses cotes.
+                      </div>
+                    );
+
+                    const notesBlock = (
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-serif font-medium text-base text-stone-900">Notes & Suivi</h3>
+                          <button 
+                            type="button"
+                            onClick={() => setShowNoteForm(!showNoteForm)}
+                            className="text-emerald-600 hover:text-emerald-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Ajouter une note
+                          </button>
+                        </div>
+
+                        {showNoteForm && (
+                          <form onSubmit={handleAddNote} className="bg-stone-50 p-3.5 rounded-xl border border-emerald-200 border-dashed space-y-3">
+                            <textarea 
+                              value={newNoteText}
+                              onChange={e => setNewNoteText(e.target.value)}
+                              rows={2}
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-stone-200 bg-white focus:ring-2 focus:ring-emerald-500 outline-none resize-none"
+                              placeholder="Comment se porte cet arbre ?"
+                            />
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-3">
+                                <label className="flex items-center gap-1.5 text-xs text-stone-600 hover:text-stone-900 cursor-pointer transition-colors">
+                                  <Camera className="w-4 h-4" />
+                                  <span>{newNotePhotos.length > 0 ? `${newNotePhotos.length} photo(s)` : 'Photo'}</span>
+                                  <input type="file" accept="image/*" className="hidden" onChange={handleNotePhotoUpload} />
+                                </label>
+                                {newNotePhotos.length > 0 && (
+                                  <button type="button" onClick={() => setNewNotePhotos([])} className="text-red-500 text-[10px] hover:underline">
+                                    Retirer tout
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex gap-2">
+                                <button type="button" onClick={() => setShowNoteForm(false)} className="px-3 py-1 text-xs font-medium text-stone-600 hover:bg-stone-200 rounded-lg">
+                                  Annuler
+                                </button>
+                                <button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 rounded-lg text-xs font-medium shadow-sm">
+                                  Enregistrer
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        )}
+
+                        <div className="space-y-3">
+                          {(!selectedTreeDetails.notes || selectedTreeDetails.notes.length === 0) ? (
+                            <p className="text-stone-400 italic text-xs text-center py-4 bg-stone-50/70 rounded-xl border border-stone-100">Aucune note pour cet arbre.</p>
+                          ) : (
+                            [...selectedTreeDetails.notes].sort((a, b) => {
+                              const ta = parseSafeDate(getNoteLatestDate(a.date, a.updates))?.getTime() ?? 0;
+                              const tb = parseSafeDate(getNoteLatestDate(b.date, b.updates))?.getTime() ?? 0;
+                              return tb - ta;
+                            }).map((note) => {
+                              const sortedUpdates = getSortedUpdates(note.updates);
+                              const latestDate = getNoteLatestDate(note.date, sortedUpdates);
+                              const hasUpdates = sortedUpdates.length > 0;
+                              return (
+                                <div key={note.id} className="bg-stone-50/80 p-3.5 rounded-xl border border-stone-200/70">
+                                  <div className="flex items-center justify-between mb-2 gap-2 flex-wrap">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      {hasUpdates ? (
+                                        <>
+                                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 inline-flex items-center gap-1">
+                                            <History className="w-3 h-3 text-amber-600" />
+                                            MÀJ : {formatDateShortFR(latestDate)} ({sortedUpdates.length})
+                                          </span>
+                                          <time className="text-[11px] font-medium text-stone-500">
+                                            Orig. : {formatDateShortFR(note.date) || new Date(note.date).toLocaleDateString('fr-FR')}
+                                          </time>
+                                        </>
+                                      ) : (
+                                        <time className="text-xs font-medium text-emerald-600">
+                                          {formatDateShortFR(note.date) || new Date(note.date).toLocaleDateString('fr-FR')}
+                                        </time>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const curr = note.successStatus || 'none';
+                                          const next: 'none' | 'success' | 'failure' = curr === 'none' ? 'success' : curr === 'success' ? 'failure' : 'none';
+                                          handleSetTreeNoteSuccess(note.id, next);
+                                        }}
+                                        title="Cliquer pour changer le statut (Réussite / Échec / Sans statut)"
+                                        className={`text-[10px] px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1 transition-all cursor-pointer ${
+                                          note.successStatus === 'success'
+                                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                                            : note.successStatus === 'failure'
+                                            ? 'bg-red-50 text-red-700 border border-red-200 hover:bg-red-100'
+                                            : 'bg-white text-stone-500 border border-stone-200 hover:bg-stone-100'
+                                        }`}
+                                      >
+                                        {note.successStatus === 'success' && <CheckCircle2 className="w-3 h-3 text-emerald-600" />}
+                                        {note.successStatus === 'failure' && <XCircle className="w-3 h-3 text-red-600" />}
+                                        {note.successStatus === 'success' ? 'Réussite' : note.successStatus === 'failure' ? 'Échec' : 'Sans statut'}
+                                      </button>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => setFollowUpNoteId(note.id)}
+                                        className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors inline-flex items-center gap-1"
+                                        title="Ajouter ou consulter le suivi daté"
+                                      >
+                                        <History className="w-3 h-3" />
+                                        <span>+ Suivi</span>
+                                      </button>
+                                      <button 
+                                        onClick={() => {
+                                          setConfirmState({
+                                            isOpen: true,
+                                            title: 'Supprimer la note',
+                                            message: 'Voulez-vous vraiment supprimer cette note ?',
+                                            isDanger: true,
+                                            onConfirm: async () => {
+                                              await fb.update("trees", selectedTreeId!, {
+                                                notes: selectedTreeDetails.notes!.filter(n => n.id !== note.id)
+                                              });
+                                            }
+                                          });
+                                        }}
+                                        className="text-stone-400 hover:text-red-500 transition-colors p-0.5"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {note.text && <p className="text-stone-700 text-sm whitespace-pre-wrap mb-2">{note.text}</p>}
+                                  {hasUpdates && (
+                                    <div className="mt-2 pt-2 border-t border-amber-100 space-y-1.5 border-l-2 border-amber-300 pl-2.5 ml-0.5 mb-2">
+                                      {sortedUpdates.map(u => (
+                                        <div key={u.id} className="text-xs text-stone-700 bg-amber-50/60 rounded-lg px-2 py-1.5 border border-amber-100">
+                                          <span className="inline-block font-bold text-amber-900 bg-amber-100/80 px-1.5 py-0.5 rounded text-[10px] mr-1.5">
+                                            {formatDateShortFR(u.date) || u.date}
+                                          </span>
+                                          <span className="whitespace-pre-wrap">{u.text}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {note.photos && note.photos.length > 0 && (
+                                    <div className="grid grid-cols-2 gap-2">
+                                      {note.photos.map((photo, index) => (
+                                        <img key={index} src={photo} alt="Note" className="rounded-lg border border-stone-100" />
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    );
+
+                    return (
+                      <>
+                        <div className="flex items-center justify-between gap-2 pb-2.5 mb-3 border-b border-stone-100">
+                          {totalRemainingPlantsToPlace > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedTreeId(null);
+                                setIsEditingTree(false);
+                              }}
+                              className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800 hover:underline cursor-pointer"
+                            >
+                              <Sprout className="w-3.5 h-3.5 shrink-0" />
+                              <span>← Liste à positionner ({totalRemainingPlantsToPlace})</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
+                              Fiche arbre
+                            </span>
+                          )}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {renderPanelLayoutToggle()}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedTreeId(null)}
+                              className="p-1 rounded-lg text-stone-400 hover:text-stone-600 hover:bg-stone-100 transition-colors cursor-pointer"
+                              title="Fermer la fiche"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className={detailsPanelPosition === 'bottom' ? 'flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-4 border-b border-stone-100' : 'space-y-3 mb-3'}>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 mb-0.5 flex-wrap">
+                              <h2 className="text-xl font-medium text-stone-900 break-words">{selectedTreeDetails.species}</h2>
+                              {selectedTreeDetails.isLocked && (
+                                <span className="px-2 py-0.5 bg-amber-50 text-amber-600 text-[10px] font-bold uppercase tracking-wider rounded-full border border-amber-100 flex items-center gap-1 shrink-0">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Figé
+                                </span>
+                              )}
+                            </div>
+                            {selectedTreeDetails.variety ? (
+                              <p className="text-stone-600 font-medium text-sm break-words">{selectedTreeDetails.variety}</p>
+                            ) : (
+                              <p className="text-stone-400 italic text-xs">Aucune variété attribuée</p>
+                            )}
+                          </div>
+
+                          <div className={`flex items-center justify-between gap-1 bg-stone-50 p-1 rounded-xl border border-stone-200/70 ${detailsPanelPosition === 'bottom' ? 'lg:w-auto lg:min-w-[300px] shrink-0' : ''}`}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (selectedTreeDetails.species || '').toLowerCase().trim());
+                                const varPlantings = selectedTreeLinkInfo?.matchedVar
+                                  ? getVarietyPlantings(selectedTreeLinkInfo.matchedVar.attributes)
+                                  : [];
+                                const distinctRs = Array.from(new Set(varPlantings.map(p => (p.rootstock || '').trim()).filter(Boolean)));
+                                const fallbackRootstock = distinctRs.length === 1 ? distinctRs[0] : '';
+                                setIsEditingTree(true);
+                                setEditTreeData({
+                                  ...selectedTreeDetails,
+                                  rootstock: selectedTreeDetails.rootstock || fallbackRootstock,
+                                  spacing: resolveTreeSpacingCm(selectedTreeDetails, encyclopedia, config, placedTrees),
+                                  color: encEntry?.color || '#10b981',
+                                  icon: encEntry?.icon || 'Trees'
+                                });
+                              }}
+                              className="flex-1 flex items-center justify-center text-stone-500 hover:text-emerald-600 py-1.5 px-2 rounded-lg hover:bg-white transition-colors cursor-pointer"
+                              title="Modifier l'arbre"
+                            >
+                              <Edit2 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await fb.update("trees", selectedTreeDetails.id, { isLocked: !selectedTreeDetails.isLocked });
+                              }}
+                              className={`flex-1 flex items-center justify-center py-1.5 px-2 rounded-lg transition-colors cursor-pointer ${selectedTreeDetails.isLocked ? 'text-amber-600 bg-amber-100/80' : 'text-stone-500 hover:text-amber-600 hover:bg-white'}`}
+                              title={selectedTreeDetails.isLocked ? "Déverrouiller l'arbre" : "Verrouiller l'arbre"}
+                            >
+                              {selectedTreeDetails.isLocked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsMovingTree(true);
+                                setIsCopyingTree(false);
+                              }}
+                              className={`flex-1 flex items-center justify-center py-1.5 px-2 rounded-lg transition-colors cursor-pointer ${isMovingTree ? 'bg-emerald-600 text-white shadow-sm' : 'text-stone-500 hover:text-emerald-600 hover:bg-white'}`}
+                              title="Déplacer l'arbre"
+                            >
+                              <MapIcon className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveTreeFromPlan(selectedTreeDetails)}
+                              className="flex-1 flex items-center justify-center gap-1 text-stone-500 hover:text-amber-700 py-1.5 px-2 rounded-lg hover:bg-amber-50 transition-colors cursor-pointer text-xs font-medium"
+                              title="Retirer du plan (la variété reste disponible dans le catalogue pour être replacée)"
+                            >
+                              <MapPinOff className="w-4 h-4 shrink-0" />
+                              <span className="hidden sm:inline">Retirer</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {detailsPanelPosition === 'right' ? (
+                          <div className="space-y-4">
+                            <div className="grid grid-cols-3 gap-1 bg-stone-100 p-1 rounded-xl border border-stone-200/70">
+                              <button
+                                type="button"
+                                onClick={() => setDetailsTab('infos')}
+                                className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                  detailsTab === 'infos'
+                                    ? 'bg-white text-emerald-700 shadow-xs'
+                                    : 'text-stone-600 hover:text-stone-900'
+                                }`}
+                              >
+                                <Info className="w-3.5 h-3.5" />
+                                <span>Infos</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDetailsTab('cotes')}
+                                className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                  detailsTab === 'cotes'
+                                    ? 'bg-white text-emerald-700 shadow-xs'
+                                    : 'text-stone-600 hover:text-stone-900'
+                                }`}
+                              >
+                                <Ruler className="w-3.5 h-3.5" />
+                                <span>Cotes</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDetailsTab('notes')}
+                                className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                  detailsTab === 'notes'
+                                    ? 'bg-white text-emerald-700 shadow-xs'
+                                    : 'text-stone-600 hover:text-stone-900'
+                                }`}
+                              >
+                                <ClipboardList className="w-3.5 h-3.5" />
+                                <span>Notes{notesCount > 0 ? ` (${notesCount})` : ''}</span>
+                              </button>
+                            </div>
+
+                            {detailsTab === 'infos' && infosBlock}
+                            {detailsTab === 'cotes' && cotesBlock}
+                            {detailsTab === 'notes' && notesBlock}
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start pt-4">
+                            <div className="min-w-0 space-y-3">{infosBlock}</div>
+                            <div className="min-w-0 space-y-3">{cotesBlock}</div>
+                            <div className="min-w-0 space-y-3">{notesBlock}</div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
-                )}
               </>
             )}
 
             {!isAddingTree && !selectedTreeDetails && (
               <div className="bg-white rounded-2xl border border-stone-200/80 shadow-sm overflow-hidden">
                 <div className="p-4 border-b border-stone-100 bg-emerald-50/60">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2 min-w-0">
                       <div className="p-1.5 rounded-lg bg-emerald-100 text-emerald-700 shrink-0">
                         <MapPin className="w-4 h-4" />
@@ -7839,15 +10804,18 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </p>
                       </div>
                     </div>
-                    {totalRemainingPlantsToPlace > 0 && (
-                      <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-600 text-white shrink-0">
-                        {totalRemainingPlantsToPlace}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {totalRemainingPlantsToPlace > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-600 text-white shrink-0">
+                          {totalRemainingPlantsToPlace}
+                        </span>
+                      )}
+                      {renderPanelLayoutToggle()}
+                    </div>
                   </div>
 
                   {remainingToPlaceItems.length > 5 && (
-                    <div className="relative mt-2.5">
+                    <div className={`relative mt-2.5 ${detailsPanelPosition === 'bottom' ? 'max-w-md' : ''}`}>
                       <Search className="w-3.5 h-3.5 text-stone-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="text"
@@ -7881,7 +10849,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     Aucun plant à positionner ne correspond à « {toPlaceSearch} ».
                   </div>
                 ) : (
-                  <div className="divide-y divide-stone-100 max-h-[460px] overflow-y-auto">
+                  <div className={detailsPanelPosition === 'bottom' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 p-3 max-h-[380px] overflow-y-auto' : 'divide-y divide-stone-100 max-h-[460px] overflow-y-auto'}>
                     {filteredRemainingToPlace.map((item) => {
                       const spColor = item.speciesData.color || '#10b981';
                       const SpIcon = ICON_MAP[item.speciesData.icon] || Trees;
@@ -7894,10 +10862,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               item.speciesData,
                               item.variety,
                               item.varietyId,
-                              item.datePlanted
+                              item.datePlanted,
+                              item.rootstock,
+                              item.spacingCm
                             )
                           }
-                          className="w-full text-left p-3 hover:bg-emerald-50/70 transition-colors flex items-center justify-between gap-2.5 group cursor-pointer"
+                          className={`w-full text-left p-3 hover:bg-emerald-50/70 transition-colors flex items-center justify-between gap-2.5 group cursor-pointer ${detailsPanelPosition === 'bottom' ? 'rounded-xl border border-stone-200/80 bg-white' : ''}`}
                           title={`Cliquer pour placer ${item.speciesData.name}${item.variety ? ` (${item.variety})` : ''} sur le plan`}
                         >
                           <div className="flex items-start gap-2.5 min-w-0">
@@ -7932,6 +10902,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                     ({item.placedCount}/{item.declaredQty} placé{item.placedCount > 1 ? 's' : ''})
                                   </span>
                                 )}
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200/80">
+                                  Ø {item.spacingCm} cm
+                                </span>
                                 {item.rootstock && (
                                   <span className="text-[10px] text-stone-500 truncate max-w-[130px]">
                                     • {item.rootstock}
@@ -8351,76 +11324,106 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </div>
                           ) : (
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                              {varieties.map((variety) => {
-                                const varietyPlacedTrees = speciesPlacedTrees.filter((t: any) => 
-                                  (t.variety || '').toLowerCase().trim() === variety.toLowerCase().trim()
-                                );
-                                const varietyCount = varietyPlacedTrees.length;
+                              {(() => {
+                                const spCatalogVars = getCatalogVarietyObjectsForSpecies(species.name);
+                                return varieties.map((variety) => {
+                                  const varietyPlacedTrees = speciesPlacedTrees.filter((t: any) => 
+                                    (t.variety || '').toLowerCase().trim() === variety.toLowerCase().trim()
+                                  );
+                                  const varietyCount = varietyPlacedTrees.length;
+                                  const varObj = spCatalogVars.find(
+                                    (v: any) => (v.value || '').toLowerCase().trim() === variety.toLowerCase().trim()
+                                  );
+                                  const varSpacings = varObj
+                                    ? getVarietyEffectiveSpacings({
+                                        speciesSpacing: species.spacing,
+                                        variety: varObj,
+                                        config,
+                                      })
+                                    : [];
+                                  const displayVarSpacing = varSpacings.length > 0
+                                    ? varSpacings.map(s => `${s}cm`).join(' / ')
+                                    : null;
 
-                                return (
-                                  <div 
-                                    key={variety}
-                                    className={`p-4 rounded-xl border transition-all ${
-                                      varietyCount > 0 
-                                        ? 'bg-emerald-50/40 border-emerald-200/80 shadow-xs' 
-                                        : 'bg-stone-50/50 border-stone-200/70 hover:bg-stone-50'
-                                    }`}
-                                  >
-                                    <div className="flex items-start justify-between gap-2 mb-2">
-                                      <div>
-                                        <div className="flex items-center gap-2">
-                                          <span className="font-semibold text-stone-900 text-sm">{variety}</span>
-                                          {varietyCount > 0 ? (
-                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                              <MapPin className="w-3 h-3 text-emerald-600" />
-                                              {varietyCount} sur le plan
-                                            </span>
-                                          ) : (
-                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-stone-100 text-stone-400 border border-stone-200">
-                                              <MapPinOff className="w-2.5 h-2.5" />
-                                              Non placé
-                                            </span>
-                                          )}
+                                  return (
+                                    <div 
+                                      key={variety}
+                                      className={`p-4 rounded-xl border transition-all ${
+                                        varietyCount > 0 
+                                          ? 'bg-emerald-50/40 border-emerald-200/80 shadow-xs' 
+                                          : 'bg-stone-50/50 border-stone-200/70 hover:bg-stone-50'
+                                      }`}
+                                    >
+                                      <div className="flex items-start justify-between gap-2 mb-2">
+                                        <div>
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <span className="font-semibold text-stone-900 text-sm">{variety}</span>
+                                            {varietyCount > 0 ? (
+                                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                                <MapPin className="w-3 h-3 text-emerald-600" />
+                                                {varietyCount} sur le plan
+                                              </span>
+                                            ) : (
+                                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-stone-100 text-stone-400 border border-stone-200">
+                                                <MapPinOff className="w-2.5 h-2.5" />
+                                                Non placé
+                                              </span>
+                                            )}
+                                            {displayVarSpacing && (
+                                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-sky-50 text-sky-800 border border-sky-200/80">
+                                                Ø {displayVarSpacing}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-[11px] text-stone-500 mt-0.5">
+                                            {varietyCount > 0 
+                                              ? `${varietyCount} exemplaire${varietyCount > 1 ? 's' : ''} planté${varietyCount > 1 ? 's' : ''} sur ce terrain`
+                                              : 'Prêt à être ajouté au plan'}
+                                          </div>
                                         </div>
-                                        <div className="text-[11px] text-stone-500 mt-0.5">
-                                          {varietyCount > 0 
-                                            ? `${varietyCount} exemplaire${varietyCount > 1 ? 's' : ''} planté${varietyCount > 1 ? 's' : ''} sur ce terrain`
-                                            : 'Prêt à être ajouté au plan'}
-                                        </div>
+
+                                        <button
+                                          onClick={() => handleStartPlaceTreeOnPlan(species, variety, varObj?.id)}
+                                          className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1 transition-all shrink-0 cursor-pointer"
+                                          title={`Ajouter un exemplaire de ${variety} sur le plan`}
+                                        >
+                                          <Plus className="w-3.5 h-3.5" />
+                                          <span>+ Placer</span>
+                                        </button>
                                       </div>
 
-                                      <button
-                                        onClick={() => handleStartPlaceTreeOnPlan(species, variety)}
-                                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1 transition-all shrink-0 cursor-pointer"
-                                        title={`Ajouter un exemplaire de ${variety} sur le plan`}
-                                      >
-                                        <Plus className="w-3.5 h-3.5" />
-                                        <span>+ Placer</span>
-                                      </button>
-                                    </div>
-
-                                    {/* Sublist of placed trees for this variety */}
-                                    {varietyPlacedTrees.length > 0 && (
-                                      <div className="mt-3 pt-2 border-t border-emerald-200/60 space-y-1.5">
-                                        <div className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider">
-                                          Emplacement{varietyPlacedTrees.length > 1 ? 's' : ''} :
-                                        </div>
-                                        {varietyPlacedTrees.map((tree, idx) => (
-                                          <div 
-                                            key={tree.id}
-                                            className="bg-white/80 p-2 rounded-lg border border-emerald-100 flex items-center justify-between text-xs gap-2"
-                                          >
-                                            <div className="flex items-center gap-2 min-w-0">
-                                              <span className="font-mono text-emerald-700 font-bold">#{idx + 1}</span>
-                                              <span className="text-stone-600 truncate font-mono text-[11px]">
-                                                X: {tree.positionX}cm, Y: {tree.positionY}cm
-                                              </span>
-                                              {tree.datePlanted && (
-                                                <span className="text-stone-400 text-[10px] hidden sm:inline">
-                                                  ({new Date(tree.datePlanted).toLocaleDateString()})
+                                      {/* Sublist of placed trees for this variety */}
+                                      {varietyPlacedTrees.length > 0 && (
+                                        <div className="mt-3 pt-2 border-t border-emerald-200/60 space-y-1.5">
+                                          <div className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider">
+                                            Emplacement{varietyPlacedTrees.length > 1 ? 's' : ''} :
+                                          </div>
+                                          {varietyPlacedTrees.map((tree, idx) => {
+                                            const catalogTreeSpacing = resolveTreeSpacingCm(tree, encyclopedia, config, placedTrees);
+                                            return (
+                                            <div 
+                                              key={tree.id}
+                                              className="bg-white/80 p-2 rounded-lg border border-emerald-100 flex items-center justify-between text-xs gap-2"
+                                            >
+                                              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                                                <span className="font-mono text-emerald-700 font-bold">#{idx + 1}</span>
+                                                <span className="text-stone-600 truncate font-mono text-[11px]">
+                                                  X: {tree.positionX}cm, Y: {tree.positionY}cm
                                                 </span>
-                                              )}
-                                            </div>
+                                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded text-sky-700 bg-sky-50">
+                                                  Ø {catalogTreeSpacing} cm
+                                                </span>
+                                                {tree.rootstock && (
+                                                  <span className="text-[10px] text-emerald-800 truncate max-w-[140px]">
+                                                    {tree.rootstock}
+                                                  </span>
+                                                )}
+                                                {tree.datePlanted && (
+                                                  <span className="text-stone-400 text-[10px] hidden sm:inline">
+                                                    ({new Date(tree.datePlanted).toLocaleDateString()})
+                                                  </span>
+                                                )}
+                                              </div>
 
                                             <div className="flex items-center gap-1 shrink-0">
                                               <button
@@ -8455,13 +11458,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                                 <Trash2 className="w-3.5 h-3.5" />
                                               </button>
                                             </div>
-                                          </div>
-                                        ))}
-                                      </div>
+                                            </div>
+                                            );
+                                          })}
+                                        </div>
                                     )}
                                   </div>
                                 );
-                              })}
+                              });
+                            })()}
                             </div>
                           )}
                         </div>
@@ -8628,6 +11633,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         placedTrees={placedTrees}
         structures={structuresInCurrentTerrain}
         encyclopedia={encyclopedia || []}
+        config={config || []}
         toPlaceItems={fieldToPlaceItems}
       />
       <OrchardPollinationPrintSheet

@@ -70,7 +70,7 @@ export const StructureEditor = ({
 
   const pos = structure.positions?.[0];
   const isLandmark = structure.type === 'landmark';
-  const isLinear = structure.type === 'fence' || structure.type === 'path';
+  const isLinear = structure.type === 'fence' || structure.type === 'path' || structure.type === 'hedge';
   const { halfW, halfH } = isLandmark
     ? { halfW: 0, halfH: 0 }
     : getRotatedHalfExtents(width || 0, height || 0, rotation);
@@ -106,9 +106,10 @@ export const StructureEditor = ({
         >
           <option value="building">Bâtiment / Abri</option>
           <option value="fence">Clôture / Mur</option>
-          <option value="path">Chemin / Allée</option>
-          <option value="landmark">Repère visuel</option>
+          <option value="hedge">Haie végétale</option>
+          <option value="path">Allée / Terrasse</option>
           <option value="water">Point d'eau</option>
+          <option value="landmark">Repère visuel</option>
           <option value="other">Autre</option>
         </select>
       </div>
