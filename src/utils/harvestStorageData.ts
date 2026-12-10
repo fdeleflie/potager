@@ -1439,16 +1439,57 @@ function getBotanicalGroupLabel(group: string, fallbackLabel: string): string {
   }
 }
 
+function normalizeRawVarietyText(variety?: string): string {
+  if (!variety) return '';
+  return String(variety)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/['’\-_\./\(\)\[\]]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isSeedlingVarietyName(variety?: string): boolean {
+  const rawNorm = normalizeRawVarietyText(variety);
+  if (!rawNorm) return false;
+  if (
+    /\bgraines?\b/.test(rawNorm) ||
+    /\bsemis\b/.test(rawNorm) ||
+    /\bnoyaux?\b/.test(rawNorm) ||
+    /\bsauvages?\b/.test(rawNorm) ||
+    rawNorm === 'franc' ||
+    /\bfranc de pied\b/.test(rawNorm) ||
+    /\bissu (?:de|du|des) franc\b/.test(rawNorm) ||
+    /\bnon greffee?s?\b/.test(rawNorm)
+  ) {
+    return true;
+  }
+  if (!/\bsans pepins?\b/.test(rawNorm) && /\bpepins?\b/.test(rawNorm)) {
+    return true;
+  }
+  return false;
+}
+
 function isUnknownOrSeedlingVarietyName(variety?: string): boolean {
-  const norm = normalizeVarietyKey(variety);
-  if (!norm) return true;
+  const rawNorm = normalizeRawVarietyText(variety);
+  if (!rawNorm) return true;
+  if (isSeedlingVarietyName(variety)) return true;
+  if (
+    /\binconnue?s?\b/.test(rawNorm) ||
+    /\bstandard\b/.test(rawNorm) ||
+    /\ba determiner\b/.test(rawNorm) ||
+    /\bnon identifiee?s?\b/.test(rawNorm) ||
+    /\bindeterminee?s?\b/.test(rawNorm)
+  ) {
+    return true;
+  }
+  const compact = normalizeVarietyKey(variety);
+  if (!compact) return true;
   return (
-    norm === 'inconnu' ||
-    norm === 'standard' ||
-    norm.startsWith('inconnu') ||
-    norm.includes('graine') ||
-    norm.includes('semi') ||
-    norm.includes('franc')
+    compact === 'inconu' ||
+    compact === 'standard' ||
+    compact.startsWith('inconu')
   );
 }
 
@@ -1765,15 +1806,20 @@ function evaluateDirectedPollination(
     };
   }
 
+  const hasSeedlingSubject =
+    isSeedlingVarietyName(donor?.variety) || isSeedlingVarietyName(recipient?.variety);
+
   return {
     canPollinate: true,
     timingOverlap: timing,
     reason:
       timing === 'adjacent'
         ? 'Floraisons partiellement décalées'
-        : donorProfile.isUnknownOrSeedlingVariety || recipientProfile.isUnknownOrSeedlingVariety
-          ? 'Compatible (variété à confirmer)'
-          : 'Floraisons synchrones',
+        : hasSeedlingSubject
+          ? 'Compatible (sujets issus de semis, génétiquement distincts)'
+          : donorProfile.isUnknownOrSeedlingVariety || recipientProfile.isUnknownOrSeedlingVariety
+            ? 'Compatible (variété à confirmer)'
+            : 'Floraisons synchrones',
   };
 }
 

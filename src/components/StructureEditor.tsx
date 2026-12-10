@@ -12,6 +12,7 @@ interface Structure {
   rotation?: number;
   isBackground?: boolean;
   positions?: Array<{ x: number; y: number }>;
+  shapePoints?: Array<{ x: number; y: number }>;
 }
 
 interface StructureEditorProps {
@@ -22,6 +23,7 @@ interface StructureEditorProps {
   terrainBounds?: { minX: number; maxX: number; minY: number; maxY: number };
   onOpenSurvey?: () => void;
   onRedrawDiagonal?: () => void;
+  onRedrawPolygon?: () => void;
 }
 
 export const StructureEditor = ({
@@ -32,6 +34,7 @@ export const StructureEditor = ({
   terrainBounds,
   onOpenSurvey,
   onRedrawDiagonal,
+  onRedrawPolygon,
 }: StructureEditorProps) => {
   const [name, setName] = React.useState(structure.name);
   const [width, setWidth] = React.useState(structure.width || 50);
@@ -50,16 +53,42 @@ export const StructureEditor = ({
     onUpdate({ name: e.target.value });
   };
 
+  const hasPolygon = Array.isArray(structure.shapePoints) && structure.shapePoints.length >= 3;
+
   const handleWidthChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = parseInt(e.target.value) || 0;
+    const prevW = width || 1;
     setWidth(val);
-    onUpdate({ width: val });
+    if (hasPolygon && val > 0 && structure.shapePoints) {
+      const sx = val / prevW;
+      onUpdate({
+        width: val,
+        shapePoints: structure.shapePoints.map((pt) => ({
+          x: Math.round(pt.x * sx),
+          y: pt.y,
+        })),
+      });
+    } else {
+      onUpdate({ width: val });
+    }
   };
 
   const handleHeightChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = parseInt(e.target.value) || 0;
+    const prevH = height || 1;
     setHeight(val);
-    onUpdate({ height: val });
+    if (hasPolygon && val > 0 && structure.shapePoints) {
+      const sy = val / prevH;
+      onUpdate({
+        height: val,
+        shapePoints: structure.shapePoints.map((pt) => ({
+          x: pt.x,
+          y: Math.round(pt.y * sy),
+        })),
+      });
+    } else {
+      onUpdate({ height: val });
+    }
   };
 
   const handleRotationChange = (deg: number) => {
@@ -190,7 +219,25 @@ export const StructureEditor = ({
             </div>
           </div>
 
-          {onRedrawDiagonal && (
+          {hasPolygon && (
+            <div className="text-[11px] text-amber-900 bg-white/80 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              Forme libre / en U ou L ({structure.shapePoints!.length} sommets) — la rotation pivote toute la forme d’un seul bloc.
+            </div>
+          )}
+
+          {onRedrawPolygon && (
+            <button
+              type="button"
+              onClick={onRedrawPolygon}
+              className="w-full py-1.5 px-2.5 rounded-lg bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-900 text-xs font-semibold transition-colors cursor-pointer"
+            >
+              {hasPolygon
+                ? 'Redessiner le contour libre (maison en U, L…)'
+                : 'Convertir / redessiner en forme libre (U, L, polygone)'}
+            </button>
+          )}
+
+          {onRedrawDiagonal && !hasPolygon && (
             <button
               type="button"
               onClick={onRedrawDiagonal}

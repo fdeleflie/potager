@@ -108,6 +108,7 @@ export interface Structure {
   color?: string;
   icon?: string;
   isBackground?: boolean;
+  shapePoints?: { x: number; y: number }[];
 }
 
 export interface JournalEntry {

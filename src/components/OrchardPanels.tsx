@@ -409,11 +409,11 @@ export const OrchardSurveyPanel: React.FC<OrchardSurveyPanelProps> = ({
                         </button>
                       </div>
                     </div>
-                    <div className="grid grid-cols-5 gap-1.5">
+                    <div className="space-y-1.5">
                       <select
                         value={item.treeId}
                         onChange={(e) => onUpdateExtra(item.id, { treeId: e.target.value })}
-                        className="col-span-3 px-2 py-1.5 rounded-lg border border-emerald-200 bg-white text-xs"
+                        className="w-full px-2 py-1.5 rounded-lg border border-emerald-200 bg-white text-xs"
                       >
                         {placedTrees.map((t) => (
                           <option key={t.id} value={t.id}>
@@ -421,7 +421,8 @@ export const OrchardSurveyPanel: React.FC<OrchardSurveyPanelProps> = ({
                           </option>
                         ))}
                       </select>
-                      <div className="col-span-2 flex items-center gap-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-stone-600 font-medium shrink-0">Distance :</span>
                         <input
                           type="text"
                           inputMode="decimal"
@@ -430,7 +431,7 @@ export const OrchardSurveyPanel: React.FC<OrchardSurveyPanelProps> = ({
                           onChange={(e) => onUpdateExtra(item.id, { value: e.target.value })}
                           className="w-full px-2 py-1.5 rounded-lg border border-emerald-200 bg-white text-xs font-mono outline-none focus:ring-2 focus:ring-emerald-500"
                         />
-                        <span className="text-[10px] text-stone-500 font-medium">{unit}</span>
+                        <span className="text-[10px] text-stone-500 font-medium shrink-0">{unit}</span>
                       </div>
                     </div>
                   </div>
@@ -778,6 +779,7 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
           width,
           height,
           rotation,
+          shapePoints: Array.isArray(s.shapePoints) && s.shapePoints.length >= 3 ? s.shapePoints : undefined,
           color: s.color || '#78716c',
           borders: {
             left: Math.max(0, Math.round(x - halfW - bounds.minX)),
@@ -1152,6 +1154,15 @@ export const OrchardFieldPrintSheet: React.FC<OrchardFieldPrintSheetProps> = ({
                             stroke="#0369a1"
                             strokeWidth={Math.max(3, terrainW * 0.002)}
                           />
+                        ) : st.shapePoints ? (
+                          <polygon
+                            points={st.shapePoints.map((pt: any) => `${st.x + Number(pt.x)},${st.y + Number(pt.y)}`).join(' ')}
+                            transform={st.rotation ? `rotate(${st.rotation} ${st.x} ${st.y})` : undefined}
+                            fill="#e7e5e4"
+                            stroke="#44403c"
+                            strokeWidth={Math.max(3, terrainW * 0.002)}
+                            strokeLinejoin="round"
+                          />
                         ) : (
                           <rect
                             x={st.x - st.width / 2}
@@ -1509,6 +1520,7 @@ interface OrchardPollinationPrintSheetProps {
   config: any[];
   encyclopedia: any[];
   initialSelectedTreeId?: string | null;
+  initialSelectedSpecies?: string | null;
 }
 
 export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheetProps> = ({
@@ -1519,18 +1531,26 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
   config,
   encyclopedia,
   initialSelectedTreeId,
+  initialSelectedSpecies,
 }) => {
-  const [scopeMode, setScopeMode] = useState<'all' | 'selection'>('all');
+  const [scopeMode, setScopeMode] = useState<'all' | 'species' | 'selection'>('all');
+  const [selectedSpeciesKeys, setSelectedSpeciesKeys] = useState<string[]>([]);
   const [selectedVarietyKeys, setSelectedVarietyKeys] = useState<string[]>([]);
   const [hideTooFar, setHideTooFar] = useState(false);
   const [includeIncompatibles, setIncludeIncompatibles] = useState(false);
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
 
+  const getSpeciesKey = (t: any) => (t?.species || 'Arbre').trim().toLowerCase();
   const getVarietyKey = (t: any) =>
     `${(t?.species || 'Arbre').trim().toLowerCase()}||${(t?.variety || '').trim().toLowerCase()}`;
 
   useEffect(() => {
     if (!isOpen) return;
+    if (initialSelectedSpecies && initialSelectedSpecies.trim()) {
+      setScopeMode('species');
+      setSelectedSpeciesKeys([initialSelectedSpecies.trim().toLowerCase()]);
+      return;
+    }
     if (initialSelectedTreeId) {
       const target = (placedTrees || []).find((t) => t.id === initialSelectedTreeId);
       if (target) {
@@ -1540,7 +1560,7 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
       }
     }
     setScopeMode('all');
-  }, [isOpen, initialSelectedTreeId, placedTrees]);
+  }, [isOpen, initialSelectedTreeId, initialSelectedSpecies, placedTrees]);
 
   const treeAnalyses = useMemo(() => {
     const valid = [...(placedTrees || [])]
@@ -1583,6 +1603,21 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
     });
   }, [placedTrees, config, encyclopedia]);
 
+  const speciesOptions = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number }>();
+    treeAnalyses.forEach(({ tree }) => {
+      const key = getSpeciesKey(tree);
+      const label = (tree.species || 'Arbre').trim() || 'Arbre';
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(key, { key, label, count: 1 });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'fr'));
+  }, [treeAnalyses]);
+
   const varietyOptions = useMemo(() => {
     const map = new Map<
       string,
@@ -1609,9 +1644,13 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
 
   const displayedAnalyses = useMemo(() => {
     if (scopeMode === 'all') return treeAnalyses;
+    if (scopeMode === 'species') {
+      const speciesSet = new Set(selectedSpeciesKeys);
+      return treeAnalyses.filter((item) => speciesSet.has(getSpeciesKey(item.tree)));
+    }
     const selectedSet = new Set(selectedVarietyKeys);
     return treeAnalyses.filter((item) => selectedSet.has(item.varietyKey));
-  }, [treeAnalyses, scopeMode, selectedVarietyKeys]);
+  }, [treeAnalyses, scopeMode, selectedSpeciesKeys, selectedVarietyKeys]);
 
   const stats = useMemo(() => {
     let missingCount = 0;
@@ -1630,6 +1669,12 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
   }, [displayedAnalyses]);
 
   if (!isOpen) return null;
+
+  const toggleSpeciesKey = (key: string) => {
+    setSelectedSpeciesKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
 
   const toggleVarietyKey = (key: string) => {
     setSelectedVarietyKeys((prev) =>
@@ -1724,7 +1769,7 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
         {/* Filter & Variety Selector Bar */}
         <div className="bg-stone-50 px-5 py-3 border-b border-stone-200 space-y-2.5 shrink-0">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex bg-white p-0.5 rounded-xl border border-stone-200">
+            <div className="inline-flex flex-wrap bg-white p-0.5 rounded-xl border border-stone-200">
               <button
                 type="button"
                 onClick={() => setScopeMode('all')}
@@ -1735,6 +1780,17 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
                 }`}
               >
                 Tout le verger ({treeAnalyses.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeMode('species')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  scopeMode === 'species'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-stone-600 hover:bg-pink-50'
+                }`}
+              >
+                Par espèce ({selectedSpeciesKeys.length})
               </button>
               <button
                 type="button"
@@ -1770,6 +1826,59 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
               </label>
             </div>
           </div>
+
+          {scopeMode === 'species' && (
+            <div className="bg-white rounded-xl border border-stone-200 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-stone-700">
+                  Choisissez les espèces à inclure (ex. tous les Pruniers) :
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSpeciesKeys(speciesOptions.map((s) => s.key))}
+                    className="text-pink-700 hover:underline font-medium cursor-pointer"
+                  >
+                    Tout cocher
+                  </button>
+                  <span className="text-stone-300">|</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSpeciesKeys([])}
+                    className="text-stone-500 hover:underline font-medium cursor-pointer"
+                  >
+                    Tout décocher
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                {speciesOptions.map((opt) => {
+                  const checked = selectedSpeciesKeys.includes(opt.key);
+                  return (
+                    <label
+                      key={opt.key}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                        checked
+                          ? 'bg-pink-50 border-pink-300 text-pink-900 font-semibold'
+                          : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleSpeciesKey(opt.key)}
+                        className="rounded text-pink-600 focus:ring-pink-500"
+                      />
+                      <span>{opt.label}</span>
+                      <span className="text-[10px] px-1 rounded bg-white/80 border border-stone-200 text-stone-600">
+                        ×{opt.count}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {scopeMode === 'selection' && (
             <div className="bg-white rounded-xl border border-stone-200 p-2.5 space-y-2">
@@ -1841,8 +1950,15 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
                 </h1>
                 <p className="text-xs text-stone-600 mt-0.5">
                   Édité le {new Date().toLocaleDateString('fr-FR')} ·{' '}
-                  {scopeMode === 'all' ? 'Tout le verger' : 'Sélection de variétés'} ·{' '}
-                  <strong>{stats.total}</strong> arbre{stats.total > 1 ? 's' : ''} analysé
+                  {scopeMode === 'all'
+                    ? 'Tout le verger'
+                    : scopeMode === 'species'
+                      ? `Espèce(s) : ${speciesOptions
+                          .filter((o) => selectedSpeciesKeys.includes(o.key))
+                          .map((o) => o.label)
+                          .join(', ') || 'aucune'}`
+                      : 'Sélection de variétés'}{' '}
+                  · <strong>{stats.total}</strong> arbre{stats.total > 1 ? 's' : ''} analysé
                   {stats.total > 1 ? 's' : ''}
                   {stats.missingCount > 0 && (
                     <span className="text-amber-700 font-semibold">
@@ -1866,7 +1982,9 @@ export const OrchardPollinationPrintSheet: React.FC<OrchardPollinationPrintSheet
               <div className="py-12 text-center text-sm text-stone-500 italic">
                 {treeAnalyses.length === 0
                   ? 'Aucun arbre positionné sur ce terrain.'
-                  : 'Sélectionnez au moins une variété ci-dessus pour afficher sa fiche de pollinisation.'}
+                  : scopeMode === 'species'
+                    ? 'Sélectionnez au moins une espèce ci-dessus pour afficher sa fiche de pollinisation.'
+                    : 'Sélectionnez au moins une variété ci-dessus pour afficher sa fiche de pollinisation.'}
               </div>
             ) : (
               <div className="space-y-4">

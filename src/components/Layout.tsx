@@ -223,11 +223,13 @@ export function QuotaBanner() {
             <Zap className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
           )}
           <span className="font-semibold truncate text-[11px] sm:text-xs">
-            {stats.isQuotaExceeded
-              ? (stats.readsToday < stats.maxDailyReads
-                  ? `Mode Cache Local Actif (Alerte quota serveur Firebase • ${stats.readsToday.toLocaleString('fr-FR')} lues ici)`
-                  : 'Mode Cache Local Actif (Quota Spark journalier atteint)')
-              : 'Protection Quota Active : Journal & Perpétuel prioritaires'}
+            {stats.isWriteQuotaExceeded
+              ? 'Mode Cache Local Actif (Quota journalier d’écriture Firestore atteint)'
+              : stats.isQuotaExceeded
+                ? (stats.readsToday < stats.maxDailyReads
+                    ? `Mode Cache Local Actif (Alerte quota serveur Firebase • ${stats.readsToday.toLocaleString('fr-FR')} lues ici)`
+                    : 'Mode Cache Local Actif (Quota Spark journalier atteint)')
+                : 'Protection Quota Active : Journal & Perpétuel prioritaires'}
           </span>
         </div>
 
@@ -301,8 +303,13 @@ export function QuotaBanner() {
             <div className="text-xs text-stone-700 leading-relaxed max-w-3xl space-y-1.5">
               {stats.isQuotaExceeded ? (
                 <>
-                  <p>Vos données restent <strong>100% consultables et modifiables</strong> grâce au cache sécurisé de votre navigateur. Le quota gratuit Spark (50&nbsp;000 lectures) est réinitialisé chaque jour par Google (vers 9h-10h).</p>
-                  {stats.readsToday < stats.maxDailyReads && (
+                  <p>
+                    Vos données restent <strong>100% consultables et modifiables</strong> grâce au cache local sécurisé (IndexedDB) de votre navigateur.{' '}
+                    {stats.isWriteQuotaExceeded
+                      ? 'Le quota gratuit d’unités d’écriture Firestore est atteint pour aujourd’hui et sera réinitialisé à minuit heure du Pacifique (environ 9h en France).'
+                      : 'Le quota gratuit Spark (50 000 lectures) est réinitialisé chaque jour par Google (vers 9h-10h).'}
+                  </p>
+                  {!stats.isWriteQuotaExceeded && stats.readsToday < stats.maxDailyReads && (
                     <p className="text-[11px] text-amber-950 bg-amber-100/70 p-2.5 rounded-lg border border-amber-200/90 leading-snug">
                       💡 <strong>Comprendre les {stats.readsToday.toLocaleString('fr-FR')} lectures :</strong> Ce compteur mesure uniquement les requêtes effectuées depuis ce navigateur. Cependant, la limite de 50&nbsp;000 lectures de Firebase s'applique <strong>à tout votre projet Google</strong> (cumul de votre téléphone, PC, ou connexions précédentes). Dès que le serveur Google signale la limite, l'application bascule automatiquement en cache local pour éviter tout blocage.
                     </p>
@@ -579,7 +586,7 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
         />
       )}
 
-      <div className={`print:hidden fixed lg:relative z-50 transition-transform duration-300 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}`}>
+      <div className={`print:hidden fixed lg:relative z-50 lg:z-20 transition-transform duration-300 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}`}>
         <Sidebar
           currentView={currentView}
           setCurrentView={(view) => {

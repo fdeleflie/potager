@@ -74,8 +74,38 @@ const isQuotaError = (err: any): boolean => {
     msg.includes('Quota') ||
     msg.includes('quota') ||
     msg.includes('Free daily read units') ||
+    msg.includes('Free daily write units') ||
     err?.code === 'resource-exhausted'
   );
+};
+
+const getQuotaPacificDateKey = (): string => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+  } catch {
+    return new Date().toISOString().split('T')[0];
+  }
+};
+
+export const isWriteQuotaExceededToday = (): boolean => {
+  try {
+    return localStorage.getItem('firebase_write_quota_exceeded_date') === getQuotaPacificDateKey();
+  } catch {
+    return false;
+  }
+};
+
+export const markWriteQuotaExceeded = (collectionName: string = 'write') => {
+  try {
+    localStorage.setItem('firebase_write_quota_exceeded_date', getQuotaPacificDateKey());
+    const today = new Date().toISOString().split('T')[0];
+    sessionStorage.setItem('firebase_quota_exceeded_today', today);
+  } catch {}
+  setPendingCloudSync(true);
+  window.dispatchEvent(
+    new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName, kind: 'write' } })
+  );
+  window.dispatchEvent(new Event('firebase_writes_updated'));
 };
 
 const isTransientOfflineError = (err: any): boolean => {
@@ -312,6 +342,7 @@ export interface QuotaStats {
   maxDailyWrites: number;
   readPercent: number;
   isQuotaExceeded: boolean;
+  isWriteQuotaExceeded: boolean;
   isMarginActive: boolean;
   manualEconomy: boolean;
   remainingReads: number;
@@ -326,6 +357,7 @@ export const getFirebaseQuotaStats = (): QuotaStats => {
     const writesStr = localStorage.getItem('firebase_writes_stats');
     const manualEconomy = localStorage.getItem('firebase_force_economy_mode') === 'true';
     const quotaExceededFlag = sessionStorage.getItem('firebase_quota_exceeded_today') === today;
+    const writeQuotaExceeded = isWriteQuotaExceededToday();
     const lastPrioritySyncTime = localStorage.getItem('firebase_last_priority_sync');
 
     let readsToday = 0;
@@ -340,7 +372,7 @@ export const getFirebaseQuotaStats = (): QuotaStats => {
       writesToday = stats[today] || 0;
     }
 
-    const isQuotaExceeded = quotaExceededFlag || readsToday >= SPARK_DAILY_READ_LIMIT;
+    const isQuotaExceeded = quotaExceededFlag || writeQuotaExceeded || readsToday >= SPARK_DAILY_READ_LIMIT;
     const isMarginActive = isQuotaExceeded || manualEconomy || readsToday >= MARGIN_THRESHOLD_READS;
     const readPercent = Math.min(100, Math.round((readsToday / SPARK_DAILY_READ_LIMIT) * 100));
     const remainingReads = Math.max(0, SPARK_DAILY_READ_LIMIT - readsToday);
@@ -352,6 +384,7 @@ export const getFirebaseQuotaStats = (): QuotaStats => {
       maxDailyWrites: 20000,
       readPercent,
       isQuotaExceeded,
+      isWriteQuotaExceeded: writeQuotaExceeded,
       isMarginActive,
       manualEconomy,
       remainingReads,
@@ -367,6 +400,7 @@ export const getFirebaseQuotaStats = (): QuotaStats => {
       maxDailyWrites: 20000,
       readPercent: 0,
       isQuotaExceeded: false,
+      isWriteQuotaExceeded: false,
       isMarginActive: false,
       manualEconomy: false,
       remainingReads: SPARK_DAILY_READ_LIMIT,
@@ -672,7 +706,7 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline() && !isWriteQuotaExceededToday()) {
       const docPath = `users/${targetUid}/${collectionName}/${id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
@@ -681,12 +715,7 @@ export const fb = {
       } catch (err: any) {
         console.warn(`Firestore add failed for ${docPath} (saved in IndexedDB):`, err);
         if (isQuotaError(err)) {
-          const today = new Date().toISOString().split('T')[0];
-          sessionStorage.setItem('firebase_quota_exceeded_today', today);
-          setPendingCloudSync(true);
-          window.dispatchEvent(
-            new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-          );
+          markWriteQuotaExceeded(collectionName);
         } else if (isTransientOfflineError(err)) {
           setPendingCloudSync(true);
         } else {
@@ -724,7 +753,7 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline() && !isWriteQuotaExceededToday()) {
       const docPath = `users/${targetUid}/${collectionName}/${data.id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, data.id);
@@ -733,12 +762,7 @@ export const fb = {
       } catch (err: any) {
         console.warn(`Firestore put failed for ${docPath} (saved in IndexedDB):`, err);
         if (isQuotaError(err)) {
-          const today = new Date().toISOString().split('T')[0];
-          sessionStorage.setItem('firebase_quota_exceeded_today', today);
-          setPendingCloudSync(true);
-          window.dispatchEvent(
-            new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-          );
+          markWriteQuotaExceeded(collectionName);
         } else if (isTransientOfflineError(err)) {
           setPendingCloudSync(true);
         } else {
@@ -769,7 +793,7 @@ export const fb = {
       }
     }
 
-    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline() && !isWriteQuotaExceededToday()) {
       const docPath = `users/${targetUid}/${collectionName}/${id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
@@ -786,12 +810,7 @@ export const fb = {
       } catch (err: any) {
         console.warn(`Firestore update failed for ${docPath} (saved in IndexedDB):`, err);
         if (isQuotaError(err)) {
-          const today = new Date().toISOString().split('T')[0];
-          sessionStorage.setItem('firebase_quota_exceeded_today', today);
-          setPendingCloudSync(true);
-          window.dispatchEvent(
-            new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-          );
+          markWriteQuotaExceeded(collectionName);
         } else if (isTransientOfflineError(err)) {
           setPendingCloudSync(true);
         } else {
@@ -817,7 +836,7 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline()) {
+    if (targetUid && !getLocalOnlyMode() && isNavigatorOnline() && !isWriteQuotaExceededToday()) {
       const docPath = `users/${targetUid}/${collectionName}/${id}`;
       try {
         const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
@@ -826,15 +845,13 @@ export const fb = {
       } catch (err: any) {
         console.warn(`Firestore delete failed for ${docPath} (removed in IndexedDB):`, err);
         if (isQuotaError(err)) {
-          const today = new Date().toISOString().split('T')[0];
-          sessionStorage.setItem('firebase_quota_exceeded_today', today);
-          window.dispatchEvent(
-            new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-          );
+          markWriteQuotaExceeded(collectionName);
         } else if (!isTransientOfflineError(err)) {
           logFirestoreError(err, OperationType.DELETE, docPath);
         }
       }
+    } else if (targetUid) {
+      setPendingCloudSync(true);
     }
   },
   clearLocalCollection: async (collectionName: string) => {
@@ -872,12 +889,16 @@ export const fb = {
       updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
     }
 
-    if (targetUid && !options?.localOnly && !getLocalOnlyMode()) {
+    if (targetUid && !options?.localOnly && !getLocalOnlyMode() && isNavigatorOnline() && !isWriteQuotaExceededToday()) {
       const CHUNK_SIZE = 200;
       let done = 0;
       for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
         if (options?.signal?.aborted) {
           throw new Error('OPERATION_ABORTED');
+        }
+        if (isWriteQuotaExceededToday()) {
+          setPendingCloudSync(true);
+          break;
         }
         const chunk = validIds.slice(i, i + CHUNK_SIZE);
         try {
@@ -899,13 +920,10 @@ export const fb = {
         } catch (err: any) {
           console.warn(`Firestore batchDelete failed for ${collectionName} chunk:`, err);
           if (isQuotaError(err)) {
-            const today = new Date().toISOString().split('T')[0];
-            sessionStorage.setItem('firebase_quota_exceeded_today', today);
-            window.dispatchEvent(
-              new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-            );
+            markWriteQuotaExceeded(collectionName);
             break;
           } else {
+            let singleQuotaHit = false;
             for (const id of chunk) {
               if (options?.signal?.aborted) throw new Error('OPERATION_ABORTED');
               try {
@@ -917,16 +935,24 @@ export const fb = {
                   ),
                 ]);
                 trackFirebaseWrite(1);
-              } catch (singleErr) {
+              } catch (singleErr: any) {
+                if (isQuotaError(singleErr)) {
+                  markWriteQuotaExceeded(collectionName);
+                  singleQuotaHit = true;
+                  break;
+                }
                 console.warn(`Single delete failed for ${collectionName}/${id}:`, singleErr);
               }
             }
+            if (singleQuotaHit) break;
           }
         }
         done += chunk.length;
         options?.onProgress?.(done, validIds.length);
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
+    } else if (targetUid && !options?.localOnly) {
+      setPendingCloudSync(true);
     }
   },
   batchPut: async <T extends { id?: any }>(
@@ -1025,6 +1051,21 @@ export const fb = {
       return { saved: cleanedItems.length, failed: 0, errors: [] };
     }
 
+    if (!isNavigatorOnline() || isWriteQuotaExceededToday()) {
+      setPendingCloudSync(true);
+      options?.onProgress?.(cleanedItems.length, cleanedItems.length);
+      return {
+        saved: 0,
+        failed: cleanedItems.length,
+        quotaHit: isWriteQuotaExceededToday(),
+        errors: [
+          isWriteQuotaExceededToday()
+            ? `${collectionName} : quota d'écriture Firestore atteint (données conservées en local dans IndexedDB).`
+            : `${collectionName} : hors ligne (données conservées en local dans IndexedDB).`,
+        ],
+      };
+    }
+
     let saved = 0;
     let failed = 0;
     let quotaHit = false;
@@ -1059,7 +1100,8 @@ export const fb = {
         throw new Error('OPERATION_ABORTED');
       }
 
-      if (quotaHit) {
+      if (quotaHit || isWriteQuotaExceededToday()) {
+        quotaHit = true;
         failed += chunk.length;
         processed += chunk.length;
         options?.onProgress?.(processed, cleanedItems.length);
@@ -1086,11 +1128,7 @@ export const fb = {
       } catch (err: any) {
         console.warn(`Firestore batchPut failed for ${collectionName} chunk, falling back:`, err);
         if (isQuotaError(err)) {
-          const today = new Date().toISOString().split('T')[0];
-          sessionStorage.setItem('firebase_quota_exceeded_today', today);
-          window.dispatchEvent(
-            new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-          );
+          markWriteQuotaExceeded(collectionName);
           quotaHit = true;
           failed += chunk.length;
           errors.push(
@@ -1100,6 +1138,10 @@ export const fb = {
           // Retry per-item so one problematic doc doesn't block the chunk
           for (const item of chunk) {
             if (options?.signal?.aborted) throw new Error('OPERATION_ABORTED');
+            if (quotaHit || isWriteQuotaExceededToday()) {
+              failed += 1;
+              continue;
+            }
             try {
               const docRef = doc(dbFirebase, `users/${targetUid}/${collectionName}`, item.id);
               await Promise.race([
@@ -1113,11 +1155,7 @@ export const fb = {
             } catch (singleErr: any) {
               if (isQuotaError(singleErr)) {
                 quotaHit = true;
-                const today = new Date().toISOString().split('T')[0];
-                sessionStorage.setItem('firebase_quota_exceeded_today', today);
-                window.dispatchEvent(
-                  new CustomEvent('firebase_quota_warning', { detail: { collection: collectionName } })
-                );
+                markWriteQuotaExceeded(collectionName);
               }
               failed += 1;
               const reason = singleErr?.message || 'Erreur inconnue';
@@ -1369,8 +1407,12 @@ export const syncPriorityCollections = async (): Promise<{
  */
 export const resetQuotaExceededWarning = () => {
   sessionStorage.removeItem('firebase_quota_exceeded_today');
+  try {
+    localStorage.removeItem('firebase_write_quota_exceeded_date');
+  } catch {}
   window.dispatchEvent(new CustomEvent('firebase_quota_warning'));
   window.dispatchEvent(new Event('firebase_reads_updated'));
+  window.dispatchEvent(new Event('firebase_writes_updated'));
 };
 
 /**
@@ -1388,6 +1430,13 @@ export const testFirebaseConnection = async (): Promise<{ success: boolean; mess
     sessionStorage.removeItem('firebase_quota_exceeded_today');
     window.dispatchEvent(new CustomEvent('firebase_quota_warning'));
     window.dispatchEvent(new Event('firebase_reads_updated'));
+    if (isWriteQuotaExceededToday()) {
+      return {
+        success: true,
+        message:
+          'Lecture Firestore active, mais le quota journalier d’écriture gratuit est atteint pour aujourd’hui : vos modifications restent sauvegardées localement.',
+      };
+    }
     return {
       success: true,
       message: 'Connexion serveur Firestore active ! Vos données peuvent être synchronisées.',
@@ -1400,7 +1449,7 @@ export const testFirebaseConnection = async (): Promise<{ success: boolean; mess
       return {
         success: false,
         message:
-          'Le serveur Google Firestore confirme que le quota de 50 000 lectures/jour est atteint. Le cache IndexedDB local reste 100% actif.',
+          'Le serveur Google Firestore confirme que le quota journalier gratuit est atteint. Le cache IndexedDB local reste 100% actif.',
       };
     }
     return {

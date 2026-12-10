@@ -4,6 +4,7 @@ import { User, onAuthStateChanged } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
 import { Sprout } from 'lucide-react';
 import { auth, loginWithGoogle, logout, dbFirebase } from './firebase';
+import { getLocalOnlyMode, isWriteQuotaExceededToday, markWriteQuotaExceeded } from './hooks/useFirebaseData';
 import App from './App.tsx';
 import './index.css';
 
@@ -32,12 +33,31 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
       setUser(currentUser);
       setLoading(false);
 
-      if (currentUser && currentUser.email === 'fdeleflie@gmail.com' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      if (
+        currentUser &&
+        currentUser.email === 'fdeleflie@gmail.com' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        !getLocalOnlyMode() &&
+        !isWriteQuotaExceededToday()
+      ) {
+        let alreadySynced = false;
         try {
-          const ref = doc(dbFirebase, 'public_shares', 'fdeleflie');
-          await setDoc(ref, { uid: currentUser.uid }, { merge: true });
-        } catch (e) {
-          console.warn('Could not update shared UID:', e);
+          alreadySynced = localStorage.getItem('potager_public_share_synced_uid') === currentUser.uid;
+        } catch {}
+        if (!alreadySynced) {
+          try {
+            const ref = doc(dbFirebase, 'public_shares', 'fdeleflie');
+            await setDoc(ref, { uid: currentUser.uid }, { merge: true });
+            try {
+              localStorage.setItem('potager_public_share_synced_uid', currentUser.uid);
+            } catch {}
+          } catch (e: any) {
+            const msg = String(e?.message || '');
+            if (e?.code === 'resource-exhausted' || msg.includes('Quota') || msg.includes('quota')) {
+              markWriteQuotaExceeded('public_shares');
+            }
+            console.warn('Could not update shared UID:', e);
+          }
         }
       }
     });
