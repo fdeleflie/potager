@@ -564,6 +564,7 @@ export interface VarietyPlantingEntry {
   location: string;
   rootstock: string;
   spacingCm?: number;
+  heightCm?: number;
 }
 
 export function parsePositiveSpacingCm(val: unknown): number | undefined {
@@ -577,11 +578,13 @@ export function getVarietyPlantings(attributes?: Record<string, any>): VarietyPl
 
   const legacyRootstock = attributes.rootstock ? String(attributes.rootstock).trim() : '';
   const legacySpacing = parsePositiveSpacingCm(attributes.spacing ?? attributes.spacingCm);
+  const legacyHeight = parsePositiveSpacingCm(attributes.heightCm);
 
   if (Array.isArray(attributes.plantings) && attributes.plantings.length > 0) {
     return attributes.plantings.map((entry: any, idx: number) => {
       const datePlanted = entry?.datePlanted ? (toDateKey(entry.datePlanted) || String(entry.datePlanted).trim()) : '';
       const slotSpacing = parsePositiveSpacingCm(entry?.spacingCm ?? entry?.spacing);
+      const slotHeight = parsePositiveSpacingCm(entry?.heightCm);
       return {
         datePlanted,
         dateUnknown: !datePlanted && Boolean(entry?.dateUnknown),
@@ -590,6 +593,7 @@ export function getVarietyPlantings(attributes?: Record<string, any>): VarietyPl
           ? String(entry.rootstock).trim()
           : (idx === 0 ? legacyRootstock : ''),
         ...(slotSpacing !== undefined ? { spacingCm: slotSpacing } : {}),
+        ...(slotHeight !== undefined ? { heightCm: slotHeight } : {}),
       };
     });
   }
@@ -607,6 +611,7 @@ export function getVarietyPlantings(attributes?: Record<string, any>): VarietyPl
       location: legacyLoc,
       rootstock: legacyRootstock,
       ...(legacySpacing !== undefined ? { spacingCm: legacySpacing } : {}),
+      ...(legacyHeight !== undefined ? { heightCm: legacyHeight } : {}),
     }];
   }
 
@@ -642,12 +647,14 @@ export function resizePlantingsToQuantity(
   return Array.from({ length: safeQty }, (_, idx) => {
     const datePlanted = entries[idx]?.datePlanted || '';
     const spacingCm = parsePositiveSpacingCm(entries[idx]?.spacingCm);
+    const heightCm = parsePositiveSpacingCm(entries[idx]?.heightCm);
     return {
       datePlanted,
       dateUnknown: !datePlanted && Boolean(entries[idx]?.dateUnknown),
       location: entries[idx]?.location || '',
       rootstock: entries[idx]?.rootstock || '',
       ...(spacingCm !== undefined ? { spacingCm } : {}),
+      ...(heightCm !== undefined ? { heightCm } : {}),
     };
   });
 }
@@ -656,7 +663,7 @@ export function buildPlantingsPayload(
   entries: Partial<VarietyPlantingEntry>[],
   quantity: number
 ): {
-  plantings?: Array<{ datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string; spacingCm?: number }>;
+  plantings?: Array<{ datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string; spacingCm?: number; heightCm?: number }>;
   datePlanted?: string;
   location?: string;
   rootstock?: string;
@@ -665,7 +672,8 @@ export function buildPlantingsPayload(
     const datePlanted = (item.datePlanted || '').trim();
     const dateUnknown = !datePlanted && Boolean(item.dateUnknown);
     const spacingCm = parsePositiveSpacingCm(item.spacingCm);
-    const cleaned: { datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string; spacingCm?: number } = {
+    const heightCm = parsePositiveSpacingCm(item.heightCm);
+    const cleaned: { datePlanted: string; dateUnknown?: boolean; location: string; rootstock: string; spacingCm?: number; heightCm?: number } = {
       datePlanted,
       location: (item.location || '').trim(),
       rootstock: (item.rootstock || '').trim(),
@@ -676,6 +684,9 @@ export function buildPlantingsPayload(
     if (spacingCm !== undefined) {
       cleaned.spacingCm = spacingCm;
     }
+    if (heightCm !== undefined) {
+      cleaned.heightCm = heightCm;
+    }
     return cleaned;
   });
 
@@ -685,7 +696,8 @@ export function buildPlantingsPayload(
       Boolean(item.dateUnknown) ||
       item.location !== '' ||
       item.rootstock !== '' ||
-      item.spacingCm !== undefined
+      item.spacingCm !== undefined ||
+      item.heightCm !== undefined
   );
   if (!hasAnyData) {
     return {};
@@ -693,7 +705,7 @@ export function buildPlantingsPayload(
 
   let lastNonEmptyIdx = -1;
   resized.forEach((item, idx) => {
-    if (item.datePlanted || item.dateUnknown || item.location || item.rootstock || item.spacingCm !== undefined) {
+    if (item.datePlanted || item.dateUnknown || item.location || item.rootstock || item.spacingCm !== undefined || item.heightCm !== undefined) {
       lastNonEmptyIdx = idx;
     }
   });
@@ -970,6 +982,51 @@ export function resolveVarietySpacingCm(params: {
 
   // 7. Species spacing fallback
   return parsePositiveSpacingCm(speciesSpacing) ?? 200;
+}
+
+export function resolveVarietyHeightCm(params: {
+  speciesHeightCm?: unknown;
+  variety?: any;
+  rootstock?: string | null;
+  plantingIndex?: number;
+}): number | undefined {
+  const { speciesHeightCm, variety, rootstock, plantingIndex } = params;
+  const attrs = variety?.attributes;
+  const plantings = getVarietyPlantings(attrs);
+
+  if (plantingIndex !== undefined && plantingIndex >= 0 && plantingIndex < plantings.length) {
+    const slotH = parsePositiveSpacingCm(plantings[plantingIndex]?.heightCm);
+    if (slotH !== undefined) return slotH;
+  }
+
+  const targetRsNorm = normalizeRootstockKey(rootstock);
+  if (targetRsNorm) {
+    const rsSlot = plantings.find(
+      (p) => normalizeRootstockKey(p.rootstock) === targetRsNorm && parsePositiveSpacingCm(p.heightCm) !== undefined
+    );
+    if (rsSlot?.heightCm) return rsSlot.heightCm;
+  }
+
+  if (!targetRsNorm) {
+    const firstSlotH = plantings.find((p) => parsePositiveSpacingCm(p.heightCm) !== undefined)?.heightCm;
+    if (firstSlotH !== undefined) return firstSlotH;
+  } else if (plantings.length === 1 && !normalizeRootstockKey(plantings[0]?.rootstock)) {
+    const onlySlotH = parsePositiveSpacingCm(plantings[0]?.heightCm);
+    if (onlySlotH !== undefined) return onlySlotH;
+  }
+
+  const varH = parsePositiveSpacingCm(attrs?.heightCm);
+  const firstSlotRsNorm = normalizeRootstockKey(plantings[0]?.rootstock);
+  if (
+    varH !== undefined &&
+    (!targetRsNorm || !firstSlotRsNorm || targetRsNorm === firstSlotRsNorm)
+  ) {
+    return varH;
+  }
+
+  if (varH !== undefined) return varH;
+
+  return parsePositiveSpacingCm(speciesHeightCm);
 }
 
 export function getVarietyEffectiveSpacings(params: {

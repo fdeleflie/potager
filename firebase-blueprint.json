@@ -144,6 +144,7 @@
         "positionX": { "type": "number" },
         "positionY": { "type": "number" },
         "spacing": { "type": "number" },
+        "heightCm": { "type": "number" },
         "isLocked": { "type": "boolean" },
         "isDeleted": { "type": "boolean" },
         "notes": { "type": "array", "items": { "$ref": "#/entities/Note" } },
@@ -178,10 +179,12 @@
         "positions": { "type": "array", "items": { "$ref": "#/entities/Position" } },
         "width": { "type": "number" },
         "height": { "type": "number" },
+        "heightCm": { "type": "number" },
         "rotation": { "type": "number" },
         "color": { "type": "string" },
         "icon": { "type": "string" },
-        "isBackground": { "type": "boolean" }
+        "isBackground": { "type": "boolean" },
+        "shapePoints": { "type": "array", "items": { "$ref": "#/entities/Position" } }
       },
       "required": ["id", "userId", "name", "type", "positions"]
     },

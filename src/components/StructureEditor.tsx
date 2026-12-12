@@ -1,6 +1,7 @@
 import React from 'react';
 import { X, Trash2, Ruler, Compass, RotateCw } from 'lucide-react';
 import { getRotatedHalfExtents } from '../utils/orchardGeometry';
+import { getStructureDefaultHeightCm, resolveStructureShadowProfile } from '../utils/plantingAdvisor';
 
 interface Structure {
   id: string;
@@ -9,6 +10,10 @@ interface Structure {
   color?: string;
   width?: number;
   height?: number;
+  heightCm?: number;
+  isTranslucent?: boolean;
+  isTunnelArch?: boolean;
+  isCircular?: boolean;
   rotation?: number;
   isBackground?: boolean;
   positions?: Array<{ x: number; y: number }>;
@@ -39,14 +44,24 @@ export const StructureEditor = ({
   const [name, setName] = React.useState(structure.name);
   const [width, setWidth] = React.useState(structure.width || 50);
   const [height, setHeight] = React.useState(structure.height || 50);
+  const [heightCm, setHeightCm] = React.useState<string>(
+    structure.heightCm !== undefined && structure.heightCm !== null && Number(structure.heightCm) > 0
+      ? String(structure.heightCm)
+      : ''
+  );
   const [rotation, setRotation] = React.useState(Number(structure.rotation) || 0);
 
   React.useEffect(() => {
     setName(structure.name);
     setWidth(structure.width || 50);
     setHeight(structure.height || 50);
+    setHeightCm(
+      structure.heightCm !== undefined && structure.heightCm !== null && Number(structure.heightCm) > 0
+        ? String(structure.heightCm)
+        : ''
+    );
     setRotation(Number(structure.rotation) || 0);
-  }, [structure.id, structure.width, structure.height, structure.rotation]);
+  }, [structure.id, structure.width, structure.height, structure.heightCm, structure.rotation]);
 
   const handleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setName(e.target.value);
@@ -59,6 +74,11 @@ export const StructureEditor = ({
     const val = parseInt(e.target.value) || 0;
     const prevW = width || 1;
     setWidth(val);
+    if (structure.type === 'shade_tree' || structure.isCircular) {
+      setHeight(val);
+      onUpdate({ width: val, height: val });
+      return;
+    }
     if (hasPolygon && val > 0 && structure.shapePoints) {
       const sx = val / prevW;
       onUpdate({
@@ -91,6 +111,19 @@ export const StructureEditor = ({
     }
   };
 
+  const handleVerticalHeightChange = (raw: string) => {
+    setHeightCm(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      onUpdate({ heightCm: undefined });
+      return;
+    }
+    const parsed = parseInt(trimmed, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      onUpdate({ heightCm: parsed });
+    }
+  };
+
   const handleRotationChange = (deg: number) => {
     const normalized = Math.max(-180, Math.min(180, Math.round(deg * 10) / 10));
     setRotation(normalized);
@@ -99,15 +132,42 @@ export const StructureEditor = ({
 
   const pos = structure.positions?.[0];
   const isLandmark = structure.type === 'landmark';
+  const isShadeTree = structure.type === 'shade_tree';
+  const isExclusionZone = structure.type === 'exclusion_zone';
+  const isCircular = Boolean(structure.isCircular) && !hasPolygon;
   const isLinear = structure.type === 'fence' || structure.type === 'path' || structure.type === 'hedge';
+  const supportsVerticalHeight =
+    !isLandmark &&
+    !isExclusionZone &&
+    structure.type !== 'water' &&
+    structure.type !== 'path' &&
+    !structure.isBackground;
+  const supportsTranslucency =
+    supportsVerticalHeight && !isShadeTree && structure.type !== 'hedge' && structure.type !== 'fence';
+  const autoHeightCm = getStructureDefaultHeightCm(structure);
+  const shadowProfile = resolveStructureShadowProfile(structure);
+  const resolvedHeightCm =
+    structure.heightCm !== undefined && structure.heightCm !== null && Number(structure.heightCm) > 0
+      ? Number(structure.heightCm)
+      : autoHeightCm;
   const { halfW, halfH } = isLandmark
     ? { halfW: 0, halfH: 0 }
-    : getRotatedHalfExtents(width || 0, height || 0, rotation);
+    : getRotatedHalfExtents(
+        width || 0,
+        isShadeTree || isCircular ? width || 0 : height || 0,
+        isShadeTree || isCircular ? 0 : rotation
+      );
 
   return (
     <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
       <div className="flex justify-between items-center mb-2">
-        <h4 className="font-medium text-stone-900">Modifier l'élément</h4>
+        <h4 className="font-medium text-stone-900">
+          {isShadeTree
+            ? "Modifier l'arbre d'ombrage"
+            : isExclusionZone
+              ? "Modifier la zone d'exclusion"
+              : "Modifier l'élément"}
+        </h4>
         <button 
           onClick={onClose}
           className="text-stone-400 hover:text-stone-600"
@@ -134,8 +194,11 @@ export const StructureEditor = ({
           className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white"
         >
           <option value="building">Bâtiment / Abri</option>
+          <option value="greenhouse">Serre / Tunnel (translucide)</option>
           <option value="fence">Clôture / Mur</option>
           <option value="hedge">Haie végétale</option>
+          <option value="shade_tree">Arbre d'ombrage (non fruitier)</option>
+          <option value="exclusion_zone">Zone d'exclusion (plantation interdite)</option>
           <option value="path">Allée / Terrasse</option>
           <option value="water">Point d'eau</option>
           <option value="landmark">Repère visuel</option>
@@ -143,34 +206,149 @@ export const StructureEditor = ({
         </select>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
+      {isExclusionZone && !hasPolygon && (
+        <div className="bg-red-50/70 p-2.5 rounded-xl border border-red-200/80 flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-red-950">Forme de la zone :</span>
+          <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-red-200">
+            <button
+              type="button"
+              onClick={() => onUpdate({ isCircular: false })}
+              className={`px-2 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                !isCircular ? 'bg-red-600 text-white' : 'text-stone-600 hover:bg-stone-100'
+              }`}
+            >
+              Rectangle
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const diam = Math.max(40, width || height || 400);
+                setWidth(diam);
+                setHeight(diam);
+                onUpdate({ isCircular: true, width: diam, height: diam, rotation: 0 });
+              }}
+              className={`px-2 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                isCircular ? 'bg-red-600 text-white' : 'text-stone-600 hover:bg-stone-100'
+              }`}
+            >
+              Circulaire (envergure)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isShadeTree || isCircular ? (
         <div>
           <label className="block text-sm font-medium text-stone-700 mb-1">
-            {isLinear ? 'Longueur (cm)' : 'Largeur (cm)'}
+            {isCircular
+              ? 'Envergure / diamètre circulaire Ø (cm)'
+              : 'Envergure / diamètre couronne (cm)'}
           </label>
           <input
             type="number"
-            min="1"
+            min="40"
+            step="10"
             value={width}
             onChange={handleWidthChange}
             className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
           />
         </div>
-        <div>
-          <label className="block text-sm font-medium text-stone-700 mb-1">
-            {isLinear ? 'Épaisseur (cm)' : 'Hauteur (cm)'}
-          </label>
+      ) : (
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-sm font-medium text-stone-700 mb-1">
+              {isLinear ? 'Longueur (cm)' : 'Largeur (cm)'}
+            </label>
+            <input
+              type="number"
+              min="1"
+              value={width}
+              onChange={handleWidthChange}
+              className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-stone-700 mb-1">
+              {isLinear ? 'Épaisseur (cm)' : 'Profondeur (cm)'}
+            </label>
+            <input
+              type="number"
+              min="1"
+              value={height}
+              onChange={handleHeightChange}
+              className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
+            />
+          </div>
+        </div>
+      )}
+
+      {supportsVerticalHeight && (
+        <div className="bg-sky-50/70 p-3 rounded-xl border border-sky-200/80 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="block text-xs font-semibold text-sky-950">
+              Hauteur verticale pour l'ombre (cm)
+            </label>
+            {heightCm.trim() !== '' && (
+              <button
+                type="button"
+                onClick={() => handleVerticalHeightChange('')}
+                className="text-[11px] font-semibold text-sky-700 hover:underline cursor-pointer"
+              >
+                Auto ({autoHeightCm} cm)
+              </button>
+            )}
+          </div>
           <input
             type="number"
-            min="1"
-            value={height}
-            onChange={handleHeightChange}
-            className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
+            min="10"
+            step="10"
+            value={heightCm}
+            onChange={(e) => handleVerticalHeightChange(e.target.value)}
+            placeholder={`Auto : ${autoHeightCm} cm`}
+            className="w-full px-3 py-1.5 rounded-lg border border-sky-200 bg-white focus:ring-2 focus:ring-sky-500 outline-none text-sm"
           />
+          <p className="text-[11px] text-sky-800/90">
+            Laisser vide pour la hauteur estimée ({(autoHeightCm / 100).toFixed(1).replace('.', ',')} m).
+          </p>
+          {supportsTranslucency && (
+            <div className="pt-2 mt-2 border-t border-sky-200/70 space-y-1.5">
+              <label className="flex items-start gap-2 text-xs font-medium text-sky-950 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={shadowProfile.isTranslucent}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    onUpdate({
+                      isTranslucent: checked,
+                      ...(checked ? {} : { isTunnelArch: false }),
+                    });
+                  }}
+                  className="mt-0.5 rounded border-sky-300 text-sky-600 focus:ring-sky-500"
+                />
+                <span>
+                  Parois translucides (serre plastique / verre · laisse passer ~{shadowProfile.isTranslucent ? shadowProfile.lightTransmissionPct : 78}% du soleil)
+                </span>
+              </label>
+              {shadowProfile.isTranslucent && (
+                <label className="flex items-start gap-2 text-xs font-medium text-sky-900 pl-4 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={shadowProfile.isTunnelArch}
+                    onChange={(e) => onUpdate({ isTunnelArch: e.target.checked })}
+                    className="mt-0.5 rounded border-sky-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  <span>
+                    Profil tunnel en demi-cercle (hauteur effective d’ombre réduite sur les côtés :{' '}
+                    {((resolvedHeightCm * 0.72) / 100).toFixed(2).replace('.', ',')} m)
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
-      {!isLandmark && (
+      {!isLandmark && !isShadeTree && !isCircular && (
         <div className="bg-amber-50/70 p-3 rounded-xl border border-amber-200/80 space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
@@ -349,16 +527,18 @@ export const StructureEditor = ({
         </div>
       </div>
 
-      <div className="flex items-center gap-2 mt-4">
-        <input 
-          type="checkbox"
-          id="isBackground-edit"
-          checked={!!structure.isBackground}
-          onChange={e => onUpdate({ isBackground: e.target.checked })}
-          className="rounded border-stone-300 text-emerald-600 focus:ring-emerald-500"
-        />
-        <label htmlFor="isBackground-edit" className="text-sm font-medium text-stone-700">Définir comme zone de culture (fond non bloquant)</label>
-      </div>
+      {!isShadeTree && !isExclusionZone && (
+        <div className="flex items-center gap-2 mt-4">
+          <input 
+            type="checkbox"
+            id="isBackground-edit"
+            checked={!!structure.isBackground}
+            onChange={e => onUpdate({ isBackground: e.target.checked })}
+            className="rounded border-stone-300 text-emerald-600 focus:ring-emerald-500"
+          />
+          <label htmlFor="isBackground-edit" className="text-sm font-medium text-stone-700">Définir comme zone de culture (fond non bloquant)</label>
+        </div>
+      )}
 
       <div className="pt-4 flex gap-3">
         <button

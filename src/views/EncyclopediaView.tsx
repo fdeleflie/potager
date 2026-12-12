@@ -9,7 +9,7 @@ import {
   ThumbsUp, ThumbsDown, Calendar, Maximize2, ChevronRight, ChevronLeft,
   List, Wand2, Trees, RefreshCw, Sparkles, Layers, MapPin, MapPinOff,
   Printer, Download, FileSpreadsheet, Tag, Sprout, Check, ChevronDown, ArrowRight,
-  Clock, Globe, RotateCcw, MessageSquare, Settings, Copy
+  Clock, Globe, RotateCcw, MessageSquare, Settings, Copy, ArrowUpDown
 } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
 import { DuplicateDetectorModal } from '../components/PlantCatalogModals';
@@ -51,8 +51,10 @@ import {
   parsePositiveSpacingCm,
   getConfiguredRootstockSpacingCm,
   resolveVarietySpacingCm,
+  resolveVarietyHeightCm,
   getVarietyEffectiveSpacings
 } from '../utils/varietyUtils';
+import { getTreeAutoHeightCm } from '../utils/plantingAdvisor';
 import {
   VarietyAttributeField,
   autofillVarietyHybrid,
@@ -114,6 +116,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
   const [newVarietyName, setNewVarietyName] = useState('');
   const [newVarietyQuantity, setNewVarietyQuantity] = useState<number>(1);
   const [newVarietySpacing, setNewVarietySpacing] = useState<string>('');
+  const [newVarietyHeightCm, setNewVarietyHeightCm] = useState<string>('');
   const [newVarietyPlantings, setNewVarietyPlantings] = useState<VarietyPlantingEntry[]>([
     { datePlanted: '', location: '', rootstock: '' }
   ]);
@@ -150,10 +153,16 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     slotIndex?: number;
     value: string;
   } | null>(null);
+  const [inlineVarietyHeightEdit, setInlineVarietyHeightEdit] = useState<{
+    varietyId: string;
+    slotIndex?: number;
+    value: string;
+  } | null>(null);
   const [varietyEditForm, setVarietyEditForm] = useState<{
     name: string;
     quantity: number;
     spacing: string;
+    heightCm: string;
     plantings: VarietyPlantingEntry[];
     comment: string;
     isTemporary?: boolean;
@@ -167,6 +176,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     name: '',
     quantity: 1,
     spacing: '',
+    heightCm: '',
     plantings: [{ datePlanted: '', dateUnknown: false, location: '', rootstock: '' }],
     comment: '',
     isTemporary: false,
@@ -288,6 +298,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         exposure: enc?.exposure || 'Plein soleil',
         waterNeeds: enc?.waterNeeds || 'Moyen',
         spacing: enc?.spacing || (treeSample?.spacing ? `${treeSample.spacing}` : ''),
+        heightCm: parsePositiveSpacingCm(enc?.heightCm),
         pricePerKg: enc?.pricePerKg,
         goodCompanions: enc?.goodCompanions || [],
         badCompanions: enc?.badCompanions || [],
@@ -1130,6 +1141,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         exposure: 'Plein soleil',
         waterNeeds: 'Moyen',
         spacing: isFruit ? '200' : '',
+        heightCm: undefined,
         goodCompanions: [],
         badCompanions: [],
         tips: '',
@@ -1182,13 +1194,15 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     const previousEnc = encId ? encyclopedia?.find((e: any) => e.id === encId) : undefined;
     const prevSpeciesSpacingCm = parsePositiveSpacingCm(previousEnc?.spacing);
     const nextSpeciesSpacingCm = parsePositiveSpacingCm(editForm.spacing);
+    const prevSpeciesHeightCm = parsePositiveSpacingCm(previousEnc?.heightCm);
+    const nextSpeciesHeightCm = parsePositiveSpacingCm(editForm.heightCm);
     const rawCategories: string[] = Array.isArray(editForm.categories) && editForm.categories.length > 0
       ? editForm.categories
       : (editForm.category ? [editForm.category] : ['Légume']);
     const canonicalCategories = rawCategories.map((c: string) => getCanonicalCategory(c, config));
     const primaryCategory = canonicalCategories[0] || 'Légume';
 
-    const encData = {
+    const encData: Record<string, any> = {
       name: editForm.name.trim(),
       category: primaryCategory,
       categories: canonicalCategories,
@@ -1198,6 +1212,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       exposure: editForm.exposure || 'Plein soleil',
       waterNeeds: editForm.waterNeeds || 'Moyen',
       spacing: editForm.spacing || '',
+      heightCm: nextSpeciesHeightCm,
       pricePerKg: editForm.pricePerKg ? Number(editForm.pricePerKg) : undefined,
       goodCompanions: editForm.goodCompanions || [],
       badCompanions: editForm.badCompanions || [],
@@ -1242,7 +1257,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       }
     }
 
-    // Propagate updated appearance & spacing to matching trees in "Mon Verger" if applicable
+    // Propagate updated appearance, spacing & height to matching trees in "Mon Verger" if applicable
     if (trees) {
       const speciesLower = editForm.name.trim().toLowerCase();
       const speciesVarieties = (config || []).filter(
@@ -1264,12 +1279,12 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
           if (t.color !== editForm.color) treeUpdates.color = editForm.color;
           if (t.icon !== editForm.icon) treeUpdates.icon = editForm.icon;
         }
+        const matchedVar = t.varietyId
+          ? speciesVarieties.find((v: any) => v.id === t.varietyId)
+          : t.variety
+            ? speciesVarieties.find((v: any) => (v.value || '').toLowerCase().trim() === (t.variety || '').toLowerCase().trim())
+            : undefined;
         if (nextSpeciesSpacingCm !== undefined) {
-          const matchedVar = t.varietyId
-            ? speciesVarieties.find((v: any) => v.id === t.varietyId)
-            : t.variety
-              ? speciesVarieties.find((v: any) => (v.value || '').toLowerCase().trim() === (t.variety || '').toLowerCase().trim())
-              : undefined;
           const expectedSpacing = resolveVarietySpacingCm({
             speciesSpacing: nextSpeciesSpacingCm,
             variety: matchedVar,
@@ -1282,6 +1297,17 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
             (prevSpeciesSpacingCm !== undefined && currentSpacing === prevSpeciesSpacingCm);
           if (spacingMatchesOldSpecies && currentSpacing !== expectedSpacing) {
             treeUpdates.spacing = expectedSpacing;
+          }
+        }
+        if (nextSpeciesHeightCm !== prevSpeciesHeightCm) {
+          const expectedHeight = resolveVarietyHeightCm({
+            speciesHeightCm: nextSpeciesHeightCm,
+            variety: matchedVar,
+            rootstock: t.rootstock,
+          });
+          const currentTreeH = parsePositiveSpacingCm(t.heightCm);
+          if (currentTreeH !== undefined && prevSpeciesHeightCm !== undefined && currentTreeH === prevSpeciesHeightCm) {
+            treeUpdates.heightCm = expectedHeight;
           }
         }
         if (Object.keys(treeUpdates).length > 0) {
@@ -1424,6 +1450,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     );
 
     const parsedNewVarSpacing = parsePositiveSpacingCm(newVarietySpacing);
+    const parsedNewVarHeight = parsePositiveSpacingCm(newVarietyHeightCm);
     const plantingsPayload = buildPlantingsPayload(newVarietyPlantings, initialQty);
     const newAttrs: Record<string, any> = {
       quantity: initialQty,
@@ -1431,7 +1458,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       status: newVarietyIsTemporary ? 'temporary' : 'confirmed',
       harvestMonths: defaultH,
       storageMonths: defaultS,
-      ...(parsedNewVarSpacing !== undefined ? { spacing: parsedNewVarSpacing } : {})
+      ...(parsedNewVarSpacing !== undefined ? { spacing: parsedNewVarSpacing } : {}),
+      ...(parsedNewVarHeight !== undefined ? { heightCm: parsedNewVarHeight } : {})
     };
 
     let autofillErrorMsg: string | undefined;
@@ -1492,6 +1520,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     setNewVarietyName("");
     setNewVarietyQuantity(1);
     setNewVarietySpacing("");
+    setNewVarietyHeightCm("");
     setNewVarietyPlantings([{ datePlanted: '', dateUnknown: false, location: '', rootstock: '' }]);
     setNewVarietyIsTemporary(false);
     setNewVarietyExcludeDateTracking(false);
@@ -1660,6 +1689,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
 
     const safeQty = Math.max(1, Number(varietyEditForm.quantity) || 1);
     const parsedVarSpacing = parsePositiveSpacingCm(varietyEditForm.spacing);
+    const parsedVarHeight = parsePositiveSpacingCm(varietyEditForm.heightCm);
     const isManual = varietyEditForm.harvestSource === 'manual' || varietyEditForm.isManualHarvest === true;
     const cleanComment = (varietyEditForm.comment || '').trim();
     const plantingsPayload = buildPlantingsPayload(varietyEditForm.plantings, safeQty);
@@ -1680,6 +1710,12 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     } else {
       delete nextAttributes.spacing;
       delete nextAttributes.spacingCm;
+    }
+
+    if (parsedVarHeight !== undefined) {
+      nextAttributes.heightCm = parsedVarHeight;
+    } else {
+      delete nextAttributes.heightCm;
     }
 
     if (varietyEditForm.excludePlantingDateTracking) {
@@ -1823,6 +1859,61 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
 
     await fb.update('config', variety.id, { attributes: nextAttrs });
     setInlineVarietySpacingEdit(null);
+  };
+
+  const handleSaveInlineVarietyHeight = async (
+    variety: any,
+    rawValue: string,
+    slotIndex?: number
+  ) => {
+    if (!variety?.id) return;
+    const parsed = parsePositiveSpacingCm(rawValue);
+    const currentQty = Math.max(
+      1,
+      variety.quantity !== undefined
+        ? Number(variety.quantity)
+        : (variety.attributes?.quantity !== undefined ? Number(variety.attributes.quantity) : 1)
+    );
+    const nextAttrs: Record<string, any> = { ...(variety.attributes || {}) };
+
+    if (slotIndex !== undefined) {
+      const resized = resizePlantingsToQuantity(getVarietyPlantings(nextAttrs), currentQty);
+      const nextPlantings = resized.map((p, idx) => {
+        const updated = idx === slotIndex ? { ...p, heightCm: parsed } : { ...p };
+        const cleaned: Record<string, any> = {};
+        if (updated.datePlanted) cleaned.datePlanted = updated.datePlanted;
+        if (updated.dateUnknown) cleaned.dateUnknown = true;
+        if (updated.location) cleaned.location = updated.location;
+        if (updated.rootstock) cleaned.rootstock = updated.rootstock;
+        if (updated.spacingCm) cleaned.spacingCm = updated.spacingCm;
+        if (updated.heightCm) cleaned.heightCm = updated.heightCm;
+        return cleaned;
+      });
+      nextAttrs.plantings = nextPlantings;
+      if (nextPlantings.length === 1) {
+        if (parsed !== undefined) nextAttrs.heightCm = parsed;
+        else delete nextAttrs.heightCm;
+      }
+    } else {
+      if (parsed !== undefined) {
+        nextAttrs.heightCm = parsed;
+      } else {
+        delete nextAttrs.heightCm;
+      }
+      if (Array.isArray(nextAttrs.plantings) && nextAttrs.plantings.length === 1) {
+        const only = { ...nextAttrs.plantings[0] };
+        if (parsed !== undefined) only.heightCm = parsed;
+        else delete only.heightCm;
+        nextAttrs.plantings = [only];
+      }
+    }
+
+    for (const key of Object.keys(nextAttrs)) {
+      if (nextAttrs[key] === undefined) delete nextAttrs[key];
+    }
+
+    await fb.update('config', variety.id, { attributes: nextAttrs });
+    setInlineVarietyHeightEdit(null);
   };
 
   const handleDuplicateVariety = async (variety: any) => {
@@ -2014,11 +2105,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
       targetPlant?.harvestPeriod
     );
     const existingVarSpacing = parsePositiveSpacingCm(variety.attributes?.spacing ?? variety.attributes?.spacingCm);
+    const existingVarHeight = parsePositiveSpacingCm(variety.attributes?.heightCm);
     setEditingVarietyId(variety.id);
     setVarietyEditForm({
       name: variety.value,
       quantity: vQty,
       spacing: existingVarSpacing ? String(existingVarSpacing) : '',
+      heightCm: existingVarHeight ? String(existingVarHeight) : '',
       plantings: resizePlantingsToQuantity(getVarietyPlantings(variety.attributes), vQty),
       comment: variety.attributes?.comment || '',
       isTemporary: Boolean(variety.attributes?.isTemporary || variety.attributes?.status === 'temporary'),
@@ -3299,9 +3392,21 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                     <label className="text-xs font-bold text-stone-500 uppercase">Espacement sur plan (Ø en cm)</label>
                     <input
                       type="number"
-                      placeholder="ex: 40"
+                      placeholder="ex: 400"
                       value={editForm.spacing}
                       onChange={e => setEditForm({ ...editForm, spacing: e.target.value })}
+                      className="w-full px-4 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-stone-500 uppercase">Hauteur adulte (cm)</label>
+                    <input
+                      type="number"
+                      min="20"
+                      step="10"
+                      placeholder={`Auto : ${getTreeAutoHeightCm(editForm.name, undefined, parsePositiveSpacingCm(editForm.spacing))} cm`}
+                      value={editForm.heightCm ?? ''}
+                      onChange={e => setEditForm({ ...editForm, heightCm: parsePositiveSpacingCm(e.target.value) })}
                       className="w-full px-4 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm"
                     />
                   </div>
@@ -3722,7 +3827,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
 
                 {plantSubTab === "culture" ? (
                   <div className="p-6 space-y-8">
-                    <div className="grid grid-cols-3 gap-4 pb-6 border-b border-stone-100">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-6 border-b border-stone-100">
                       <div className="flex items-center gap-2 text-sm text-stone-600">
                         <Sun className="w-4 h-4 text-amber-500" />
                         <span>{selectedVeg.exposure}</span>
@@ -3733,7 +3838,15 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                       </div>
                       <div className="flex items-center gap-2 text-sm text-stone-600">
                         <Move className="w-4 h-4 text-stone-400" />
-                        <span>{selectedVeg.spacing || "Espacement non défini"}</span>
+                        <span>{selectedVeg.spacing ? `Ø ${selectedVeg.spacing} cm` : "Espacement non défini"}</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-sm text-stone-600">
+                        <ArrowUpDown className="w-4 h-4 text-emerald-600" />
+                        <span>
+                          {selectedVeg.heightCm
+                            ? `Hauteur : ${selectedVeg.heightCm} cm`
+                            : `Hauteur auto : ${getTreeAutoHeightCm(selectedVeg.name, undefined, parsePositiveSpacingCm(selectedVeg.spacing))} cm`}
+                        </span>
                       </div>
                     </div>
 
@@ -4013,22 +4126,40 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                             />
                             <div className="flex items-center gap-2 flex-wrap">
                               {isSelectedVegOrchardEnabled && (
-                                <div
-                                  className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-sm"
-                                  title={`Envergure par défaut pour cette variété (laisser vide pour utiliser celle de l'espèce : ${selectedVeg.spacing || 200} cm ou celle du porte-greffe)`}
-                                >
-                                  <Move className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-                                  <input
-                                    type="number"
-                                    min="40"
-                                    step="10"
-                                    placeholder={String(selectedVeg.spacing || 200)}
-                                    value={newVarietySpacing}
-                                    onChange={(e) => setNewVarietySpacing(e.target.value)}
-                                    className="w-16 bg-white border border-stone-200 rounded-lg px-2 py-1 text-xs text-center font-semibold text-stone-800 focus:outline-emerald-500"
-                                  />
-                                  <span className="text-xs text-stone-500 font-medium">cm</span>
-                                </div>
+                                <>
+                                  <div
+                                    className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-sm"
+                                    title={`Envergure par défaut pour cette variété (laisser vide pour utiliser celle de l'espèce : ${selectedVeg.spacing || 200} cm ou celle du porte-greffe)`}
+                                  >
+                                    <Move className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                                    <input
+                                      type="number"
+                                      min="40"
+                                      step="10"
+                                      placeholder={String(selectedVeg.spacing || 200)}
+                                      value={newVarietySpacing}
+                                      onChange={(e) => setNewVarietySpacing(e.target.value)}
+                                      className="w-16 bg-white border border-stone-200 rounded-lg px-2 py-1 text-xs text-center font-semibold text-stone-800 focus:outline-emerald-500"
+                                    />
+                                    <span className="text-xs text-stone-500 font-medium">cm</span>
+                                  </div>
+                                  <div
+                                    className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-sm"
+                                    title="Hauteur adulte par défaut pour cette variété (laisser vide pour utiliser la hauteur espèce/auto)"
+                                  >
+                                    <ArrowUpDown className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    <input
+                                      type="number"
+                                      min="30"
+                                      step="10"
+                                      placeholder={`H ${selectedVeg.heightCm || getTreeAutoHeightCm(selectedVeg.name, undefined, parsePositiveSpacingCm(newVarietySpacing) ?? parsePositiveSpacingCm(selectedVeg.spacing))}`}
+                                      value={newVarietyHeightCm}
+                                      onChange={(e) => setNewVarietyHeightCm(e.target.value)}
+                                      className="w-16 bg-white border border-stone-200 rounded-lg px-2 py-1 text-xs text-center font-semibold text-stone-800 focus:outline-emerald-500"
+                                    />
+                                    <span className="text-xs text-stone-500 font-medium">cm</span>
+                                  </div>
+                                </>
                               )}
                               <div className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-sm">
                                 <span className="text-xs text-stone-500 font-medium">Quantité :</span>
@@ -4192,22 +4323,44 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                         ))}
                                       </select>
                                       {isSelectedVegOrchardEnabled && (
-                                        <div
-                                          className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg px-2 py-1 text-xs shrink-0"
-                                          title="Envergure / espacement pour cet exemplaire (cm)"
-                                        >
-                                          <span className="text-[11px] text-stone-400">Ø</span>
-                                          <input
-                                            type="number"
-                                            min="40"
-                                            step="10"
-                                            placeholder={String(slotPlaceholderSpacing)}
-                                            value={entry.spacingCm ?? ''}
-                                            onChange={(e) => updateSlot({ spacingCm: parsePositiveSpacingCm(e.target.value) })}
-                                            className="w-14 bg-transparent text-xs font-semibold text-stone-800 outline-none text-right"
-                                          />
-                                          <span className="text-[11px] text-stone-400">cm</span>
-                                        </div>
+                                        <>
+                                          <div
+                                            className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg px-2 py-1 text-xs shrink-0"
+                                            title="Envergure / espacement pour cet exemplaire (cm)"
+                                          >
+                                            <span className="text-[11px] text-stone-400">Ø</span>
+                                            <input
+                                              type="number"
+                                              min="40"
+                                              step="10"
+                                              placeholder={String(slotPlaceholderSpacing)}
+                                              value={entry.spacingCm ?? ''}
+                                              onChange={(e) => updateSlot({ spacingCm: parsePositiveSpacingCm(e.target.value) })}
+                                              className="w-14 bg-transparent text-xs font-semibold text-stone-800 outline-none text-right"
+                                            />
+                                            <span className="text-[11px] text-stone-400">cm</span>
+                                          </div>
+                                          <div
+                                            className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg px-2 py-1 text-xs shrink-0"
+                                            title="Hauteur adulte pour cet exemplaire (cm)"
+                                          >
+                                            <span className="text-[11px] text-emerald-600 font-semibold">H</span>
+                                            <input
+                                              type="number"
+                                              min="30"
+                                              step="10"
+                                              placeholder={String(
+                                                parsePositiveSpacingCm(newVarietyHeightCm) ??
+                                                  selectedVeg.heightCm ??
+                                                  getTreeAutoHeightCm(selectedVeg.name, entry.rootstock, entry.spacingCm ?? slotPlaceholderSpacing)
+                                              )}
+                                              value={entry.heightCm ?? ''}
+                                              onChange={(e) => updateSlot({ heightCm: parsePositiveSpacingCm(e.target.value) })}
+                                              className="w-14 bg-transparent text-xs font-semibold text-stone-800 outline-none text-right"
+                                            />
+                                            <span className="text-[11px] text-stone-400">cm</span>
+                                          </div>
+                                        </>
                                       )}
                                       <div className="relative flex-1 min-w-[160px]">
                                         <MapPin className="w-3.5 h-3.5 text-stone-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -4377,20 +4530,37 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                         />
                                       </div>
                                       {isSelectedVegOrchardEnabled && (
-                                        <div>
-                                          <label className="block text-xs font-medium text-stone-500 mb-1 flex items-center gap-1">
-                                            <Move className="w-3 h-3 text-emerald-600" />
-                                            <span>Espacement / Envergure (cm)</span>
-                                          </label>
-                                          <input
-                                            type="number"
-                                            min="40"
-                                            step="10"
-                                            value={varietyEditForm.spacing}
-                                            onChange={e => setVarietyEditForm(prev => ({ ...prev, spacing: e.target.value }))}
-                                            placeholder={`Défaut espèce : ${selectedVeg.spacing || 200} cm`}
-                                            className="w-full px-3 py-2 bg-white border border-stone-200 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-                                          />
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                          <div>
+                                            <label className="block text-xs font-medium text-stone-500 mb-1 flex items-center gap-1">
+                                              <Move className="w-3 h-3 text-emerald-600" />
+                                              <span>Espacement / Envergure (cm)</span>
+                                            </label>
+                                            <input
+                                              type="number"
+                                              min="40"
+                                              step="10"
+                                              value={varietyEditForm.spacing}
+                                              onChange={e => setVarietyEditForm(prev => ({ ...prev, spacing: e.target.value }))}
+                                              placeholder={`Défaut espèce : ${selectedVeg.spacing || 200} cm`}
+                                              className="w-full px-3 py-2 bg-white border border-stone-200 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                                            />
+                                          </div>
+                                          <div>
+                                            <label className="block text-xs font-medium text-stone-500 mb-1 flex items-center gap-1">
+                                              <ArrowUpDown className="w-3 h-3 text-emerald-600" />
+                                              <span>Hauteur adulte (cm)</span>
+                                            </label>
+                                            <input
+                                              type="number"
+                                              min="30"
+                                              step="10"
+                                              value={varietyEditForm.heightCm}
+                                              onChange={e => setVarietyEditForm(prev => ({ ...prev, heightCm: e.target.value }))}
+                                              placeholder={`Auto : ${selectedVeg.heightCm || getTreeAutoHeightCm(selectedVeg.name, varietyEditForm.plantings[0]?.rootstock, parsePositiveSpacingCm(varietyEditForm.spacing) ?? (parseInt(selectedVeg.spacing) || 200))} cm`}
+                                              className="w-full px-3 py-2 bg-white border border-stone-200 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                                            />
+                                          </div>
                                         </div>
                                       )}
                                     </div>
@@ -4636,26 +4806,56 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                 </select>
                                               </div>
                                               {isSelectedVegOrchardEnabled && (
-                                                <div>
-                                                  {varietyEditForm.quantity === 1 && (
-                                                    <div className="flex items-center justify-between mb-1">
-                                                      <span className="text-[11px] text-stone-500">Envergure (cm)</span>
+                                                <div className="grid grid-cols-2 gap-1.5">
+                                                  <div>
+                                                    {varietyEditForm.quantity === 1 && (
+                                                      <div className="flex items-center justify-between mb-1">
+                                                        <span className="text-[11px] text-stone-500">Envergure (cm)</span>
+                                                      </div>
+                                                    )}
+                                                    <div
+                                                      className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg px-2 py-1.5"
+                                                      title={`Espacement spécifique à cet exemplaire (suggestion : ${slotSpacingPlaceholder} cm)`}
+                                                    >
+                                                      <span className="text-[10px] text-stone-400">Ø</span>
+                                                      <input
+                                                        type="number"
+                                                        min="40"
+                                                        step="10"
+                                                        placeholder={String(slotSpacingPlaceholder)}
+                                                        value={entry.spacingCm ?? ''}
+                                                        onChange={e => updateEditSlot({ spacingCm: parsePositiveSpacingCm(e.target.value) })}
+                                                        className="w-full min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-stone-800 outline-none text-right"
+                                                      />
+                                                      <span className="text-[10px] text-stone-400 shrink-0">cm</span>
                                                     </div>
-                                                  )}
-                                                  <div
-                                                    className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg px-2 py-1.5"
-                                                    title={`Espacement spécifique à cet exemplaire (suggestion : ${slotSpacingPlaceholder} cm)`}
-                                                  >
-                                                    <input
-                                                      type="number"
-                                                      min="40"
-                                                      step="10"
-                                                      placeholder={String(slotSpacingPlaceholder)}
-                                                      value={entry.spacingCm ?? ''}
-                                                      onChange={e => updateEditSlot({ spacingCm: parsePositiveSpacingCm(e.target.value) })}
-                                                      className="w-full min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-stone-800 outline-none text-right"
-                                                    />
-                                                    <span className="text-[11px] text-stone-400 shrink-0">cm</span>
+                                                  </div>
+                                                  <div>
+                                                    {varietyEditForm.quantity === 1 && (
+                                                      <div className="flex items-center justify-between mb-1">
+                                                        <span className="text-[11px] text-stone-500">Hauteur (cm)</span>
+                                                      </div>
+                                                    )}
+                                                    <div
+                                                      className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg px-2 py-1.5"
+                                                      title="Hauteur adulte spécifique à cet exemplaire (cm)"
+                                                    >
+                                                      <span className="text-[10px] text-emerald-600 font-semibold">H</span>
+                                                      <input
+                                                        type="number"
+                                                        min="30"
+                                                        step="10"
+                                                        placeholder={String(
+                                                          parsePositiveSpacingCm(varietyEditForm.heightCm) ??
+                                                            selectedVeg.heightCm ??
+                                                            getTreeAutoHeightCm(selectedVeg.name, entry.rootstock, entry.spacingCm ?? slotSpacingPlaceholder)
+                                                        )}
+                                                        value={entry.heightCm ?? ''}
+                                                        onChange={e => updateEditSlot({ heightCm: parsePositiveSpacingCm(e.target.value) })}
+                                                        className="w-full min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-stone-800 outline-none text-right"
+                                                      />
+                                                      <span className="text-[10px] text-stone-400 shrink-0">cm</span>
+                                                    </div>
                                                   </div>
                                                 </div>
                                               )}
@@ -5199,12 +5399,30 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                           plantingIndex: !showNumbered && filledPlantings.length > 0 ? 0 : undefined,
                                           config
                                         });
+                                        const explicitVarietyHeight = parsePositiveSpacingCm(variety.attributes?.heightCm);
+                                        const singleCatalogHeight = resolveVarietyHeightCm({
+                                          speciesHeightCm: selectedVeg.heightCm,
+                                          variety,
+                                          rootstock: !showNumbered ? filledPlantings[0]?.rootstock : undefined,
+                                          plantingIndex: !showNumbered && filledPlantings.length > 0 ? 0 : undefined,
+                                        });
+                                        const singleResolvedHeight =
+                                          singleCatalogHeight ??
+                                          getTreeAutoHeightCm(
+                                            selectedVeg.name,
+                                            !showNumbered ? filledPlantings[0]?.rootstock : undefined,
+                                            singleResolvedSpacing
+                                          );
                                         const hasCustomVarietySpacing = Boolean(
                                           explicitVarietySpacing !== undefined ||
                                           (!showNumbered && filledPlantings[0]?.spacingCm)
                                         );
+                                        const hasCustomVarietyHeight = Boolean(
+                                          explicitVarietyHeight !== undefined ||
+                                          (!showNumbered && filledPlantings[0]?.heightCm)
+                                        );
                                         const showVarietySpacingBadge = isSelectedVegOrchardEnabled;
-                                        const hasOtherAttrs = variety.attributes && Object.keys(variety.attributes).filter(k => !['quantity', 'spacing', 'spacingCm', 'isTemporary', 'status', 'harvestMonths', 'storageMonths', 'harvestSource', 'isManualHarvest', 'rootstock', 'datePlanted', 'dateUnknown', 'excludePlantingDateTracking', 'location', 'plantings', 'comment'].includes(k)).length > 0;
+                                        const hasOtherAttrs = variety.attributes && Object.keys(variety.attributes).filter(k => !['quantity', 'spacing', 'spacingCm', 'heightCm', 'isTemporary', 'status', 'harvestMonths', 'storageMonths', 'harvestSource', 'isManualHarvest', 'rootstock', 'datePlanted', 'dateUnknown', 'excludePlantingDateTracking', 'location', 'plantings', 'comment'].includes(k)).length > 0;
 
                                         if (filledPlantings.length === 0 && !planTreeDate && !hasOtherAttrs && !showVarietySpacingBadge && effectiveSpacings.length === 0) return null;
 
@@ -5308,6 +5526,76 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                               )
                                             )}
 
+                                            {showVarietySpacingBadge && (!showNumbered || filledPlantings.length < currentQty) && (
+                                              inlineVarietyHeightEdit?.varietyId === variety.id && inlineVarietyHeightEdit.slotIndex === undefined ? (
+                                                <form
+                                                  onSubmit={(e) => {
+                                                    e.preventDefault();
+                                                    handleSaveInlineVarietyHeight(variety, inlineVarietyHeightEdit.value);
+                                                  }}
+                                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-300"
+                                                >
+                                                  <ArrowUpDown className="w-3 h-3 text-emerald-600 shrink-0" />
+                                                  <input
+                                                    type="number"
+                                                    min="30"
+                                                    step="10"
+                                                    autoFocus
+                                                    value={inlineVarietyHeightEdit.value}
+                                                    onChange={(e) => setInlineVarietyHeightEdit({ varietyId: variety.id, value: e.target.value })}
+                                                    onKeyDown={(e) => {
+                                                      if (e.key === 'Escape') setInlineVarietyHeightEdit(null);
+                                                    }}
+                                                    className="w-16 px-1.5 py-0.5 text-[11px] font-semibold rounded border border-emerald-300 bg-white outline-none focus:ring-2 focus:ring-emerald-500 text-right"
+                                                  />
+                                                  <span className="text-[11px] text-emerald-800 font-medium">cm</span>
+                                                  <button
+                                                    type="submit"
+                                                    className="p-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                                                    title="Enregistrer cette hauteur"
+                                                  >
+                                                    <Check className="w-3 h-3" />
+                                                  </button>
+                                                  {hasCustomVarietyHeight && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => handleSaveInlineVarietyHeight(variety, '')}
+                                                      className="p-0.5 rounded bg-white hover:bg-stone-100 text-stone-500 border border-stone-200 cursor-pointer"
+                                                      title="Revenir à la hauteur auto/espèce"
+                                                    >
+                                                      <RotateCcw className="w-3 h-3" />
+                                                    </button>
+                                                  )}
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => setInlineVarietyHeightEdit(null)}
+                                                    className="p-0.5 rounded bg-white hover:bg-stone-100 text-stone-500 border border-stone-200 cursor-pointer"
+                                                    title="Annuler"
+                                                  >
+                                                    <X className="w-3 h-3" />
+                                                  </button>
+                                                </form>
+                                              ) : (
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setInlineVarietyHeightEdit({
+                                                      varietyId: variety.id,
+                                                      value: String(singleResolvedHeight),
+                                                    })
+                                                  }
+                                                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 hover:border-emerald-400 rounded-md transition-colors cursor-pointer group/hbadge"
+                                                  title="Cliquer pour modifier directement la hauteur adulte (utilisée pour le calcul d'ombre sur le plan)"
+                                                >
+                                                  <ArrowUpDown className="w-3 h-3 text-emerald-600 shrink-0" />
+                                                  <span>
+                                                    {showNumbered ? 'Hauteur défaut' : 'Hauteur'} : {singleResolvedHeight} cm{singleCatalogHeight === undefined ? ' (auto)' : ''}
+                                                  </span>
+                                                  <Edit2 className="w-2.5 h-2.5 text-emerald-500 group-hover/hbadge:text-emerald-800 ml-0.5" />
+                                                </button>
+                                              )
+                                            )}
+
                                             {filledPlantings.length > 0 && showNumbered && filledPlantings.map(p => {
                                               const slotIdx = p.num - 1;
                                               const pSpacing = isSelectedVegOrchardEnabled
@@ -5402,6 +5690,73 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                       </button>
                                                     )
                                                   )}
+                                                  {isSelectedVegOrchardEnabled && (() => {
+                                                    const slotCatH = resolveVarietyHeightCm({
+                                                      speciesHeightCm: selectedVeg.heightCm,
+                                                      variety,
+                                                      rootstock: p.rootstock,
+                                                      plantingIndex: slotIdx,
+                                                    });
+                                                    const pHeight = slotCatH ?? getTreeAutoHeightCm(selectedVeg.name, p.rootstock, pSpacing);
+                                                    const isEditingSlotH =
+                                                      inlineVarietyHeightEdit?.varietyId === variety.id &&
+                                                      inlineVarietyHeightEdit.slotIndex === slotIdx;
+                                                    return isEditingSlotH ? (
+                                                      <form
+                                                        onSubmit={(e) => {
+                                                          e.preventDefault();
+                                                          handleSaveInlineVarietyHeight(variety, inlineVarietyHeightEdit.value, slotIdx);
+                                                        }}
+                                                        className="inline-flex items-center gap-1"
+                                                      >
+                                                        <input
+                                                          type="number"
+                                                          min="30"
+                                                          step="10"
+                                                          autoFocus
+                                                          value={inlineVarietyHeightEdit.value}
+                                                          onChange={(e) => setInlineVarietyHeightEdit({ varietyId: variety.id, slotIndex: slotIdx, value: e.target.value })}
+                                                          onKeyDown={(e) => {
+                                                            if (e.key === 'Escape') setInlineVarietyHeightEdit(null);
+                                                          }}
+                                                          className="w-14 px-1 py-0 text-[11px] font-semibold rounded border border-emerald-300 bg-white outline-none text-right"
+                                                        />
+                                                        <span className="text-[10px] text-emerald-800">cm</span>
+                                                        <button
+                                                          type="submit"
+                                                          className="p-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                                                          title="Enregistrer"
+                                                        >
+                                                          <Check className="w-2.5 h-2.5" />
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => setInlineVarietyHeightEdit(null)}
+                                                          className="p-0.5 rounded bg-white hover:bg-stone-100 text-stone-500 border border-stone-200 cursor-pointer"
+                                                          title="Annuler"
+                                                        >
+                                                          <X className="w-2.5 h-2.5" />
+                                                        </button>
+                                                      </form>
+                                                    ) : (
+                                                      <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                          setInlineVarietyHeightEdit({
+                                                            varietyId: variety.id,
+                                                            slotIndex: slotIdx,
+                                                            value: String(pHeight),
+                                                          })
+                                                        }
+                                                        className="inline-flex items-center gap-1 text-emerald-800 hover:text-emerald-950 font-semibold hover:underline cursor-pointer"
+                                                        title={`Modifier la hauteur adulte de l'exemplaire #${p.num}`}
+                                                      >
+                                                        <ArrowUpDown className="w-3 h-3 text-emerald-600 shrink-0" />
+                                                        <span>H {pHeight} cm</span>
+                                                        <Edit2 className="w-2.5 h-2.5 text-emerald-500" />
+                                                      </button>
+                                                    );
+                                                  })()}
                                                   {p.location && (
                                                     <span className="inline-flex items-center gap-1 text-amber-900">
                                                       <MapPin className="w-3 h-3 text-amber-600 shrink-0" />
@@ -5422,7 +5777,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                               </span>
                                             )}
                                             {Object.entries(variety.attributes || {}).map(([key, val]) => {
-                                              if (['quantity', 'spacing', 'spacingCm', 'isTemporary', 'status', 'harvestMonths', 'storageMonths', 'harvestSource', 'isManualHarvest', 'rootstock', 'datePlanted', 'dateUnknown', 'excludePlantingDateTracking', 'location', 'plantings', 'comment'].includes(key)) return null;
+                                              if (['quantity', 'spacing', 'spacingCm', 'heightCm', 'isTemporary', 'status', 'harvestMonths', 'storageMonths', 'harvestSource', 'isManualHarvest', 'rootstock', 'datePlanted', 'dateUnknown', 'excludePlantingDateTracking', 'location', 'plantings', 'comment'].includes(key)) return null;
                                               const attrType = varietyAttrTypes.find(t => t.id === key);
                                               if (!attrType || !val) return null;
                                               const isColor = attrType.value.toLowerCase().includes('couleur');

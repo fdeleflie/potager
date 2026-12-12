@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, Tree, Note, NoteUpdate, Structure, ConfigItem, SureCoteRecord } from '../db';
+import { db, Tree, Note, NoteUpdate, Structure, ConfigItem, SureCoteRecord, BorderHedgeSegment } from '../db';
 import { useFirebaseData, fb } from '../hooks/useFirebaseData';
 import { StructureEditor } from '../components/StructureEditor';
 import { 
@@ -11,7 +11,8 @@ import {
   MousePointer2, MapPin, Grid3X3, Ruler, MapPinOff, Search, Sparkles,
   BookOpen, ChevronDown, ChevronUp, Check, ExternalLink, Filter, Layers, Info, History,
   AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList, RotateCw,
-  PanelBottom, PanelRight, Tag, Droplets, Hand, Eye, EyeOff, Maximize2, Minimize2
+  PanelBottom, PanelRight, Tag, Droplets, Hand, Eye, EyeOff, Maximize2, Minimize2,
+  Sun, Ban, ShieldAlert, ArrowUpDown
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
@@ -61,6 +62,29 @@ import {
   resolveTreeSpacingCm,
   solveSurveyPosition,
 } from '../utils/orchardGeometry';
+import {
+  CastShadowImpact,
+  ShadeRiskLevel,
+  SimulatedTreeImpactResult,
+  SunNeedLevel,
+  TreeShadeRiskAssessment,
+  TreeShadeSource,
+  analyzePlantingLocations,
+  analyzeSelectedTreeShadowFocus,
+  assessOrchardShadeRisks,
+  assessStructureSunExposure,
+  buildShadowScene,
+  buildVisualShadowShapes,
+  getStructureDefaultHeightCm,
+  getTerrainEdges,
+  getTreeAutoHeightCm,
+  getTreeHeightInfo,
+  resolveSpeciesSunNeed,
+  resolveStructureHeightCm,
+  resolveStructureShadowProfile,
+  shadeRiskLevelRank,
+  simulateArbitraryTreeImpact,
+} from '../utils/plantingAdvisor';
 
 function buildUShapePoints(
   widthCm: number,
@@ -363,6 +387,57 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [isSpacePressed, setIsSpacePressed] = useState<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [isPlanFullscreen, setIsPlanFullscreen] = useState<boolean>(false);
+  const [showShadeTreesLayer, setShowShadeTreesLayer] = useState<boolean>(true);
+  const [showExclusionZonesLayer, setShowExclusionZonesLayer] = useState<boolean>(true);
+  const [showShadowsLayer, setShowShadowsLayer] = useState<boolean>(false);
+  const [selectedTreeShadowFocus, setSelectedTreeShadowFocus] = useState<'none' | 'cast' | 'received' | 'both'>('none');
+  const [showShadeRiskFilter, setShowShadeRiskFilter] = useState<boolean>(false);
+  const [shadeRiskMinLevel, setShadeRiskMinLevel] = useState<'low' | 'moderate' | 'high' | 'critical'>('moderate');
+  const [simTree, setSimTree] = useState<{
+    name: string;
+    x: number;
+    y: number;
+    spacingCm: number;
+    heightCm: number;
+  } | null>(null);
+  const [isDraggingSimTree, setIsDraggingSimTree] = useState<boolean>(false);
+  const simTreeDragOffsetRef = useRef<{ x: number; y: number } | null>(null);
+  const [showBorderHedgesLayer, setShowBorderHedgesLayer] = useState<boolean>(true);
+  const [isEditingBorderHedges, setIsEditingBorderHedges] = useState<boolean>(false);
+  const [selectedBorderEdgeIndex, setSelectedBorderEdgeIndex] = useState<number>(0);
+  const [editingHedgeSegmentId, setEditingHedgeSegmentId] = useState<string | null>(null);
+  const [hedgeDraft, setHedgeDraft] = useState<{
+    fullSide: boolean;
+    startM: string;
+    endM: string;
+    heightCm: string;
+    name: string;
+  }>({
+    fullSide: true,
+    startM: '0',
+    endM: '5',
+    heightCm: '250',
+    name: '',
+  });
+  const [isAdvisorOpen, setIsAdvisorOpen] = useState<boolean>(false);
+  const [advisorSpec, setAdvisorSpec] = useState<{
+    species: string;
+    variety: string;
+    rootstock: string;
+    spacingCm: number;
+    heightCmStr: string;
+    sunNeed: SunNeedLevel;
+    sunPriority: number;
+  }>({
+    species: '',
+    variety: '',
+    rootstock: '',
+    spacingCm: 400,
+    heightCmStr: '',
+    sunNeed: 'full_sun',
+    sunPriority: 75,
+  });
+  const [selectedAdvisorRank, setSelectedAdvisorRank] = useState<number>(1);
   const [sideListMode, setSideListMode] = useState<'toPlace' | 'onPlan'>('toPlace');
   const [onPlanSearch, setOnPlanSearch] = useState<string>('');
   const [onPlanTypeFilter, setOnPlanTypeFilter] = useState<'all' | 'structures' | 'trees'>('all');
@@ -462,6 +537,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [reattachFeedback, setReattachFeedback] = useState<string | null>(null);
   const [toPlaceSearch, setToPlaceSearch] = useState('');
   const [inlineSpacingEdit, setInlineSpacingEdit] = useState<{ treeId: string; value: string } | null>(null);
+  const [inlineHeightEdit, setInlineHeightEdit] = useState<{ treeId: string; value: string } | null>(null);
 
   // List view specific states
   const [listSearch, setListSearch] = useState('');
@@ -470,7 +546,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [expandedSpecies, setExpandedSpecies] = useState<Record<string, boolean>>({});
 
   const [isAddingStructure, setIsAddingStructure] = useState(false);
-  const [structurePlacementMode, setStructurePlacementMode] = useState<'point' | 'twoPoints' | 'polygon' | 'uShape' | 'lShape'>('point');
+  const [structurePlacementMode, setStructurePlacementMode] = useState<'point' | 'twoPoints' | 'circle' | 'polygon' | 'uShape' | 'lShape'>('point');
   const [structureLineStart, setStructureLineStart] = useState<{ x: number; y: number } | null>(null);
   const [polygonDraftPoints, setPolygonDraftPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [polygonOrthoSnap, setPolygonOrthoSnap] = useState<boolean>(true);
@@ -481,7 +557,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const isSavingTreeRef = useRef<boolean>(false);
   const isSavingStructureRef = useRef<boolean>(false);
   const isRelocatingTreeRef = useRef<boolean>(false);
-  const [newStructure, setNewStructure] = useState<{ name: string, type: string, color: string, width: number, height: number, rotation: number, icon?: string }>({
+  const [newStructure, setNewStructure] = useState<{ name: string, type: string, color: string, width: number, height: number, heightCm?: number, isTranslucent?: boolean, isTunnelArch?: boolean, isCircular?: boolean, rotation: number, icon?: string }>({
     name: '',
     type: 'building',
     color: '#78716c',
@@ -701,10 +777,29 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const placedTrees = useMemo(() => treesInCurrentTerrain.filter((t: any) => t.status !== "planned" && t.positionX !== undefined), [treesInCurrentTerrain]);
 
   const plannedTrees = useMemo(() => trees?.filter((t: any) => t.status === "planned" && !t.isDeleted) || [], [trees]);
-  const structuresInCurrentTerrain = useMemo(() => {
+  const allStructuresInCurrentTerrain = useMemo(() => {
     const filtered = structures?.filter(s => s.terrainId === selectedTerrainId) || [];
     return Array.from(new Map<string, any>(filtered.map(s => [s.id, s])).values());
   }, [structures, selectedTerrainId]);
+  const shadeTreesInCurrentTerrain = useMemo(
+    () => allStructuresInCurrentTerrain.filter(s => s.type === 'shade_tree'),
+    [allStructuresInCurrentTerrain]
+  );
+  const exclusionZonesInCurrentTerrain = useMemo(
+    () => allStructuresInCurrentTerrain.filter(s => s.type === 'exclusion_zone'),
+    [allStructuresInCurrentTerrain]
+  );
+  const structuresInCurrentTerrain = useMemo(
+    () => allStructuresInCurrentTerrain.filter(s => s.type !== 'shade_tree' && s.type !== 'exclusion_zone'),
+    [allStructuresInCurrentTerrain]
+  );
+  const borderHedges = useMemo<BorderHedgeSegment[]>(() => {
+    const raw = selectedTerrain?.attributes?.borderHedges;
+    return Array.isArray(raw) ? raw : [];
+  }, [selectedTerrain?.attributes?.borderHedges]);
+  const hasExteriorPlanContent =
+    borderHedges.length > 0 || isEditingBorderHedges || shadeTreesInCurrentTerrain.length > 0;
+  const planOuterPadPx = hasExteriorPlanContent ? 80 : 20;
 
   const getCatalogVarietyObjectsForSpecies = (species: string) => {
     const varieties = new Map<string, any>();
@@ -1098,8 +1193,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setToolMode('select');
     const parent = planScrollRef.current || containerRef.current?.parentElement;
     if (parent) {
-      const targetLeft = (tree.positionX * zoom) + 24 - (parent.clientWidth / 2);
-      const targetTop = (tree.positionY * zoom) + 20 - (parent.clientHeight / 2);
+      const targetLeft = (tree.positionX * zoom) + 24 + planOuterPadPx - (parent.clientWidth / 2);
+      const targetTop = (tree.positionY * zoom) + 20 + planOuterPadPx - (parent.clientHeight / 2);
       parent.scrollTo({
         left: Math.max(0, targetLeft),
         top: Math.max(0, targetTop),
@@ -1224,6 +1319,259 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       maxY: selectedTerrain?.attributes?.height || 1000
     };
   }, [selectedTerrain]);
+
+  const terrainEdges = useMemo(
+    () => getTerrainEdges(terrainGeometry),
+    [terrainGeometry]
+  );
+
+  const shadowScene = useMemo(
+    () =>
+      buildShadowScene({
+        terrain: terrainGeometry,
+        placedTrees,
+        shadeTrees: shadeTreesInCurrentTerrain,
+        structures: structuresInCurrentTerrain,
+        borderHedges,
+        encyclopedia,
+        config,
+      }),
+    [
+      terrainGeometry,
+      placedTrees,
+      shadeTreesInCurrentTerrain,
+      structuresInCurrentTerrain,
+      borderHedges,
+      encyclopedia,
+      config,
+    ]
+  );
+
+  const visualShadowShapes = useMemo(
+    () => (showShadowsLayer || isAdvisorOpen ? buildVisualShadowShapes(shadowScene, northAngle) : []),
+    [showShadowsLayer, isAdvisorOpen, shadowScene, northAngle]
+  );
+
+  const shadeRiskAssessments = useMemo(
+    () =>
+      assessOrchardShadeRisks({
+        placedTrees,
+        shadowScene,
+        northAngleDeg: northAngle,
+        encyclopedia,
+        config,
+      }),
+    [placedTrees, shadowScene, northAngle, encyclopedia, config]
+  );
+
+  const shadeRiskMap = useMemo(() => {
+    const map = new Map<string, TreeShadeRiskAssessment>();
+    for (const r of shadeRiskAssessments) {
+      map.set(r.treeId, r);
+    }
+    return map;
+  }, [shadeRiskAssessments]);
+
+  const simTreeImpact = useMemo<SimulatedTreeImpactResult | null>(() => {
+    if (!simTree) return null;
+    const baselineSunByTreeId = new Map<string, number>();
+    shadeRiskMap.forEach((risk, id) => {
+      baselineSunByTreeId.set(id, risk.sunExposurePct);
+    });
+    return simulateArbitraryTreeImpact({
+      sim: simTree,
+      placedTrees,
+      shadowScene,
+      northAngleDeg: northAngle,
+      baselineSunByTreeId,
+      encyclopedia,
+      config,
+    });
+  }, [simTree, shadeRiskMap, placedTrees, shadowScene, northAngle, encyclopedia, config]);
+
+  const shadeRiskCounts = useMemo(() => {
+    let critical = 0;
+    let high = 0;
+    let moderate = 0;
+    let low = 0;
+    for (const r of shadeRiskAssessments) {
+      if (r.riskLevel === 'critical') critical++;
+      else if (r.riskLevel === 'high') high++;
+      else if (r.riskLevel === 'moderate') moderate++;
+      else if (r.riskLevel === 'low') low++;
+    }
+    return {
+      critical,
+      high,
+      moderate,
+      low,
+      atLeastModerate: critical + high + moderate,
+      atLeastHigh: critical + high,
+      atLeastLow: critical + high + moderate + low,
+    };
+  }, [shadeRiskAssessments]);
+
+  const filteredShadeRiskTrees = useMemo(() => {
+    const minRank = shadeRiskLevelRank(shadeRiskMinLevel);
+    return shadeRiskAssessments.filter((r) => shadeRiskLevelRank(r.riskLevel) >= minRank);
+  }, [shadeRiskAssessments, shadeRiskMinLevel]);
+
+  const advisorResolvedHeightCm = useMemo(() => {
+    const manual = parsePositiveSpacingCm(advisorSpec.heightCmStr);
+    if (manual !== undefined) return manual;
+    return getTreeAutoHeightCm(advisorSpec.species, advisorSpec.rootstock, advisorSpec.spacingCm);
+  }, [advisorSpec.heightCmStr, advisorSpec.species, advisorSpec.rootstock, advisorSpec.spacingCm]);
+
+  const advisorAnalysis = useMemo(() => {
+    if (!isAdvisorOpen || !advisorSpec.species.trim()) return null;
+    return analyzePlantingLocations({
+      terrain: terrainGeometry,
+      northAngleDeg: northAngle,
+      candidate: {
+        species: advisorSpec.species,
+        variety: advisorSpec.variety || undefined,
+        rootstock: advisorSpec.rootstock || undefined,
+        spacingCm: Math.max(40, Number(advisorSpec.spacingCm) || 350),
+        heightCm: advisorResolvedHeightCm,
+        sunNeed: advisorSpec.sunNeed,
+      },
+      placedTrees,
+      shadeTrees: shadeTreesInCurrentTerrain,
+      blockingStructures: structuresInCurrentTerrain,
+      exclusionZones: exclusionZonesInCurrentTerrain,
+      borderHedges,
+      encyclopedia,
+      config,
+      weights: {
+        sunPriority: advisorSpec.sunPriority,
+        pollinationPriority: Math.max(0, 100 - advisorSpec.sunPriority),
+      },
+    });
+  }, [
+    isAdvisorOpen,
+    advisorSpec,
+    advisorResolvedHeightCm,
+    terrainGeometry,
+    northAngle,
+    placedTrees,
+    shadeTreesInCurrentTerrain,
+    structuresInCurrentTerrain,
+    exclusionZonesInCurrentTerrain,
+    borderHedges,
+    encyclopedia,
+    config,
+  ]);
+
+  const persistBorderHedges = async (nextHedges: BorderHedgeSegment[]) => {
+    if (!selectedTerrainId || !selectedTerrain) return;
+    await flushPendingTerrainAttrPatch();
+    const latestTerrain = terrainsRef.current.find((t: any) => t.id === selectedTerrainId) || selectedTerrain;
+    await fb.update('config', selectedTerrainId, {
+      attributes: {
+        ...(latestTerrain?.attributes || {}),
+        borderHedges: nextHedges,
+      },
+    });
+  };
+
+  const selectBorderEdgeForHedge = (edgeIdx: number) => {
+    const edge = terrainEdges[edgeIdx] || terrainEdges[0];
+    if (!edge) return;
+    setSelectedBorderEdgeIndex(edge.index);
+    setEditingHedgeSegmentId(null);
+    setHedgeDraft({
+      fullSide: true,
+      startM: '0',
+      endM: (edge.lengthCm / 100).toFixed(2),
+      heightCm: '250',
+      name: '',
+    });
+  };
+
+  const openAdvisorWithCandidate = (opts?: {
+    species?: string;
+    variety?: string;
+    rootstock?: string;
+    spacingCm?: number;
+    heightCmStr?: string;
+  }) => {
+    const fallbackSpecies = opts?.species?.trim() || advisorSpec.species.trim() || fruitTreeCatalog[0]?.name || 'Pommier';
+    const enc = encyclopedia?.find((e: any) => (e.name || '').toLowerCase().trim() === fallbackSpecies.toLowerCase());
+    const spCat = fruitTreeCatalog.find((s) => s.name.toLowerCase() === fallbackSpecies.toLowerCase());
+    const nextVariety = opts?.variety !== undefined ? opts.variety : '';
+    const varObjs = getCatalogVarietyObjectsForSpecies(fallbackSpecies);
+    const varObj = nextVariety
+      ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === nextVariety.toLowerCase())
+      : undefined;
+    const varPlantings = varObj ? getVarietyPlantings(varObj.attributes) : [];
+    const nextRootstock =
+      opts?.rootstock !== undefined
+        ? opts.rootstock
+        : varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock || varObj?.attributes?.rootstock || '';
+    const nextSpacing =
+      opts?.spacingCm ??
+      resolveVarietySpacingCm({
+        speciesSpacing: enc?.spacing ?? spCat?.spacing,
+        variety: varObj,
+        rootstock: nextRootstock,
+        config,
+      });
+
+    setAdvisorSpec((prev) => ({
+      ...prev,
+      species: enc?.name || spCat?.name || fallbackSpecies,
+      variety: varObj?.value || nextVariety,
+      rootstock: nextRootstock,
+      spacingCm: nextSpacing || 400,
+      heightCmStr: opts?.heightCmStr ?? '',
+      sunNeed: resolveSpeciesSunNeed(fallbackSpecies),
+    }));
+    setSelectedAdvisorRank(1);
+    setIsMeasuring(false);
+    setMeasureStart(null);
+    setIsAddingStructure(false);
+    setIsEditingBorderHedges(false);
+    setIsMovingTree(false);
+    setIsCopyingTree(false);
+    setIsAdvisorOpen(true);
+  };
+
+  const handlePlaceTreeAtAdvisorSpot = (xCm: number, yCm: number) => {
+    const spName = advisorSpec.species.trim();
+    if (!spName) return;
+    const spCatalog = fruitTreeCatalog.find((s) => s.name.toLowerCase() === spName.toLowerCase());
+    const enc = encyclopedia?.find((e: any) => (e.name || '').toLowerCase().trim() === spName.toLowerCase());
+    const varObjs = getCatalogVarietyObjectsForSpecies(spName);
+    const varObj = advisorSpec.variety
+      ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === advisorSpec.variety.toLowerCase().trim())
+      : undefined;
+    const manualHeight = parsePositiveSpacingCm(advisorSpec.heightCmStr);
+
+    setViewMode('plan');
+    setToolMode('add');
+    setIsAdvisorOpen(false);
+    setSelectedTreeId(null);
+    setIsEditingTree(false);
+    setPhotoPreview(null);
+    setNewTree({
+      species: enc?.name || spCatalog?.name || spName,
+      variety: varObj?.value || advisorSpec.variety || '',
+      encyclopediaId: enc?.id || spCatalog?.encyclopediaId || undefined,
+      varietyId: varObj?.id || undefined,
+      rootstock: advisorSpec.rootstock || '',
+      color: enc?.color || spCatalog?.color || '#10b981',
+      icon: enc?.icon || spCatalog?.icon || 'Trees',
+      spacing: Math.max(40, Number(advisorSpec.spacingCm) || 350),
+      ...(manualHeight ? { heightCm: manualHeight } : {}),
+      positionX: Math.round(xCm),
+      positionY: Math.round(yCm),
+    });
+    setIsAddingTree(true);
+    setPendingPlacementNotice(
+      `🌿 Emplacement recommandé sélectionné pour « ${spName}${advisorSpec.variety ? ` (${advisorSpec.variety})` : ''} ». Validez la fiche pour planter.`
+    );
+    centerOnPoint(xCm, yCm);
+  };
 
   const getCompassDirection = (xCm: number, yCm: number): { label: string; short: string; bearingDeg: number | null } => {
     const centerX = (terrainBounds.minX + terrainBounds.maxX) / 2;
@@ -1839,6 +2187,23 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
     if (surveyTarget.kind === 'newStructure') {
+      const customHeightCm =
+        newStructure.type === 'landmark' || newStructure.type === 'exclusion_zone'
+          ? undefined
+          : parsePositiveSpacingCm(newStructure.heightCm);
+      const isShadeTree = newStructure.type === 'shade_tree';
+      const isCircularExcl =
+        newStructure.type === 'exclusion_zone' &&
+        (structurePlacementMode === 'circle' || Boolean(newStructure.isCircular));
+      const shadowOpts =
+        newStructure.type === 'greenhouse' || typeof newStructure.isTranslucent === 'boolean'
+          ? {
+              isTranslucent:
+                typeof newStructure.isTranslucent === 'boolean' ? newStructure.isTranslucent : true,
+              isTunnelArch:
+                typeof newStructure.isTunnelArch === 'boolean' ? newStructure.isTunnelArch : true,
+            }
+          : {};
       await fb.add('structures', {
         id: uuidv4(),
         terrainId: selectedTerrainId,
@@ -1846,14 +2211,26 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           newStructure.name ||
           (newStructure.type === 'landmark'
             ? 'Repère'
-            : newStructure.type === 'fence'
-              ? 'Clôture'
-              : 'Élément fixe'),
+            : newStructure.type === 'greenhouse'
+              ? 'Serre tunnel'
+              : newStructure.type === 'fence'
+                ? 'Clôture'
+                : newStructure.type === 'shade_tree'
+                  ? "Arbre d'ombrage"
+                  : newStructure.type === 'exclusion_zone'
+                    ? "Zone d'exclusion"
+                    : 'Élément fixe'),
         type: newStructure.type,
         positions: [{ x, y }],
         width: newStructure.width,
-        height: newStructure.height,
-        rotation: newStructure.type === 'landmark' ? 0 : (Number(newStructure.rotation) || 0),
+        height: isShadeTree || isCircularExcl ? newStructure.width : newStructure.height,
+        ...(customHeightCm ? { heightCm: customHeightCm } : {}),
+        ...(isCircularExcl ? { isCircular: true } : {}),
+        ...shadowOpts,
+        rotation:
+          newStructure.type === 'landmark' || isShadeTree || isCircularExcl
+            ? 0
+            : (Number(newStructure.rotation) || 0),
         color: newStructure.color,
         icon: newStructure.icon,
       } as any);
@@ -1915,9 +2292,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       }
     }
 
-    // Structures (non-background before background, matching visual z-order top-to-bottom)
+    // Structures, shade trees & exclusion zones (matching visual layers top-to-bottom)
     const orderedStructures = [
+      ...(showShadeTreesLayer ? [...shadeTreesInCurrentTerrain].reverse() : []),
       ...structuresInCurrentTerrain.filter((s) => !s.isBackground).reverse(),
+      ...(showExclusionZonesLayer ? [...exclusionZonesInCurrentTerrain].reverse() : []),
       ...structuresInCurrentTerrain.filter((s) => s.isBackground).reverse(),
     ];
     for (const s of orderedStructures) {
@@ -1926,9 +2305,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         const px = Number(p.x) || 0;
         const py = Number(p.y) || 0;
         const isLandmark = s.type === 'landmark';
+        const isShade = s.type === 'shade_tree';
+        const isCircle = isShade || Boolean(s.isCircular);
         const w = Number(s.width) || (isLandmark ? 40 : 200);
         const h = Number(s.height) || (isLandmark ? 40 : 200);
-        const rad = isLandmark ? 0 : (-(Number(s.rotation) || 0) * Math.PI) / 180;
+        const rad = isLandmark || isCircle ? 0 : (-(Number(s.rotation) || 0) * Math.PI) / 180;
         const dx = cmX - px;
         const dy = cmY - py;
         const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
@@ -1936,16 +2317,22 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         const shapePts = Array.isArray(s.shapePoints) && s.shapePoints.length >= 3 ? s.shapePoints : null;
         const hw = Math.max(14 / Math.max(0.1, zoom), w / 2);
         const hh = Math.max(14 / Math.max(0.1, zoom), h / 2);
-        const isHit = shapePts
-          ? isPointInLocalPolygon(lx, ly, shapePts, 10 / Math.max(0.1, zoom))
-          : Math.abs(lx) <= hw && Math.abs(ly) <= hh;
+        const isHit =
+          isCircle && !shapePts
+            ? Math.hypot(dx, dy) <= Math.max(14 / Math.max(0.1, zoom), w / 2)
+            : shapePts
+              ? isPointInLocalPolygon(lx, ly, shapePts, 10 / Math.max(0.1, zoom))
+              : Math.abs(lx) <= hw && Math.abs(ly) <= hh;
         if (isHit) {
           const visualMeta = getStructureVisualMeta(s, !isLandmark && h * zoom < 22);
           hits.push({
             kind: 'structure',
             id: s.id,
             title: s.name || visualMeta.typeLabel,
-            subtitle: `${visualMeta.typeLabel}${s.isBackground ? ' (fond)' : ''} · ${Math.round(w)}×${Math.round(h)} cm`,
+            subtitle:
+              isCircle && !shapePts
+                ? `${visualMeta.typeLabel} · Ø ${formatMetersLabel(w)}${isShade ? ` · H ${formatMetersLabel(resolveStructureHeightCm(s))}` : ''}`
+                : `${visualMeta.typeLabel}${s.isBackground ? ' (fond)' : ''} · ${Math.round(w)}×${Math.round(h)} cm`,
             color: s.color || '#78716c',
             isBackground: Boolean(s.isBackground),
             distToCenter: Math.hypot(dx, dy),
@@ -2025,20 +2412,39 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           shapePoints,
         });
       } else {
+        const customHeightCm =
+          newStructure.type === 'exclusion_zone'
+            ? undefined
+            : parsePositiveSpacingCm(newStructure.heightCm);
+        const shadowOpts =
+          newStructure.type === 'greenhouse' || typeof newStructure.isTranslucent === 'boolean'
+            ? {
+                isTranslucent:
+                  typeof newStructure.isTranslucent === 'boolean' ? newStructure.isTranslucent : true,
+                isTunnelArch:
+                  typeof newStructure.isTunnelArch === 'boolean' ? newStructure.isTunnelArch : true,
+              }
+            : {};
         const payload = {
           id: uuidv4(),
           terrainId: selectedTerrainId,
           name:
             newStructure.name ||
-            (newStructure.type === 'water'
-              ? "Point d'eau"
-              : newStructure.type === 'path'
-                ? 'Terrasse / Allée'
-                : 'Maison / Bâtiment'),
+            (newStructure.type === 'greenhouse'
+              ? 'Serre tunnel'
+              : newStructure.type === 'water'
+                ? "Point d'eau"
+                : newStructure.type === 'path'
+                  ? 'Terrasse / Allée'
+                  : newStructure.type === 'exclusion_zone'
+                    ? "Zone d'exclusion"
+                    : 'Maison / Bâtiment'),
           type: newStructure.type,
           positions: [center],
           width,
           height,
+          ...(customHeightCm ? { heightCm: customHeightCm } : {}),
+          ...shadowOpts,
           rotation: 0,
           shapePoints,
           color: newStructure.color,
@@ -2256,16 +2662,37 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           return;
         }
 
+        const customHeightCm =
+          newStructure.type === 'exclusion_zone'
+            ? undefined
+            : parsePositiveSpacingCm(newStructure.heightCm);
+        const shadowOpts =
+          newStructure.type === 'greenhouse' || typeof newStructure.isTranslucent === 'boolean'
+            ? {
+                isTranslucent:
+                  typeof newStructure.isTranslucent === 'boolean' ? newStructure.isTranslucent : true,
+                isTunnelArch:
+                  typeof newStructure.isTunnelArch === 'boolean' ? newStructure.isTunnelArch : true,
+              }
+            : {};
         const payload = {
           id: uuidv4(),
           terrainId: selectedTerrainId,
           name:
             newStructure.name ||
-            (newStructure.type === 'fence' ? 'Clôture' : 'Élément fixe'),
+            (newStructure.type === 'greenhouse'
+              ? 'Serre tunnel'
+              : newStructure.type === 'fence'
+                ? 'Clôture'
+                : newStructure.type === 'exclusion_zone'
+                  ? "Zone d'exclusion"
+                  : 'Élément fixe'),
           type: newStructure.type,
           positions: [{ x: cx, y: cy }],
           width: len,
           height: Math.max(5, Number(newStructure.height) || 15),
+          ...(customHeightCm ? { heightCm: customHeightCm } : {}),
+          ...shadowOpts,
           rotation: angleDeg,
           color: newStructure.color,
           icon: newStructure.icon,
@@ -2306,14 +2733,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (isAddingStructure) {
       isSavingStructureRef.current = true;
       try {
-        const w = Math.max(20, Number(newStructure.width) || 200);
-        const h = Math.max(5, Number(newStructure.height) || 200);
+        const isShadeTree = newStructure.type === 'shade_tree';
+        const isCircularExcl =
+          newStructure.type === 'exclusion_zone' &&
+          (structurePlacementMode === 'circle' || Boolean(newStructure.isCircular));
+        const w = Math.max(20, Number(newStructure.width) || (isShadeTree || isCircularExcl ? 500 : 200));
+        const h = isShadeTree || isCircularExcl ? w : Math.max(5, Number(newStructure.height) || 200);
+        const customHeightCm =
+          newStructure.type === 'landmark' || newStructure.type === 'exclusion_zone'
+            ? undefined
+            : parsePositiveSpacingCm(newStructure.heightCm);
         const presetShapePoints =
-          newStructure.type !== 'landmark' && structurePlacementMode === 'uShape'
+          newStructure.type !== 'landmark' && !isShadeTree && !isCircularExcl && structurePlacementMode === 'uShape'
             ? buildUShapePoints(w, h, uShapeArmCm)
-            : newStructure.type !== 'landmark' && structurePlacementMode === 'lShape'
+            : newStructure.type !== 'landmark' && !isShadeTree && !isCircularExcl && structurePlacementMode === 'lShape'
               ? buildLShapePoints(w, h, uShapeArmCm)
               : undefined;
+        const shadowOpts =
+          newStructure.type === 'greenhouse' || typeof newStructure.isTranslucent === 'boolean'
+            ? {
+                isTranslucent:
+                  typeof newStructure.isTranslucent === 'boolean' ? newStructure.isTranslucent : true,
+                isTunnelArch:
+                  typeof newStructure.isTunnelArch === 'boolean' ? newStructure.isTunnelArch : true,
+              }
+            : {};
         const payload = {
           id: uuidv4(),
           terrainId: selectedTerrainId,
@@ -2321,14 +2765,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             newStructure.name ||
             (newStructure.type === 'landmark'
               ? 'Repère'
-              : newStructure.type === 'fence'
-                ? 'Clôture'
-                : 'Élément fixe'),
+              : newStructure.type === 'greenhouse'
+                ? 'Serre tunnel'
+                : newStructure.type === 'fence'
+                  ? 'Clôture'
+                  : isShadeTree
+                    ? "Arbre d'ombrage"
+                    : newStructure.type === 'exclusion_zone'
+                      ? isCircularExcl
+                        ? 'Emplacement réservé (arbre)'
+                        : "Zone d'exclusion"
+                      : 'Élément fixe'),
           type: newStructure.type,
           positions: [{ x: cmX, y: cmY }],
           width: w,
           height: h,
-          rotation: newStructure.type === 'landmark' ? 0 : (Number(newStructure.rotation) || 0),
+          ...(customHeightCm ? { heightCm: customHeightCm } : {}),
+          ...(isCircularExcl ? { isCircular: true } : {}),
+          ...shadowOpts,
+          rotation:
+            newStructure.type === 'landmark' || isShadeTree || isCircularExcl
+              ? 0
+              : (Number(newStructure.rotation) || 0),
           ...(presetShapePoints ? { shapePoints: presetShapePoints } : {}),
           color: newStructure.color,
           icon: newStructure.icon,
@@ -2341,6 +2799,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       } finally {
         isSavingStructureRef.current = false;
       }
+      return;
+    }
+
+    if (simTree && !isAddingTree && !isMovingTree && !isCopyingTree) {
+      setSimTree((prev) => (prev ? { ...prev, x: cmX, y: cmY } : prev));
       return;
     }
 
@@ -2479,8 +2942,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const centerOnPoint = (xCm: number, yCm: number) => {
     const scrollEl = planScrollRef.current;
     if (!scrollEl) return;
-    const targetLeft = Math.max(0, xCm * zoom + 24 - scrollEl.clientWidth / 2);
-    const targetTop = Math.max(0, yCm * zoom + 20 - scrollEl.clientHeight / 2);
+    const targetLeft = Math.max(0, xCm * zoom + 24 + planOuterPadPx - scrollEl.clientWidth / 2);
+    const targetTop = Math.max(0, yCm * zoom + 20 + planOuterPadPx - scrollEl.clientHeight / 2);
     scrollEl.scrollTo({
       left: targetLeft,
       top: targetTop,
@@ -2559,6 +3022,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         } else if (isBgCalibrating && (isBgDragMode || isBgWarpMode)) {
           setIsBgDragMode(false);
           setIsBgWarpMode(false);
+        } else if (isEditingBorderHedges) {
+          setIsEditingBorderHedges(false);
+        } else if (isAdvisorOpen) {
+          setIsAdvisorOpen(false);
         } else if (isPlanFullscreen) {
           setIsPlanFullscreen(false);
         }
@@ -2595,6 +3062,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     isBgCalibrating,
     isBgDragMode,
     isBgWarpMode,
+    isEditingBorderHedges,
+    isAdvisorOpen,
   ]);
 
   useEffect(() => {
@@ -2747,6 +3216,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setActiveSnapTarget(null);
     setActiveAlignGuides([]);
     setMousePos(null);
+    setIsEditingBorderHedges(false);
+    setIsAdvisorOpen(false);
+    setSimTree(null);
+    setIsDraggingSimTree(false);
+    simTreeDragOffsetRef.current = null;
   };
 
   const activeActionModeLabel = isMeasuring
@@ -2758,16 +3232,26 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         : toolMode === 'add' || isAddingTree
           ? 'Ajout arbre'
           : isAddingStructure || Boolean(redrawingStructureId) || Boolean(redrawingPolygonStructureId)
-            ? 'Tracé élément fixe'
-            : isMovingTree
-              ? 'Déplacement arbre'
-              : isCopyingTree
-                ? 'Copie arbre'
-                : isBgCalibrating && (isBgDragMode || isBgWarpMode)
-                  ? 'Calage fond'
-                  : editingArrowCote
-                    ? 'Édition cote'
-                    : null;
+            ? newStructure.type === 'shade_tree'
+              ? "Ajout arbre d'ombrage"
+              : newStructure.type === 'exclusion_zone'
+                ? "Zone d'exclusion"
+                : 'Tracé élément fixe'
+            : isEditingBorderHedges
+              ? 'Haies extérieures'
+              : isAdvisorOpen
+                ? 'Assistant plantation'
+                : simTree
+                  ? 'Simulation ombrage'
+                  : isMovingTree
+                    ? 'Déplacement arbre'
+                    : isCopyingTree
+                      ? 'Copie arbre'
+                      : isBgCalibrating && (isBgDragMode || isBgWarpMode)
+                        ? 'Calage fond'
+                        : editingArrowCote
+                          ? 'Édition cote'
+                          : null;
 
   const hasActiveActionMode = Boolean(activeActionModeLabel);
 
@@ -2797,7 +3281,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     borderColor: string;
     borderStyle: 'solid' | 'dashed';
     borderRadius: string;
-    kind: 'water' | 'hedge' | 'wood' | 'path' | 'wall' | 'fence' | 'building' | 'landmark';
+    kind: 'water' | 'hedge' | 'wood' | 'path' | 'wall' | 'fence' | 'building' | 'greenhouse' | 'landmark';
     typeLabel: string;
   } => {
     const label = `${structure?.name || ''} ${structure?.type || ''}`.toLowerCase();
@@ -2814,6 +3298,68 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         borderRadius: '8px',
         kind: 'landmark',
         typeLabel: 'Repère visuel',
+      };
+    }
+
+    if (structure?.type === 'shade_tree') {
+      const shadeColor = isDefaultNeutral ? '#3f6212' : rawColor;
+      return {
+        kind: 'hedge',
+        typeLabel: "Arbre d'ombrage",
+        borderColor: shadeColor,
+        borderStyle: 'dashed',
+        borderRadius: '9999px',
+        style: {
+          background: `radial-gradient(circle at 34% 30%, rgba(255,255,255,0.28) 0%, ${shadeColor}42 35%, ${shadeColor}22 85%, ${shadeColor}12 100%)`,
+        },
+      };
+    }
+
+    if (structure?.type === 'exclusion_zone') {
+      const exColor = isDefaultNeutral ? '#dc2626' : rawColor;
+      const isCircular = Boolean(structure?.isCircular);
+      return {
+        kind: 'fence',
+        typeLabel: isCircular ? "Zone d'exclusion (circulaire)" : "Zone d'exclusion",
+        borderColor: exColor,
+        borderStyle: 'dashed',
+        borderRadius: isCircular ? '9999px' : '10px',
+        style: {
+          backgroundColor: `${exColor}18`,
+          backgroundImage: `repeating-linear-gradient(-45deg, ${exColor}24 0px, ${exColor}24 6px, transparent 6px, transparent 14px)`,
+        },
+      };
+    }
+
+    // Serre / Tunnel translucide (plastique ou verre)
+    const shadowProfile = resolveStructureShadowProfile(structure);
+    if (
+      structure?.type === 'greenhouse' ||
+      (shadowProfile.isTranslucent &&
+        structure?.type !== 'water' &&
+        structure?.type !== 'path' &&
+        structure?.type !== 'hedge' &&
+        !structure?.isBackground)
+    ) {
+      const ghBorder = isDefaultNeutral ? '#0284c7' : rawColor;
+      const isHorizontalTunnel = (Number(structure?.width) || 200) >= (Number(structure?.height) || 200);
+      const ridgeGrad = isHorizontalTunnel
+        ? 'linear-gradient(180deg, rgba(186,230,253,0.42) 0%, rgba(255,255,255,0.68) 48%, rgba(255,255,255,0.68) 52%, rgba(186,230,253,0.42) 100%)'
+        : 'linear-gradient(90deg, rgba(186,230,253,0.42) 0%, rgba(255,255,255,0.68) 48%, rgba(255,255,255,0.68) 52%, rgba(186,230,253,0.42) 100%)';
+      const hoopGrad = isHorizontalTunnel
+        ? 'repeating-linear-gradient(90deg, transparent 0px, transparent 16px, rgba(2,132,199,0.28) 16px, rgba(2,132,199,0.28) 18px)'
+        : 'repeating-linear-gradient(0deg, transparent 0px, transparent 16px, rgba(2,132,199,0.28) 16px, rgba(2,132,199,0.28) 18px)';
+      return {
+        kind: 'greenhouse',
+        typeLabel: shadowProfile.isTunnelArch ? 'Serre tunnel (translucide)' : 'Serre (translucide)',
+        borderColor: ghBorder,
+        borderStyle: 'solid',
+        borderRadius: shadowProfile.isTunnelArch ? (isThin ? '8px' : '16px') : (isThin ? '4px' : '8px'),
+        style: {
+          backgroundColor: isDefaultNeutral ? 'rgba(224, 242, 254, 0.44)' : `${rawColor}2e`,
+          backgroundImage: `${hoopGrad}, ${ridgeGrad}`,
+          boxShadow: 'inset 0 1px 6px rgba(255, 255, 255, 0.72), 0 2px 6px rgba(2, 132, 199, 0.14)',
+        },
       };
     }
 
@@ -2962,8 +3508,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const containerRect = container.getBoundingClientRect();
     const { widthCm: terrainWidth, heightCm: terrainHeight } = getTerrainDimensionsCm();
     
-    const availableWidth = Math.max(200, containerRect.width - 72);
-    const availableHeight = Math.max(200, containerRect.height - 64);
+    const availableWidth = Math.max(200, containerRect.width - 72 - planOuterPadPx * 2);
+    const availableHeight = Math.max(200, containerRect.height - 64 - planOuterPadPx * 2);
     
     const zoomX = availableWidth / terrainWidth;
     const zoomY = availableHeight / terrainHeight;
@@ -3032,13 +3578,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     }
     if (draggingStructureId) {
       const structure = structures?.find(s => s.id === draggingStructureId);
+      const isCircle = structure?.type === 'shade_tree' || Boolean(structure?.isCircular);
       const { halfW, halfH } =
         structure?.type === 'landmark'
           ? { halfW: 0, halfH: 0 }
           : getRotatedHalfExtents(
               Number(structure?.width) || 200,
-              Number(structure?.height) || 200,
-              Number(structure?.rotation) || 0
+              isCircle ? Number(structure?.width) || 200 : Number(structure?.height) || 200,
+              isCircle ? 0 : Number(structure?.rotation) || 0
             );
       return {
         kind: 'structure' as const,
@@ -3048,13 +3595,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       };
     }
     if (isAddingStructure) {
+      const isCircle =
+        newStructure.type === 'shade_tree' ||
+        (newStructure.type === 'exclusion_zone' &&
+          (structurePlacementMode === 'circle' || Boolean(newStructure.isCircular)));
       const { halfW, halfH } =
         newStructure.type === 'landmark'
           ? { halfW: 0, halfH: 0 }
           : getRotatedHalfExtents(
               Number(newStructure.width) || 200,
-              Number(newStructure.height) || 200,
-              Number(newStructure.rotation) || 0
+              isCircle ? Number(newStructure.width) || 200 : Number(newStructure.height) || 200,
+              isCircle ? 0 : Number(newStructure.rotation) || 0
             );
       return {
         kind: 'structure' as const,
@@ -3082,7 +3633,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const mouseY = e.clientY - rect.top;
 
     // Auto-scroll logic
-    if (draggingTreeId || draggingStructureId || isAddingStructure || redrawingStructureId || redrawingPolygonStructureId || isAddingTree || isMovingTree || isCopyingTree) {
+    if (draggingTreeId || draggingStructureId || isDraggingSimTree || isAddingStructure || redrawingStructureId || redrawingPolygonStructureId || isAddingTree || isMovingTree || isCopyingTree) {
       const scrollThreshold = 50;
       const scrollSpeed = 10;
       const parent = planScrollRef.current || containerRef.current.parentElement;
@@ -3094,7 +3645,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         if (e.clientY > parentRect.bottom - scrollThreshold) parent.scrollTop += scrollSpeed;
       }
     }
-    
+
+    if (isDraggingSimTree && simTree && simTreeDragOffsetRef.current) {
+      const rawCmX = (mouseX - simTreeDragOffsetRef.current.x) / zoom;
+      const rawCmY = (mouseY - simTreeDragOffsetRef.current.y) / zoom;
+      const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
+      const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+      setSimTree((prev) => (prev ? { ...prev, x: cmX, y: cmY } : prev));
+      setIsActuallyDragging(true);
+      return;
+    }
+
     if (draggingTreeId && dragStartMousePos) {
       const dist = Math.sqrt(Math.pow(mouseX - dragStartMousePos.x, 2) + Math.pow(mouseY - dragStartMousePos.y, 2));
       if (!isActuallyDragging && dist > 5) {
@@ -3286,6 +3847,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleMouseUp = async (e: React.MouseEvent) => {
     wasDraggingRef.current = isActuallyDragging;
+    if (isDraggingSimTree) {
+      setIsDraggingSimTree(false);
+      simTreeDragOffsetRef.current = null;
+      setIsActuallyDragging(false);
+      window.setTimeout(() => {
+        wasDraggingRef.current = false;
+      }, 40);
+      return;
+    }
     if (draggingTreeId && containerRef.current) {
       if (isActuallyDragging) {
         const rect = containerRef.current.getBoundingClientRect();
@@ -3363,6 +3933,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setActiveAlignGuides([]);
     setDraggingStructureId(null);
     setDraggingTreeId(null);
+    setIsDraggingSimTree(false);
+    simTreeDragOffsetRef.current = null;
     setIsActuallyDragging(false);
     setDragStartMousePos(null);
   };
@@ -3441,7 +4013,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       if (activeSnapTarget) {
         commitMeasurePoint({ x: activeSnapTarget.x, y: activeSnapTarget.y, label: activeSnapTarget.label });
       } else {
-        const structure = structuresInCurrentTerrain.find(s => s.id === structureId);
+        const structure = allStructuresInCurrentTerrain.find(s => s.id === structureId);
         const p = structure?.positions?.[0];
         if (p) {
           commitMeasurePoint({ x: p.x, y: p.y, label: structure.name });
@@ -3518,6 +4090,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           config,
         });
       const cleanRootstock = (newTree.rootstock || '').trim();
+      const customHeightCm = parsePositiveSpacingCm(newTree.heightCm);
 
       const newId = uuidv4();
       const tree: Tree = {
@@ -3533,6 +4106,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         positionX: newTree.positionX,
         positionY: newTree.positionY,
         spacing: resolvedSpacing,
+        ...(customHeightCm ? { heightCm: customHeightCm } : {}),
         ...(cleanRootstock ? { rootstock: cleanRootstock } : {}),
         isDeleted: false,
         notes: []
@@ -3580,6 +4154,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       config,
     });
     const nextSpacing = parsePositiveSpacingCm(editTreeData.spacing) ?? resolvedCatalogBeforeEdit;
+    const customHeightCm = parsePositiveSpacingCm(editTreeData.heightCm);
 
     await fb.update("trees", id, {
       species: canonicalSpecies,
@@ -3590,6 +4165,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       comments: editTreeData.comments,
       photo: editTreeData.photo,
       spacing: nextSpacing,
+      heightCm: customHeightCm ?? undefined,
       rootstock: cleanRootstock,
       isLocked: editTreeData.isLocked,
       ...(typeof editTreeData.positionX === 'number' && Number.isFinite(editTreeData.positionX)
@@ -3700,6 +4276,86 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     () => (trees || []).find((t: any) => t.id === selectedTreeId),
     [trees, selectedTreeId]
   );
+
+  const selectedTreeShadowFocusAnalysis = useMemo(() => {
+    if (
+      !selectedTreeDetails ||
+      selectedTreeDetails.positionX === undefined ||
+      selectedTreeDetails.positionY === undefined
+    ) {
+      return null;
+    }
+    return analyzeSelectedTreeShadowFocus({
+      targetTree: selectedTreeDetails,
+      placedTrees,
+      shadowScene,
+      northAngleDeg: northAngle,
+      encyclopedia,
+      config,
+    });
+  }, [selectedTreeDetails, placedTrees, shadowScene, northAngle, encyclopedia, config]);
+
+  const isTreeShadowFocusActive = Boolean(
+    selectedTreeDetails &&
+      selectedTreeDetails.positionX !== undefined &&
+      selectedTreeShadowFocusAnalysis &&
+      selectedTreeShadowFocus !== 'none'
+  );
+
+  const activeVisualShadowShapes = useMemo(() => {
+    if (simTree && simTreeImpact) {
+      return showShadowsLayer
+        ? [...visualShadowShapes, ...simTreeImpact.castShapes]
+        : simTreeImpact.castShapes;
+    }
+    if (isTreeShadowFocusActive && selectedTreeShadowFocusAnalysis) {
+      if (selectedTreeShadowFocus === 'cast') return selectedTreeShadowFocusAnalysis.castShapes;
+      if (selectedTreeShadowFocus === 'received') return selectedTreeShadowFocusAnalysis.receivedShapes;
+      return [
+        ...selectedTreeShadowFocusAnalysis.receivedShapes,
+        ...selectedTreeShadowFocusAnalysis.castShapes,
+      ];
+    }
+    return visualShadowShapes;
+  }, [simTree, simTreeImpact, showShadowsLayer, isTreeShadowFocusActive, selectedTreeShadowFocusAnalysis, selectedTreeShadowFocus, visualShadowShapes]);
+
+  const castImpactByTreeId = useMemo(() => {
+    const map = new Map<string, CastShadowImpact>();
+    if (
+      isTreeShadowFocusActive &&
+      selectedTreeShadowFocusAnalysis &&
+      (selectedTreeShadowFocus === 'cast' || selectedTreeShadowFocus === 'both')
+    ) {
+      for (const imp of selectedTreeShadowFocusAnalysis.affectedTreesByCast) {
+        map.set(imp.treeId, imp);
+      }
+    }
+    return map;
+  }, [isTreeShadowFocusActive, selectedTreeShadowFocusAnalysis, selectedTreeShadowFocus]);
+
+  const receivedSourceMap = useMemo(() => {
+    const map = new Map<string, TreeShadeSource>();
+    if (
+      isTreeShadowFocusActive &&
+      selectedTreeShadowFocusAnalysis &&
+      (selectedTreeShadowFocus === 'received' || selectedTreeShadowFocus === 'both')
+    ) {
+      for (const src of selectedTreeShadowFocusAnalysis.receivedSources) {
+        map.set(src.id, src);
+      }
+    }
+    return map;
+  }, [isTreeShadowFocusActive, selectedTreeShadowFocusAnalysis, selectedTreeShadowFocus]);
+
+  const simImpactByTreeId = useMemo(() => {
+    const map = new Map<string, SimulatedTreeImpactResult['affectedTrees'][number]>();
+    if (simTree && simTreeImpact) {
+      for (const imp of simTreeImpact.affectedTrees) {
+        map.set(imp.treeId, imp);
+      }
+    }
+    return map;
+  }, [simTree, simTreeImpact]);
 
   const unlinkedTreesInTerrain = useMemo(
     () => placedTrees.filter((t: any) => getTreeCatalogLinkInfo(t).status !== 'catalog'),
@@ -4621,6 +5277,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       const next = !isAddingStructure;
                       if (next && toolMode === 'pan') setToolMode('select');
                       setIsAddingStructure(next);
+                      if (next) {
+                        setIsAdvisorOpen(false);
+                        setIsEditingBorderHedges(false);
+                        setSimTree(null);
+                      }
                       setRedrawingStructureId(null);
                       setRedrawingPolygonStructureId(null);
                       setStructureLineStart(null);
@@ -4634,10 +5295,99 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         ? 'bg-emerald-600 border-emerald-600 text-white' 
                         : 'bg-stone-50 border-stone-200 text-stone-700 hover:bg-stone-100'
                     }`}
-                    title={isAddingStructure ? "Annuler l'ajout d'un élément fixe" : "Ajouter un élément fixe (bâtiment, forme en U/L, allée, clôture...)"}
+                    title={isAddingStructure ? "Annuler l'ajout d'un élément fixe" : "Ajouter un élément fixe (bâtiment, arbre d'ombrage, zone d'exclusion...)"}
                   >
                     <Home className="w-3.5 h-3.5" />
                     <span>{isAddingStructure ? 'Annuler' : 'Élément fixe'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isAdvisorOpen) {
+                        setIsAdvisorOpen(false);
+                      } else {
+                        if (toolMode === 'pan') setToolMode('select');
+                        setSimTree(null);
+                        openAdvisorWithCandidate();
+                      }
+                    }}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                      isAdvisorOpen
+                        ? 'bg-amber-500 border-amber-500 text-white shadow-xs'
+                        : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                    }`}
+                    title="Assistant de plantation : trouver les meilleurs emplacements selon le soleil, les ombres, la pollinisation et les zones d'exclusion"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Où planter ?</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (simTree) {
+                        setSimTree(null);
+                        setIsDraggingSimTree(false);
+                        simTreeDragOffsetRef.current = null;
+                      } else {
+                        if (toolMode === 'pan') setToolMode('select');
+                        setIsAddingStructure(false);
+                        setIsAdvisorOpen(false);
+                        setIsEditingBorderHedges(false);
+                        setIsMeasuring(false);
+                        setMeasureStart(null);
+                        setIsAddingTree(false);
+                        setIsMovingTree(false);
+                        setIsCopyingTree(false);
+                        setSelectedTreeShadowFocus('none');
+                        setSimTree({
+                          name: 'Arbre simulé',
+                          x: Math.round((terrainBounds.minX + terrainBounds.maxX) / 2),
+                          y: Math.round((terrainBounds.minY + terrainBounds.maxY) / 2),
+                          spacingCm: 500,
+                          heightCm: 600,
+                        });
+                      }
+                    }}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                      simTree
+                        ? 'bg-violet-600 border-violet-600 text-white shadow-xs'
+                        : 'bg-violet-50 border-violet-200 text-violet-800 hover:bg-violet-100'
+                    }`}
+                    title="Simuler librement un arbre hors catalogue (hauteur et envergure au choix) et déplacer son cercle sur le plan pour voir son ombre portée"
+                  >
+                    <TreePine className="w-3.5 h-3.5" />
+                    <span>Simuler arbre</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !isEditingBorderHedges;
+                      setIsEditingBorderHedges(next);
+                      if (next) {
+                        if (toolMode === 'pan') setToolMode('select');
+                        setShowBorderHedgesLayer(true);
+                        setIsAddingStructure(false);
+                        setIsAdvisorOpen(false);
+                        setSimTree(null);
+                        setIsMeasuring(false);
+                        setMeasureStart(null);
+                        selectBorderEdgeForHedge(selectedBorderEdgeIndex);
+                      }
+                    }}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all h-[32px] cursor-pointer whitespace-nowrap ${
+                      isEditingBorderHedges
+                        ? 'bg-emerald-700 border-emerald-700 text-white shadow-xs'
+                        : borderHedges.length > 0
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                          : 'bg-stone-50 border-stone-200 text-stone-700 hover:bg-stone-100'
+                    }`}
+                    title="Définir les haies extérieures en bordure du terrain (hors cotes intérieures)"
+                  >
+                    <Shrub className="w-3.5 h-3.5" />
+                    <span>Haies ext.{borderHedges.length > 0 ? ` (${borderHedges.length})` : ''}</span>
                   </button>
                 </div>
 
@@ -4996,7 +5746,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     title="Afficher la liste complète des éléments et arbres du plan — Astuce : Alt + clic (ou clic droit) directement sur une superposition du plan"
                   >
                     <Layers className="w-3.5 h-3.5" />
-                    <span>Éléments ({placedTrees.length + structuresInCurrentTerrain.length})</span>
+                    <span>Éléments ({placedTrees.length + allStructuresInCurrentTerrain.length})</span>
                   </button>
                   <span
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-xl bg-stone-50 border border-stone-200/80 text-[11px] text-stone-600 h-[32px] whitespace-nowrap"
@@ -5008,6 +5758,91 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex items-center rounded-xl border border-stone-200 bg-white h-[32px] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowShadowsLayer((v) => !v)}
+                      className={`flex items-center gap-1 px-2 h-full text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        showShadowsLayer
+                          ? 'bg-amber-50 text-amber-800'
+                          : 'text-stone-600 hover:bg-stone-50'
+                      }`}
+                      title="Afficher ou masquer la projection des ombres portées (selon l'orientation Nord et les hauteurs)"
+                    >
+                      <Sun className="w-3.5 h-3.5" />
+                      <span className="hidden lg:inline">Ombres</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowShadeRiskFilter((v) => !v)}
+                      className={`flex items-center gap-1 px-2 h-full border-l border-stone-200 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        showShadeRiskFilter
+                          ? 'bg-orange-600 text-white'
+                          : shadeRiskCounts.atLeastHigh > 0
+                            ? 'text-orange-700 hover:bg-orange-50'
+                            : shadeRiskCounts.atLeastModerate > 0
+                              ? 'text-amber-700 hover:bg-amber-50'
+                              : 'text-stone-600 hover:bg-stone-50'
+                      }`}
+                      title="Analyser et filtrer les fruitiers exposés à un risque d'ombre excessif"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      <span className="hidden lg:inline">Alerte ombre</span>
+                      {shadeRiskCounts.atLeastModerate > 0 && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold leading-tight ${
+                            showShadeRiskFilter
+                              ? 'bg-white/25 text-white'
+                              : shadeRiskCounts.atLeastHigh > 0
+                                ? 'bg-red-100 text-red-700'
+                                : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {shadeRiskCounts.atLeastModerate}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowShadeTreesLayer((v) => !v)}
+                      className={`flex items-center gap-1 px-2 h-full border-l border-stone-200 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        showShadeTreesLayer
+                          ? 'bg-lime-50 text-lime-800'
+                          : 'text-stone-400 hover:bg-stone-50 hover:text-stone-600'
+                      }`}
+                      title="Afficher ou masquer le calque des arbres d'ombrage non fruitiers"
+                    >
+                      <TreePine className="w-3.5 h-3.5" />
+                      <span className="hidden lg:inline">Ombrage{shadeTreesInCurrentTerrain.length > 0 ? ` (${shadeTreesInCurrentTerrain.length})` : ''}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowExclusionZonesLayer((v) => !v)}
+                      className={`flex items-center gap-1 px-2 h-full border-l border-stone-200 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        showExclusionZonesLayer
+                          ? 'bg-red-50 text-red-700'
+                          : 'text-stone-400 hover:bg-stone-50 hover:text-stone-600'
+                      }`}
+                      title="Afficher ou masquer les zones d'exclusion (plantation interdite)"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span className="hidden lg:inline">Exclusions{exclusionZonesInCurrentTerrain.length > 0 ? ` (${exclusionZonesInCurrentTerrain.length})` : ''}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowBorderHedgesLayer((v) => !v)}
+                      className={`flex items-center gap-1 px-2 h-full border-l border-stone-200 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        showBorderHedgesLayer
+                          ? 'bg-emerald-50 text-emerald-800'
+                          : 'text-stone-400 hover:bg-stone-50 hover:text-stone-600'
+                      }`}
+                      title="Afficher ou masquer les haies extérieures en bordure"
+                    >
+                      <Shrub className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">Haies{borderHedges.length > 0 ? ` (${borderHedges.length})` : ''}</span>
+                    </button>
+                  </div>
+
                   <div className={`flex items-center rounded-xl border h-[32px] overflow-hidden ${showPollinationLayer ? 'border-pink-300 bg-pink-50' : 'border-stone-200 bg-white'}`}>
                     <button
                       type="button"
@@ -5463,20 +6298,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             })()}
 
             {isAddingStructure && (() => {
+              const isShadeTreeType = newStructure.type === 'shade_tree';
+              const isExclusionZoneType = newStructure.type === 'exclusion_zone';
+              const isCircularExclusionMode = isExclusionZoneType && structurePlacementMode === 'circle';
               const isLinearType =
                 newStructure.type === 'fence' ||
                 newStructure.type === 'hedge' ||
                 newStructure.type === 'path';
               const isCustomShapePreset =
                 newStructure.type !== 'landmark' &&
+                !isShadeTreeType &&
+                !isCircularExclusionMode &&
                 (structurePlacementMode === 'uShape' || structurePlacementMode === 'lShape');
               const isPolygonDrawMode =
-                newStructure.type !== 'landmark' && structurePlacementMode === 'polygon';
+                newStructure.type !== 'landmark' && !isShadeTreeType && !isCircularExclusionMode && structurePlacementMode === 'polygon';
               const supportsComplexShapes =
                 newStructure.type === 'building' ||
+                newStructure.type === 'greenhouse' ||
                 newStructure.type === 'path' ||
                 newStructure.type === 'water' ||
-                newStructure.type === 'hedge';
+                newStructure.type === 'hedge' ||
+                newStructure.type === 'exclusion_zone';
               return (
                 <div className="mb-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-4">
                   <div className="flex flex-wrap justify-between items-center gap-2">
@@ -5487,12 +6329,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         onClick={() => {
                           setStructureLineStart(null);
                           setPolygonDraftPoints([]);
-                          if (structurePlacementMode === 'twoPoints') setStructurePlacementMode('point');
+                          if (structurePlacementMode === 'twoPoints' || structurePlacementMode === 'circle') setStructurePlacementMode('point');
                           setNewStructure({
                             ...newStructure,
                             type: 'building',
                             icon: 'Home',
                             color: '#78716c',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
                             width: newStructure.type === 'fence' ? 900 : newStructure.width,
                             height: newStructure.type === 'fence' ? 700 : newStructure.height,
                           });
@@ -5506,12 +6351,40 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         onClick={() => {
                           setStructureLineStart(null);
                           setPolygonDraftPoints([]);
+                          if (structurePlacementMode === 'twoPoints' || structurePlacementMode === 'circle') setStructurePlacementMode('point');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'greenhouse',
+                            icon: 'Sun',
+                            color: '#0284c7',
+                            width: 400,
+                            height: 800,
+                            heightCm: 280,
+                            isTranslucent: true,
+                            isTunnelArch: true,
+                            isCircular: undefined,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'greenhouse' ? 'bg-sky-600 border-sky-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-sky-50'}`}
+                        title="Serre maraîchère / tunnel plastique translucide (~78% de lumière transmise, profil demi-cercle)"
+                      >
+                        <Sun className="w-3.5 h-3.5" /> Serre / Tunnel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setPolygonDraftPoints([]);
                           setStructurePlacementMode('twoPoints');
                           setNewStructure({
                             ...newStructure,
                             type: 'fence',
                             icon: 'Square',
                             color: '#44403c',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
                             width: 400,
                             height: 15,
                             rotation: 0,
@@ -5532,6 +6405,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             type: 'hedge',
                             icon: 'Shrub',
                             color: '#15803d',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
                             width: 400,
                             height: 80,
                             rotation: 0,
@@ -5546,12 +6422,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         onClick={() => {
                           setStructureLineStart(null);
                           setPolygonDraftPoints([]);
-                          if (structurePlacementMode === 'twoPoints') setStructurePlacementMode('point');
+                          if (structurePlacementMode === 'twoPoints' || structurePlacementMode === 'circle') setStructurePlacementMode('point');
                           setNewStructure({
                             ...newStructure,
                             type: 'path',
                             icon: 'Square',
                             color: '#a8a29e',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
                             width: 350,
                             height: 140,
                             rotation: 0,
@@ -5566,12 +6445,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         onClick={() => {
                           setStructureLineStart(null);
                           setPolygonDraftPoints([]);
-                          if (structurePlacementMode === 'twoPoints') setStructurePlacementMode('point');
+                          if (structurePlacementMode === 'twoPoints' || structurePlacementMode === 'circle') setStructurePlacementMode('point');
                           setNewStructure({
                             ...newStructure,
                             type: 'water',
                             icon: 'Droplets',
                             color: '#0284c7',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
                             width: 200,
                             height: 200,
                             rotation: 0,
@@ -5592,6 +6474,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             type: 'landmark',
                             icon: 'MapPin',
                             color: 'transparent',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
                             rotation: 0,
                           });
                         }}
@@ -5599,18 +6484,97 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       >
                         <MapIcon className="w-3.5 h-3.5" /> Repère visuel
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setPolygonDraftPoints([]);
+                          setStructurePlacementMode('point');
+                          setShowShadeTreesLayer(true);
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'shade_tree',
+                            icon: 'TreePine',
+                            color: '#3f6212',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
+                            width: 600,
+                            height: 600,
+                            heightCm: 800,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${isShadeTreeType ? 'bg-lime-700 border-lime-700 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-lime-50'}`}
+                        title="Arbre non fruitier (chêne, tilleul, érable...) faisant de l'ombre — placé hors statistiques fruitiers"
+                      >
+                        <TreePine className="w-3.5 h-3.5" /> Arbre d'ombrage
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setPolygonDraftPoints([]);
+                          setStructurePlacementMode('circle');
+                          setShowExclusionZonesLayer(true);
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'exclusion_zone',
+                            icon: 'Ban',
+                            color: '#dc2626',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: true,
+                            width: 500,
+                            height: 500,
+                            heightCm: undefined,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${isExclusionZoneType ? 'bg-red-600 border-red-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-red-50'}`}
+                        title="Délimiter une zone (circulaire ou rectangulaire) où l'assistant ne proposera pas de nouvelles plantations"
+                      >
+                        <Ban className="w-3.5 h-3.5" /> Zone d'exclusion
+                      </button>
                     </div>
                   </div>
 
-                  {newStructure.type !== 'landmark' && (
+                  {newStructure.type !== 'landmark' && !isShadeTreeType && (
                     <div className="flex flex-wrap items-center gap-1.5 bg-white/80 p-2 rounded-lg border border-emerald-200/80">
                       <span className="text-xs font-medium text-stone-700 mr-1">Forme / Pose :</span>
+                      {isExclusionZoneType && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStructurePlacementMode('circle');
+                            setStructureLineStart(null);
+                            setPolygonDraftPoints([]);
+                            const diam = Math.max(40, newStructure.width || 500);
+                            setNewStructure((prev) => ({
+                              ...prev,
+                              isCircular: true,
+                              width: diam,
+                              height: diam,
+                              rotation: 0,
+                            }));
+                          }}
+                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                            structurePlacementMode === 'circle'
+                              ? 'bg-red-600 text-white'
+                              : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                          }`}
+                          title="Cercle d'exclusion correspondant à l'envergure d'un futur arbre"
+                        >
+                          Cercle / Envergure (1 clic)
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
                           setStructurePlacementMode('point');
                           setStructureLineStart(null);
                           setPolygonDraftPoints([]);
+                          setNewStructure((prev) => ({ ...prev, isCircular: false }));
                         }}
                         className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                           structurePlacementMode === 'point'
@@ -5626,6 +6590,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           setStructurePlacementMode('twoPoints');
                           setStructureLineStart(null);
                           setPolygonDraftPoints([]);
+                          setNewStructure((prev) => ({ ...prev, isCircular: false }));
                         }}
                         className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                           structurePlacementMode === 'twoPoints'
@@ -5637,65 +6602,70 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       </button>
                       {supportsComplexShapes && (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setStructurePlacementMode('uShape');
-                              setStructureLineStart(null);
-                              setPolygonDraftPoints([]);
-                              if ((newStructure.width || 0) < 500 || (newStructure.height || 0) < 400) {
-                                setNewStructure((prev) => ({
-                                  ...prev,
-                                  width: Math.max(900, prev.width || 900),
-                                  height: Math.max(700, prev.height || 700),
-                                }));
-                              }
-                            }}
-                            className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                              structurePlacementMode === 'uShape'
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
-                            }`}
-                            title="Placer un bâtiment ou une terrasse en forme de U d’un seul tenant sans jointure"
-                          >
-                            Maison en U
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setStructurePlacementMode('lShape');
-                              setStructureLineStart(null);
-                              setPolygonDraftPoints([]);
-                              if ((newStructure.width || 0) < 400 || (newStructure.height || 0) < 400) {
-                                setNewStructure((prev) => ({
-                                  ...prev,
-                                  width: Math.max(800, prev.width || 800),
-                                  height: Math.max(600, prev.height || 600),
-                                }));
-                              }
-                            }}
-                            className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                              structurePlacementMode === 'lShape'
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
-                            }`}
-                            title="Placer un bâtiment ou une terrasse en L d’un seul tenant"
-                          >
-                            Forme en L
-                          </button>
+                          {!isExclusionZoneType && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStructurePlacementMode('uShape');
+                                  setStructureLineStart(null);
+                                  setPolygonDraftPoints([]);
+                                  if ((newStructure.width || 0) < 500 || (newStructure.height || 0) < 400) {
+                                    setNewStructure((prev) => ({
+                                      ...prev,
+                                      width: Math.max(900, prev.width || 900),
+                                      height: Math.max(700, prev.height || 700),
+                                    }));
+                                  }
+                                }}
+                                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                                  structurePlacementMode === 'uShape'
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                                }`}
+                                title="Placer un bâtiment ou une terrasse en forme de U d’un seul tenant sans jointure"
+                              >
+                                Maison en U
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStructurePlacementMode('lShape');
+                                  setStructureLineStart(null);
+                                  setPolygonDraftPoints([]);
+                                  if ((newStructure.width || 0) < 400 || (newStructure.height || 0) < 400) {
+                                    setNewStructure((prev) => ({
+                                      ...prev,
+                                      width: Math.max(800, prev.width || 800),
+                                      height: Math.max(600, prev.height || 600),
+                                    }));
+                                  }
+                                }}
+                                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                                  structurePlacementMode === 'lShape'
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                                }`}
+                                title="Placer un bâtiment ou une terrasse en L d’un seul tenant"
+                              >
+                                Forme en L
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
                               setStructurePlacementMode('polygon');
                               setStructureLineStart(null);
                               setPolygonDraftPoints([]);
+                              setNewStructure((prev) => ({ ...prev, isCircular: false }));
                             }}
                             className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                               structurePlacementMode === 'polygon'
                                 ? 'bg-emerald-600 text-white'
                                 : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
                             }`}
-                            title="Tracer les sommets un par un pour dessiner exactement la forme de votre maison"
+                            title="Tracer les sommets un par un pour dessiner exactement la forme souhaitée"
                           >
                             Polygone libre (clic par clic)
                           </button>
@@ -5738,7 +6708,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       <div>
                         <label className="block text-xs font-medium text-stone-600 mb-1">Couleur</label>
                         <div className="flex flex-wrap gap-2">
-                          {['#78716c', '#44403c', '#0c4a6e', '#1e3a8a', '#701a75', '#831843', '#059669', '#b45309'].map(c => (
+                          {['#78716c', '#44403c', '#0c4a6e', '#1e3a8a', '#701a75', '#831843', '#059669', '#3f6212', '#dc2626', '#b45309'].map(c => (
                             <button
                               key={c}
                               type="button"
@@ -5754,40 +6724,87 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <div className="space-y-3 md:col-span-2">
                       {!isPolygonDrawMode && (
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                          {!(newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints') && (
-                            <div>
-                              <label className="block text-xs font-medium text-stone-600 mb-1">
-                                {isCustomShapePreset
-                                  ? 'Largeur ext. (cm)'
-                                  : isLinearType
-                                    ? 'Longueur (cm)'
-                                    : 'Largeur (cm)'}
+                          {isShadeTreeType || isCircularExclusionMode ? (
+                            <div className="sm:col-span-3 space-y-1.5">
+                              <label className="block text-xs font-medium text-stone-600">
+                                {isCircularExclusionMode
+                                  ? 'Envergure circulaire réservée Ø (cm)'
+                                  : 'Envergure couronne Ø (cm)'}
                               </label>
-                              <input
-                                type="number"
-                                min="1"
-                                value={newStructure.width}
-                                onChange={e => setNewStructure({...newStructure, width: Number(e.target.value)})}
-                                className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
-                              />
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <input
+                                  type="number"
+                                  min="40"
+                                  step="10"
+                                  value={newStructure.width}
+                                  onChange={(e) => {
+                                    const nextW = Math.max(40, Number(e.target.value) || 40);
+                                    setNewStructure({ ...newStructure, width: nextW, height: nextW });
+                                  }}
+                                  className="w-28 px-3 py-1.5 rounded-lg border border-stone-200 text-sm bg-white"
+                                />
+                                {[200, 300, 400, 500, 600, 800].map((presetDiam) => (
+                                  <button
+                                    key={presetDiam}
+                                    type="button"
+                                    onClick={() =>
+                                      setNewStructure({
+                                        ...newStructure,
+                                        width: presetDiam,
+                                        height: presetDiam,
+                                      })
+                                    }
+                                    className={`px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer ${
+                                      newStructure.width === presetDiam
+                                        ? isCircularExclusionMode
+                                          ? 'bg-red-600 border-red-600 text-white'
+                                          : 'bg-lime-700 border-lime-700 text-white'
+                                        : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-100'
+                                    }`}
+                                  >
+                                    Ø {presetDiam / 100}m
+                                  </button>
+                                ))}
+                              </div>
                             </div>
+                          ) : (
+                            <>
+                              {!(newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints') && (
+                                <div>
+                                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                                    {isCustomShapePreset
+                                      ? 'Largeur ext. (cm)'
+                                      : isLinearType
+                                        ? 'Longueur (cm)'
+                                        : 'Largeur (cm)'}
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    value={newStructure.width}
+                                    onChange={e => setNewStructure({...newStructure, width: Number(e.target.value)})}
+                                    className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
+                                  />
+                                </div>
+                              )}
+                              <div>
+                                <label className="block text-xs font-medium text-stone-600 mb-1">
+                                  {isCustomShapePreset
+                                    ? 'Profondeur ext. (cm)'
+                                    : isLinearType || structurePlacementMode === 'twoPoints'
+                                      ? 'Épaisseur (cm)'
+                                      : 'Profondeur (cm)'}
+                                </label>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  value={newStructure.height}
+                                  onChange={e => setNewStructure({...newStructure, height: Number(e.target.value)})}
+                                  className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
+                                />
+                              </div>
+                            </>
                           )}
-                          <div>
-                            <label className="block text-xs font-medium text-stone-600 mb-1">
-                              {isCustomShapePreset
-                                ? 'Profondeur ext. (cm)'
-                                : isLinearType || structurePlacementMode === 'twoPoints'
-                                  ? 'Épaisseur (cm)'
-                                  : 'Hauteur (cm)'}
-                            </label>
-                            <input
-                              type="number"
-                              min="1"
-                              value={newStructure.height}
-                              onChange={e => setNewStructure({...newStructure, height: Number(e.target.value)})}
-                              className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
-                            />
-                          </div>
                           {isCustomShapePreset && (
                             <div>
                               <label className="block text-xs font-medium text-stone-600 mb-1">
@@ -5803,7 +6820,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               />
                             </div>
                           )}
+                          {newStructure.type !== 'landmark' && !isExclusionZoneType && (
+                            <div>
+                              <label className="block text-xs font-medium text-stone-600 mb-1">
+                                Hauteur verticale (cm)
+                              </label>
+                              <input
+                                type="number"
+                                min="20"
+                                step="10"
+                                placeholder={`Auto ${getStructureDefaultHeightCm(newStructure)} cm`}
+                                value={newStructure.heightCm ?? ''}
+                                onChange={(e) => {
+                                  const val = parsePositiveSpacingCm(e.target.value);
+                                  setNewStructure({ ...newStructure, heightCm: val });
+                                }}
+                                className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
+                              />
+                            </div>
+                          )}
                           {newStructure.type !== 'landmark' &&
+                            !isShadeTreeType &&
+                            !isCircularExclusionMode &&
                             (structurePlacementMode === 'point' || isCustomShapePreset) && (
                             <div>
                               <label className="block text-xs font-medium text-stone-600 mb-1">Angle (°)</label>
@@ -5822,6 +6860,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       )}
 
                       {newStructure.type !== 'landmark' &&
+                        !isShadeTreeType &&
+                        !isCircularExclusionMode &&
                         (structurePlacementMode === 'point' || isCustomShapePreset) && (
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[11px] text-stone-500 mr-1">Angle rapide :</span>
@@ -5887,11 +6927,55 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </div>
                       )}
 
+                      {(newStructure.type === 'greenhouse' ||
+                        resolveStructureShadowProfile(newStructure).isGreenhouseLike) && (
+                        <div className="bg-sky-50/90 border border-sky-200 rounded-lg px-3 py-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-sky-950">
+                          <label className="inline-flex items-center gap-1.5 font-medium cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={newStructure.isTranslucent ?? true}
+                              onChange={(e) =>
+                                setNewStructure({
+                                  ...newStructure,
+                                  isTranslucent: e.target.checked,
+                                  ...(e.target.checked ? {} : { isTunnelArch: false }),
+                                })
+                              }
+                              className="rounded border-sky-300 text-sky-600"
+                            />
+                            <span>Plastique / vitre translucide (~78% soleil transmis)</span>
+                          </label>
+                          {(newStructure.isTranslucent ?? true) && (
+                            <label className="inline-flex items-center gap-1.5 font-medium cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={newStructure.isTunnelArch ?? true}
+                                onChange={(e) =>
+                                  setNewStructure({ ...newStructure, isTunnelArch: e.target.checked })
+                                }
+                                className="rounded border-sky-300 text-sky-600"
+                              />
+                              <span>Tunnel demi-cercle (arceaux)</span>
+                            </label>
+                          )}
+                        </div>
+                      )}
+
                       <div>
                         <label className="block text-xs font-medium text-stone-600 mb-1">Nom de l'élément</label>
                         <input
                           type="text"
-                          placeholder={isLinearType ? 'Ex: Clôture Est, Haie...' : 'Ex: Maison, Piscine, Terrasse...'}
+                          placeholder={
+                            newStructure.type === 'greenhouse'
+                              ? 'Ex: Serre maraîchère, Tunnel tomates...'
+                              : isShadeTreeType
+                                ? 'Ex: Chêne, Tilleul, Saule...'
+                                : isExclusionZoneType
+                                  ? 'Ex: Zone potager, Fosse, Parking...'
+                                  : isLinearType
+                                    ? 'Ex: Clôture Est, Haie...'
+                                    : 'Ex: Maison, Piscine, Terrasse...'
+                          }
                           value={newStructure.name}
                           onChange={e => setNewStructure({...newStructure, name: e.target.value})}
                           className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
@@ -5909,11 +6993,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           : 'Cliquez sur le 1er point vert (ou « Terminer et créer ») pour fermer votre forme.'
                         : newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints'
                           ? structureLineStart
-                            ? 'Cliquez maintenant sur le point d’arrivée de la clôture / élément sur le plan.'
+                            ? 'Cliquez maintenant sur le point d’arrivée sur le plan.'
                             : 'Cliquez sur le point de départ, puis sur le point d’arrivée pour tracer en diagonale (aimanté aux repères et à la grille).'
                           : isCustomShapePreset
                             ? 'Ajustez les dimensions, l’épaisseur des ailes et l’angle ci-dessus, puis cliquez sur le plan pour poser la forme en un seul tenant.'
-                            : 'Cliquez sur le plan pour placer l’élément.'}
+                            : isShadeTreeType
+                              ? 'Cliquez sur le plan (même juste à l’extérieur du terrain) pour placer cet arbre d’ombrage.'
+                              : isCircularExclusionMode
+                                ? 'Cliquez sur le plan pour réserver cet emplacement circulaire (ex. envergure d’un futur arbre).'
+                                : 'Cliquez sur le plan pour placer l’élément.'}
                     </p>
                     <div className="flex items-center gap-2">
                       {structurePlacementMode === 'twoPoints' && structureLineStart && (
@@ -5925,7 +7013,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           Annuler le 1er point
                         </button>
                       )}
-                      {structurePlacementMode === 'point' && (
+                      {(structurePlacementMode === 'point' || isCircularExclusionMode) && (
                         <button
                           type="button"
                           onClick={() => openSurveyForTarget({ kind: 'newStructure' })}
@@ -5940,6 +7028,1107 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 </div>
               );
             })()}
+
+            {isEditingBorderHedges && (() => {
+              const activeEdge = terrainEdges[selectedBorderEdgeIndex] || terrainEdges[0];
+              const edgeMaxM = activeEdge ? Math.max(0.2, Math.round((activeEdge.lengthCm / 100) * 100) / 100) : 10;
+              return (
+                <div className="mb-4 p-4 bg-emerald-50/90 border border-emerald-300 rounded-xl space-y-3 print:hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-semibold text-emerald-950 flex items-center gap-1.5">
+                        <Shrub className="w-4 h-4 text-emerald-700" />
+                        <span>Haies extérieures de bordure</span>
+                      </h4>
+                      <p className="text-xs text-emerald-800/80 mt-0.5">
+                        Les mesures du terrain restent strictement des <strong>cotes intérieures</strong> : chaque haie est tracée à l’extérieur du bord. Cliquez un <strong>Côté</strong> directement sur le plan pour voir ses repères <strong>0 m → fin</strong> et sa prévisualisation en direct.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowShadowsLayer((v) => !v)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                          showShadowsLayer
+                            ? 'bg-amber-500 border-amber-500 text-white'
+                            : 'bg-white border-emerald-200 text-stone-700 hover:bg-amber-50'
+                        }`}
+                        title="Afficher ou masquer les ombres portées par les haies et arbres"
+                      >
+                        <Sun className="w-3.5 h-3.5" />
+                        <span>Ombres {showShadowsLayer ? 'ON' : 'OFF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingBorderHedges(false)}
+                        className="p-1.5 rounded-lg text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                        title="Fermer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {activeEdge && (
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-white p-3 rounded-xl border border-emerald-200/80">
+                      <div className="md:col-span-3">
+                        <label className="block text-[11px] font-semibold text-stone-600 mb-1">Côté du terrain</label>
+                        <select
+                          value={activeEdge.index}
+                          onChange={(e) => selectBorderEdgeForHedge(Number(e.target.value))}
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs bg-white font-medium"
+                        >
+                          {terrainEdges.map((ed) => (
+                            <option key={`edge-opt-${ed.index}`} value={ed.index}>
+                              {ed.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="md:col-span-4">
+                        <label className="block text-[11px] font-semibold text-stone-600 mb-1">Portion couverte</label>
+                        <div className="flex items-center gap-1.5 mb-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHedgeDraft((prev) => ({
+                                ...prev,
+                                fullSide: true,
+                                startM: '0',
+                                endM: edgeMaxM.toFixed(2),
+                              }))
+                            }
+                            className={`px-2 py-1 rounded-md text-[11px] font-semibold border cursor-pointer ${
+                              hedgeDraft.fullSide
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : 'bg-stone-50 border-stone-200 text-stone-600'
+                            }`}
+                          >
+                            Tout le côté
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setHedgeDraft((prev) => ({ ...prev, fullSide: false }))}
+                            className={`px-2 py-1 rounded-md text-[11px] font-semibold border cursor-pointer ${
+                              !hedgeDraft.fullSide
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : 'bg-stone-50 border-stone-200 text-stone-600'
+                            }`}
+                          >
+                            Portion (m)
+                          </button>
+                        </div>
+                        {!hedgeDraft.fullSide && (
+                          <div className="space-y-1.5">
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <div>
+                                <span className="block text-[10px] text-stone-500 mb-0.5">Début depuis 0 m</span>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max={edgeMaxM}
+                                  step="0.1"
+                                  value={hedgeDraft.startM}
+                                  onChange={(e) => setHedgeDraft((prev) => ({ ...prev, startM: e.target.value }))}
+                                  placeholder="Début (m)"
+                                  className="w-full px-2 py-1 rounded-lg border border-stone-200 text-xs font-mono"
+                                />
+                              </div>
+                              <div>
+                                <span className="block text-[10px] text-stone-500 mb-0.5">Fin (max {edgeMaxM} m)</span>
+                                <input
+                                  type="number"
+                                  min="0.1"
+                                  max={edgeMaxM}
+                                  step="0.1"
+                                  value={hedgeDraft.endM}
+                                  onChange={(e) => setHedgeDraft((prev) => ({ ...prev, endM: e.target.value }))}
+                                  placeholder="Fin (m)"
+                                  className="w-full px-2 py-1 rounded-lg border border-stone-200 text-xs font-mono"
+                                />
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2 items-center">
+                              <input
+                                type="range"
+                                min={0}
+                                max={edgeMaxM}
+                                step={0.1}
+                                value={Math.max(0, Math.min(edgeMaxM, parseFloat(hedgeDraft.startM.replace(',', '.')) || 0))}
+                                onChange={(e) => {
+                                  const nextStart = Number(e.target.value);
+                                  const curEnd = parseFloat(hedgeDraft.endM.replace(',', '.')) || edgeMaxM;
+                                  setHedgeDraft((prev) => ({
+                                    ...prev,
+                                    startM: nextStart.toFixed(1),
+                                    endM: curEnd < nextStart + 0.2 ? Math.min(edgeMaxM, nextStart + 0.5).toFixed(1) : prev.endM,
+                                  }));
+                                }}
+                                className="w-full accent-emerald-600 cursor-pointer"
+                                aria-label="Curseur début haie"
+                              />
+                              <input
+                                type="range"
+                                min={0.1}
+                                max={edgeMaxM}
+                                step={0.1}
+                                value={Math.max(0.1, Math.min(edgeMaxM, parseFloat(hedgeDraft.endM.replace(',', '.')) || edgeMaxM))}
+                                onChange={(e) => {
+                                  const nextEnd = Number(e.target.value);
+                                  const curStart = parseFloat(hedgeDraft.startM.replace(',', '.')) || 0;
+                                  setHedgeDraft((prev) => ({
+                                    ...prev,
+                                    endM: nextEnd.toFixed(1),
+                                    startM: curStart > nextEnd - 0.2 ? Math.max(0, nextEnd - 0.5).toFixed(1) : prev.startM,
+                                  }));
+                                }}
+                                className="w-full accent-emerald-600 cursor-pointer"
+                                aria-label="Curseur fin haie"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="md:col-span-3">
+                        <label className="block text-[11px] font-semibold text-stone-600 mb-1">Hauteur haie (cm)</label>
+                        <input
+                          type="number"
+                          min="30"
+                          max="1500"
+                          step="10"
+                          value={hedgeDraft.heightCm}
+                          onChange={(e) => setHedgeDraft((prev) => ({ ...prev, heightCm: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono"
+                        />
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {[150, 200, 250, 350, 500].map((hPreset) => (
+                            <button
+                              key={hPreset}
+                              type="button"
+                              onClick={() => setHedgeDraft((prev) => ({ ...prev, heightCm: String(hPreset) }))}
+                              className="px-1.5 py-0.5 rounded bg-stone-100 hover:bg-emerald-100 text-[10px] font-medium text-stone-700 cursor-pointer"
+                            >
+                              {(hPreset / 100).toFixed(1)}m
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="md:col-span-2 flex flex-col justify-between gap-1.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-stone-600 mb-1">Nom (optionnel)</label>
+                          <input
+                            type="text"
+                            value={hedgeDraft.name}
+                            onChange={(e) => setHedgeDraft((prev) => ({ ...prev, name: e.target.value }))}
+                            placeholder="Ex: Cyprès, Charmille"
+                            className="w-full px-2 py-1.5 rounded-lg border border-stone-200 text-xs"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const parsedHeight = Math.max(30, Number(hedgeDraft.heightCm) || 200);
+                              const rawStartCm = hedgeDraft.fullSide
+                                ? 0
+                                : Math.max(0, Math.round((parseFloat(hedgeDraft.startM.replace(',', '.')) || 0) * 100));
+                              const rawEndCm = hedgeDraft.fullSide
+                                ? Math.round(activeEdge.lengthCm)
+                                : Math.min(
+                                    Math.round(activeEdge.lengthCm),
+                                    Math.round((parseFloat(hedgeDraft.endM.replace(',', '.')) || edgeMaxM) * 100)
+                                  );
+                              const sCm = Math.min(rawStartCm, rawEndCm);
+                              const eCm = Math.max(rawStartCm, rawEndCm);
+                              if (eCm - sCm < 20) return;
+                              const nextSeg: BorderHedgeSegment = {
+                                id: editingHedgeSegmentId || uuidv4(),
+                                edgeIndex: activeEdge.index,
+                                startCm: sCm,
+                                endCm: eCm,
+                                heightCm: parsedHeight,
+                                ...(hedgeDraft.name.trim() ? { name: hedgeDraft.name.trim() } : {}),
+                              };
+                              const nextList = editingHedgeSegmentId
+                                ? borderHedges.map((h) => (h.id === editingHedgeSegmentId ? nextSeg : h))
+                                : [...borderHedges, nextSeg];
+                              await persistBorderHedges(nextList);
+                              setEditingHedgeSegmentId(null);
+                              setHedgeDraft((prev) => ({ ...prev, name: '' }));
+                            }}
+                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {editingHedgeSegmentId ? 'Mettre à jour' : 'Ajouter'}
+                          </button>
+                          {editingHedgeSegmentId && (
+                            <button
+                              type="button"
+                              onClick={() => selectBorderEdgeForHedge(activeEdge.index)}
+                              className="px-2 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-medium cursor-pointer"
+                            >
+                              Annuler
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {borderHedges.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {borderHedges.map((seg) => {
+                        const ed = terrainEdges[seg.edgeIndex];
+                        const isFull = ed && seg.startCm <= 1 && Math.abs(seg.endCm - ed.lengthCm) <= 5;
+                        return (
+                          <div
+                            key={seg.id}
+                            className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs bg-white ${
+                              editingHedgeSegmentId === seg.id ? 'border-emerald-600 ring-1 ring-emerald-400' : 'border-emerald-200'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedBorderEdgeIndex(seg.edgeIndex);
+                                setEditingHedgeSegmentId(seg.id);
+                                setHedgeDraft({
+                                  fullSide: Boolean(isFull),
+                                  startM: (seg.startCm / 100).toFixed(2),
+                                  endM: (seg.endCm / 100).toFixed(2),
+                                  heightCm: String(seg.heightCm),
+                                  name: seg.name || '',
+                                });
+                              }}
+                              className="text-left cursor-pointer hover:text-emerald-800"
+                            >
+                              <span className="font-semibold text-stone-800">
+                                Côté {seg.edgeIndex + 1}{seg.name ? ` · ${seg.name}` : ''}
+                              </span>
+                              <span className="text-stone-500 ml-1.5 font-mono text-[11px]">
+                                {isFull
+                                  ? 'entier'
+                                  : `${(seg.startCm / 100).toFixed(1)}–${(seg.endCm / 100).toFixed(1)}m`} · H {(seg.heightCm / 100).toFixed(1)}m
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void persistBorderHedges(borderHedges.filter((h) => h.id !== seg.id))}
+                              className="text-stone-400 hover:text-red-600 cursor-pointer"
+                              title="Supprimer cette haie extérieure"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {isAdvisorOpen && (
+              <div className="mb-4 p-4 bg-amber-50/85 border border-amber-300 rounded-xl space-y-4 print:hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-semibold text-amber-950 flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-amber-600" />
+                      <span>Assistant de plantation — Où planter ?</span>
+                    </h4>
+                    <p className="text-xs text-amber-900/80 mt-0.5">
+                      Priorité soleil &amp; ombres portées (orientation Nord {northAngle}°), hauteurs des arbres, haies extérieures et bâtiments, zones d’exclusion et pollinisation. Aucune marge minimale de bordure imposée.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsAdvisorOpen(false)}
+                    className="p-1.5 rounded-lg text-amber-900 hover:bg-amber-100 cursor-pointer"
+                    title="Fermer l'assistant"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 bg-white p-3 rounded-xl border border-amber-200/80">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Espèce à planter</label>
+                    <select
+                      value={advisorSpec.species}
+                      onChange={(e) => {
+                        const nextSp = e.target.value;
+                        const enc = encyclopedia?.find((x: any) => (x.name || '').toLowerCase().trim() === nextSp.toLowerCase());
+                        const spCat = fruitTreeCatalog.find((s) => s.name.toLowerCase() === nextSp.toLowerCase());
+                        const nextVars = getCatalogVarietyObjectsForSpecies(nextSp);
+                        const firstVar = nextVars[0];
+                        const firstVarPlantings = firstVar ? getVarietyPlantings(firstVar.attributes) : [];
+                        const nextRs = firstVarPlantings.find((p) => (p.rootstock || '').trim())?.rootstock || firstVar?.attributes?.rootstock || '';
+                        const nextSpacing = resolveVarietySpacingCm({
+                          speciesSpacing: enc?.spacing ?? spCat?.spacing,
+                          variety: firstVar,
+                          rootstock: nextRs,
+                          config,
+                        });
+                        setAdvisorSpec((prev) => ({
+                          ...prev,
+                          species: nextSp,
+                          variety: '',
+                          rootstock: nextRs,
+                          spacingCm: nextSpacing || 400,
+                          heightCmStr: '',
+                          sunNeed: resolveSpeciesSunNeed(nextSp),
+                        }));
+                        setSelectedAdvisorRank(1);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs bg-white font-medium"
+                    >
+                      {fruitTreeCatalog.map((sp) => (
+                        <option key={sp.name} value={sp.name}>
+                          {sp.name}
+                        </option>
+                      ))}
+                      {advisorSpec.species &&
+                        !fruitTreeCatalog.some((s) => s.name.toLowerCase() === advisorSpec.species.toLowerCase()) && (
+                          <option value={advisorSpec.species}>{advisorSpec.species}</option>
+                        )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Variété (optionnel)</label>
+                    <select
+                      value={advisorSpec.variety}
+                      onChange={(e) => {
+                        const nextVar = e.target.value;
+                        const enc = encyclopedia?.find((x: any) => (x.name || '').toLowerCase().trim() === advisorSpec.species.toLowerCase());
+                        const spCat = fruitTreeCatalog.find((s) => s.name.toLowerCase() === advisorSpec.species.toLowerCase());
+                        const varObjs = getCatalogVarietyObjectsForSpecies(advisorSpec.species);
+                        const varObj = nextVar
+                          ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === nextVar.toLowerCase())
+                          : undefined;
+                        const varPlantings = varObj ? getVarietyPlantings(varObj.attributes) : [];
+                        const nextRs = varPlantings.find((p) => (p.rootstock || '').trim())?.rootstock || varObj?.attributes?.rootstock || advisorSpec.rootstock;
+                        const nextSpacing = resolveVarietySpacingCm({
+                          speciesSpacing: enc?.spacing ?? spCat?.spacing,
+                          variety: varObj,
+                          rootstock: nextRs,
+                          config,
+                        });
+                        setAdvisorSpec((prev) => ({
+                          ...prev,
+                          variety: varObj?.value || nextVar,
+                          rootstock: nextRs,
+                          spacingCm: nextSpacing || prev.spacingCm,
+                        }));
+                        setSelectedAdvisorRank(1);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs bg-white"
+                    >
+                      <option value="">Toute variété de l'espèce</option>
+                      {getCatalogVarietiesForSpecies(advisorSpec.species).map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Porte-greffe</label>
+                    <select
+                      value={advisorSpec.rootstock}
+                      onChange={(e) => {
+                        const nextRs = e.target.value;
+                        const enc = encyclopedia?.find((x: any) => (x.name || '').toLowerCase().trim() === advisorSpec.species.toLowerCase());
+                        const spCat = fruitTreeCatalog.find((s) => s.name.toLowerCase() === advisorSpec.species.toLowerCase());
+                        const varObjs = getCatalogVarietyObjectsForSpecies(advisorSpec.species);
+                        const varObj = advisorSpec.variety
+                          ? varObjs.find((v: any) => (v.value || '').toLowerCase().trim() === advisorSpec.variety.toLowerCase())
+                          : undefined;
+                        const nextSpacing = resolveVarietySpacingCm({
+                          speciesSpacing: enc?.spacing ?? spCat?.spacing,
+                          variety: varObj,
+                          rootstock: nextRs,
+                          config,
+                        });
+                        setAdvisorSpec((prev) => ({
+                          ...prev,
+                          rootstock: nextRs,
+                          spacingCm: nextSpacing || prev.spacingCm,
+                        }));
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs bg-white"
+                    >
+                      <option value="">— Auto / Standard —</option>
+                      {rootstockOptions.map((rs) => (
+                        <option key={rs} value={rs}>
+                          {rs}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Envergure Ø (cm)</label>
+                    <input
+                      type="number"
+                      min="40"
+                      step="10"
+                      value={advisorSpec.spacingCm}
+                      onChange={(e) =>
+                        setAdvisorSpec((prev) => ({
+                          ...prev,
+                          spacingCm: Math.max(40, parsePositiveSpacingCm(e.target.value) || 40),
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-semibold text-stone-600">Hauteur adulte (cm)</label>
+                      {advisorSpec.heightCmStr && (
+                        <button
+                          type="button"
+                          onClick={() => setAdvisorSpec((prev) => ({ ...prev, heightCmStr: '' }))}
+                          className="text-[10px] font-semibold text-amber-700 hover:underline cursor-pointer"
+                        >
+                          Auto ({getTreeAutoHeightCm(advisorSpec.species, advisorSpec.rootstock, advisorSpec.spacingCm)})
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      min="40"
+                      step="10"
+                      value={advisorSpec.heightCmStr}
+                      placeholder={`Auto : ${getTreeAutoHeightCm(advisorSpec.species, advisorSpec.rootstock, advisorSpec.spacingCm)} cm`}
+                      onChange={(e) => setAdvisorSpec((prev) => ({ ...prev, heightCmStr: e.target.value }))}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-semibold text-stone-600">Soleil &amp; Priorité</label>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setAdvisorSpec((prev) => ({ ...prev, sunNeed: 'full_sun' }))}
+                        className={`flex-1 px-1.5 py-1 rounded text-[10.5px] font-semibold border cursor-pointer ${
+                          advisorSpec.sunNeed === 'full_sun'
+                            ? 'bg-amber-500 border-amber-500 text-white'
+                            : 'bg-stone-50 border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        Plein soleil
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAdvisorSpec((prev) => ({ ...prev, sunNeed: 'partial_ok' }))}
+                        className={`flex-1 px-1.5 py-1 rounded text-[10.5px] font-semibold border cursor-pointer ${
+                          advisorSpec.sunNeed === 'partial_ok'
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : 'bg-stone-50 border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        Mi-ombre OK
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px] text-stone-600">
+                      <span>Pollin.</span>
+                      <input
+                        type="range"
+                        min={20}
+                        max={95}
+                        value={advisorSpec.sunPriority}
+                        onChange={(e) => setAdvisorSpec((prev) => ({ ...prev, sunPriority: Number(e.target.value) }))}
+                        className="flex-1 accent-amber-500 cursor-pointer"
+                      />
+                      <span className="font-semibold text-amber-800">Soleil {advisorSpec.sunPriority}%</span>
+                    </div>
+                  </div>
+                </div>
+
+                {advisorAnalysis && (
+                  <div className="space-y-2">
+                    {advisorAnalysis.recommendations.length === 0 ? (
+                      <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-center gap-2">
+                        <ShieldAlert className="w-4 h-4 shrink-0" />
+                        <span>
+                          Aucun emplacement libre trouvé avec cette envergure ({formatMetersLabel(advisorSpec.spacingCm)}) en dehors des zones d’exclusion et des arbres existants.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2">
+                        {advisorAnalysis.recommendations.map((rec) => {
+                          const isSel = selectedAdvisorRank === rec.rank;
+                          return (
+                            <div
+                              key={`adv-rec-${rec.rank}`}
+                              onClick={() => {
+                                setSelectedAdvisorRank(rec.rank);
+                                centerOnPoint(rec.x, rec.y);
+                              }}
+                              className={`p-2.5 rounded-xl border transition-all cursor-pointer flex flex-col justify-between gap-2 bg-white ${
+                                isSel
+                                  ? 'border-amber-500 ring-2 ring-amber-300/70 shadow-sm'
+                                  : 'border-stone-200 hover:border-amber-300'
+                              }`}
+                            >
+                              <div>
+                                <div className="flex items-center justify-between gap-1.5 mb-1">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold ${
+                                      rec.rank === 1
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-amber-100 text-amber-900'
+                                    }`}
+                                  >
+                                    #{rec.rank} · {rec.score}/100
+                                  </span>
+                                  <span className="text-[11px] font-semibold text-amber-700 flex items-center gap-0.5">
+                                    <Sun className="w-3 h-3" />
+                                    {rec.sunExposurePct}%
+                                  </span>
+                                </div>
+                                <div className="text-[10.5px] font-mono text-stone-500 mb-1">
+                                  Pos {Math.round(rec.x)}×{Math.round(rec.y)} cm
+                                </div>
+                                {rec.bestPollinatorLabel && (
+                                  <div className="text-[10.5px] font-medium text-pink-700 mb-1 truncate">
+                                    Pollin. : {rec.bestPollinatorLabel}
+                                    {rec.bestPollinatorDistCm !== undefined ? ` (${formatMetersLabel(rec.bestPollinatorDistCm)})` : ''}
+                                  </div>
+                                )}
+                                <ul className="space-y-0.5 text-[10.5px] text-stone-600">
+                                  {rec.reasons.slice(0, 2).map((r, ri) => (
+                                    <li key={ri} className="leading-snug">• {r}</li>
+                                  ))}
+                                  {rec.warnings.slice(0, 1).map((w, wi) => (
+                                    <li key={`w-${wi}`} className="text-amber-700 leading-snug">⚠ {w}</li>
+                                  ))}
+                                </ul>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePlaceTreeAtAdvisorSpot(rec.x, rec.y);
+                                }}
+                                className="w-full py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors cursor-pointer"
+                              >
+                                Poser ici
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showShadeRiskFilter && (
+                  <div className="mb-3 p-3.5 bg-gradient-to-br from-orange-50/90 via-amber-50/70 to-white border border-orange-200 rounded-xl space-y-3 print:hidden">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-semibold text-orange-950 flex items-center gap-1.5">
+                          <ShieldAlert className="w-4 h-4 text-orange-600" />
+                          <span>Alerte d’ombrage excessif ({placedTrees.length} fruitiers analysés)</span>
+                        </h4>
+                        <p className="text-xs text-orange-900/80 mt-0.5">
+                          Compare l’ensoleillement réel estimé (arbres, haies, bâtiments, serres) au besoin solaire de chaque espèce pour détecter les arbres à déplacer ou dégager.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowShadowsLayer((v) => !v)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                            showShadowsLayer
+                              ? 'bg-amber-500 border-amber-500 text-white'
+                              : 'bg-white border-orange-200 text-stone-700 hover:bg-amber-50'
+                          }`}
+                        >
+                          <Sun className="w-3.5 h-3.5" />
+                          <span>Ombres {showShadowsLayer ? 'ON' : 'OFF'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowShadeRiskFilter(false)}
+                          className="p-1 rounded-lg text-orange-800 hover:bg-orange-100 cursor-pointer"
+                          title="Fermer le filtre d'alerte"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-stone-600 mr-1">Seuil d’alerte :</span>
+                      {[
+                        {
+                          id: 'low' as const,
+                          label: `Tous risques (${shadeRiskCounts.atLeastLow})`,
+                          activeCls: 'bg-yellow-500 border-yellow-600 text-white',
+                        },
+                        {
+                          id: 'moderate' as const,
+                          label: `Modéré et + (${shadeRiskCounts.atLeastModerate})`,
+                          activeCls: 'bg-amber-600 border-amber-700 text-white',
+                        },
+                        {
+                          id: 'high' as const,
+                          label: `Élevé & Critique (${shadeRiskCounts.atLeastHigh})`,
+                          activeCls: 'bg-orange-600 border-orange-700 text-white',
+                        },
+                        {
+                          id: 'critical' as const,
+                          label: `Critique seul (${shadeRiskCounts.critical})`,
+                          activeCls: 'bg-red-600 border-red-700 text-white',
+                        },
+                      ].map((lvl) => (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          onClick={() => setShadeRiskMinLevel(lvl.id)}
+                          className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                            shadeRiskMinLevel === lvl.id
+                              ? lvl.activeCls
+                              : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
+                          }`}
+                        >
+                          {lvl.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {filteredShadeRiskTrees.length === 0 ? (
+                      <div className="px-3 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>Aucun arbre ne présente un risque d’ombre à ce niveau d’alerte.</span>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                        {filteredShadeRiskTrees.map((risk) => {
+                          const targetTree = placedTrees.find((t) => t.id === risk.treeId);
+                          const badgeCls =
+                            risk.riskLevel === 'critical'
+                              ? 'bg-red-600 text-white'
+                              : risk.riskLevel === 'high'
+                                ? 'bg-orange-500 text-white'
+                                : risk.riskLevel === 'moderate'
+                                  ? 'bg-amber-400 text-stone-950'
+                                  : 'bg-yellow-200 text-yellow-950';
+                          const cardBorderCls =
+                            risk.riskLevel === 'critical'
+                              ? 'border-red-300 bg-red-50/40'
+                              : risk.riskLevel === 'high'
+                                ? 'border-orange-300 bg-orange-50/40'
+                                : 'border-amber-200 bg-white';
+                          return (
+                            <div
+                              key={risk.treeId}
+                              className={`rounded-lg border p-2.5 text-xs flex flex-col justify-between gap-2 ${cardBorderCls}`}
+                            >
+                              <div className="space-y-1.5">
+                                <div className="flex items-start justify-between gap-1.5">
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-stone-900 truncate">
+                                      {risk.species}
+                                      {risk.variety ? ` · ${risk.variety}` : ''}
+                                    </div>
+                                    <div className="text-[11px] text-stone-600">
+                                      Soleil : <strong>{risk.sunExposurePct}%</strong>{' '}
+                                      <span className="text-stone-400">
+                                        (cible ≥ {risk.recommendedMinSunPct}% · H arbre {formatMetersLabel(risk.targetHeightCm)}
+                                        {risk.isHeightAuto ? ' auto' : ' manuel'})
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${badgeCls}`}>
+                                    {risk.riskLabel}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap gap-1 text-[10px] font-medium text-stone-600">
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Matin {risk.periodExposure.morningPct}%
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Midi {risk.periodExposure.noonPct}%
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Ap.-midi {risk.periodExposure.afternoonPct}%
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-stone-800 leading-snug bg-white/80 rounded-md px-2 py-1.5 border border-stone-200/70">
+                                  <span className="font-semibold text-stone-900">Raison : </span>
+                                  {risk.reasonSummary}
+                                </p>
+                                {risk.mainSources.length > 0 && (
+                                  <div className="text-[10.5px] text-stone-600 space-y-0.5">
+                                    {risk.mainSources.slice(0, 3).map((s) => (
+                                      <div key={s.id} className="flex items-center justify-between gap-1.5">
+                                        <span className="truncate">
+                                          • {s.label} (H {formatMetersLabel(s.heightCm)} · à {formatMetersLabel(s.distanceCm)}
+                                          {s.isTranslucent ? ' · translucide' : ''})
+                                        </span>
+                                        <span className="font-mono font-semibold text-stone-800 shrink-0">
+                                          -{s.contributionPct}%
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                              {targetTree && (
+                                <div className="flex items-center gap-1.5 pt-1 border-t border-stone-200/70">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedTreeId(targetTree.id);
+                                      setIsAddingTree(false);
+                                      setIsEditingTree(false);
+                                      centerOnTree(targetTree);
+                                    }}
+                                    className="flex-1 px-2 py-1 rounded bg-white hover:bg-stone-100 border border-stone-200 text-stone-800 font-semibold text-[11px] cursor-pointer"
+                                  >
+                                    Voir sur le plan
+                                  </button>
+                                  {!targetTree.isLocked && !isPlanLocked && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedTreeId(targetTree.id);
+                                        setIsAddingTree(false);
+                                        setIsEditingTree(false);
+                                        setIsMovingTree(true);
+                                        centerOnTree(targetTree);
+                                      }}
+                                      className="flex-1 px-2 py-1 rounded bg-orange-600 hover:bg-orange-700 text-white font-semibold text-[11px] cursor-pointer"
+                                    >
+                                      Déplacer l’arbre
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+            {simTree && simTreeImpact && (
+              <div className="mb-3 p-3.5 bg-gradient-to-br from-violet-50/90 via-white to-emerald-50/60 border border-violet-200 rounded-xl space-y-3 print:hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-semibold text-violet-950 flex items-center gap-1.5">
+                      <TreePine className="w-4 h-4 text-violet-600" />
+                      <span>Simulation d’ombrage — Arbre libre (hors catalogue)</span>
+                    </h4>
+                    <p className="text-xs text-violet-900/80 mt-0.5">
+                      Glissez le cercle violet sur le plan ou cliquez à n’importe quel endroit pour tester son ombre portée (Matin, Midi, Après-midi) et l’impact sur vos fruitiers.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowShadowsLayer((v) => !v)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                        showShadowsLayer
+                          ? 'bg-amber-500 border-amber-500 text-white'
+                          : 'bg-white border-violet-200 text-stone-700 hover:bg-violet-50'
+                      }`}
+                    >
+                      <Sun className="w-3.5 h-3.5" />
+                      <span>Ombres existantes {showShadowsLayer ? 'ON' : 'OFF'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!selectedTerrainId) return;
+                        await fb.add('structures', {
+                          id: uuidv4(),
+                          terrainId: selectedTerrainId,
+                          name: simTree.name.trim() || "Arbre d'ombrage",
+                          type: 'shade_tree',
+                          positions: [{ x: Math.round(simTree.x), y: Math.round(simTree.y) }],
+                          width: Math.max(40, simTree.spacingCm),
+                          height: Math.max(40, simTree.spacingCm),
+                          heightCm: Math.max(40, simTree.heightCm),
+                          rotation: 0,
+                          color: '#3f6212',
+                          icon: 'TreePine',
+                        });
+                        setShowShadeTreesLayer(true);
+                        setSimTree(null);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                      title="Enregistrer cet arbre simulé sur le plan comme arbre d'ombrage fixe"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Fixer sur le plan</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSimTree(null);
+                        setIsDraggingSimTree(false);
+                        simTreeDragOffsetRef.current = null;
+                      }}
+                      className="p-1 rounded-lg text-violet-900 hover:bg-violet-100 cursor-pointer"
+                      title="Fermer la simulation"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="font-semibold text-stone-600 mr-1">Gabarits rapides :</span>
+                  {[
+                    { label: 'Fruitier nain (Ø 2,5m · H 2,5m)', spacingCm: 250, heightCm: 250 },
+                    { label: 'Fruitier moyen (Ø 4m · H 4m)', spacingCm: 400, heightCm: 400 },
+                    { label: 'Grand fruitier (Ø 6m · H 6m)', spacingCm: 600, heightCm: 600 },
+                    { label: "Arbre d'ombrage (Ø 8m · H 9m)", spacingCm: 800, heightCm: 900 },
+                    { label: 'Grand arbre (Ø 10m · H 12m)', spacingCm: 1000, heightCm: 1200 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        setSimTree((prev) =>
+                          prev ? { ...prev, spacingCm: preset.spacingCm, heightCm: preset.heightCm } : prev
+                        )
+                      }
+                      className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                        simTree.spacingCm === preset.spacingCm && simTree.heightCm === preset.heightCm
+                          ? 'bg-violet-600 border-violet-600 text-white'
+                          : 'bg-white border-violet-200 text-violet-900 hover:bg-violet-50'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 bg-white p-3 rounded-xl border border-violet-200/80">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Nom affiché</label>
+                    <input
+                      type="text"
+                      value={simTree.name}
+                      onChange={(e) => setSimTree((prev) => (prev ? { ...prev, name: e.target.value } : prev))}
+                      placeholder="Ex. Tilleul, Chêne, Noyer..."
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs outline-none focus:ring-2 focus:ring-violet-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-semibold text-stone-600">Envergure Ø (cm)</label>
+                      <span className="text-[10px] font-mono text-stone-500">{formatMetersLabel(simTree.spacingCm)}</span>
+                    </div>
+                    <input
+                      type="number"
+                      min="40"
+                      step="25"
+                      value={simTree.spacingCm}
+                      onChange={(e) =>
+                        setSimTree((prev) =>
+                          prev
+                            ? { ...prev, spacingCm: Math.max(40, parsePositiveSpacingCm(e.target.value) || 40) }
+                            : prev
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono outline-none focus:ring-2 focus:ring-violet-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-semibold text-stone-600">Hauteur (cm)</label>
+                      <span className="text-[10px] font-mono text-stone-500">{formatMetersLabel(simTree.heightCm)}</span>
+                    </div>
+                    <input
+                      type="number"
+                      min="40"
+                      step="25"
+                      value={simTree.heightCm}
+                      onChange={(e) =>
+                        setSimTree((prev) =>
+                          prev
+                            ? { ...prev, heightCm: Math.max(40, parsePositiveSpacingCm(e.target.value) || 40) }
+                            : prev
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono outline-none focus:ring-2 focus:ring-violet-500"
+                    />
+                  </div>
+                  <div className="flex flex-col justify-center bg-violet-50/70 border border-violet-100 rounded-lg px-2.5 py-1.5 text-xs">
+                    <div className="font-semibold text-violet-950">
+                      ☀ Soleil à cet endroit : {simTreeImpact.selfSunExposurePct}%
+                    </div>
+                    <div className="text-[11px] text-violet-800">
+                      Déficit plein soleil :{' '}
+                      <strong>
+                        {simTreeImpact.selfDeficitVsFullSunPct > 0
+                          ? `-${simTreeImpact.selfDeficitVsFullSunPct}%`
+                          : '0%'}
+                      </strong>
+                    </div>
+                    <div className="text-[10px] font-mono text-stone-500 mt-0.5">
+                      Pos : {Math.round(simTree.x)} × {Math.round(simTree.y)} cm
+                    </div>
+                  </div>
+                </div>
+
+                {simTreeImpact.affectedTrees.length === 0 ? (
+                  <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Aucun fruitier existant n’est significativement ombré à cet emplacement (&lt; 3%).</span>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-violet-950">
+                      Fruitiers impactés par l’ombre de cet arbre ({simTreeImpact.affectedTrees.length}) :
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
+                      {simTreeImpact.affectedTrees.map((imp) => {
+                        const targetTree = placedTrees.find((t: any) => t.id === imp.treeId);
+                        return (
+                          <div
+                            key={`sim-imp-${imp.treeId}`}
+                            className={`rounded-lg border px-2.5 py-2 text-xs flex items-center justify-between gap-2 ${
+                              imp.becomesRisky
+                                ? 'bg-red-50 border-red-200 text-red-900'
+                                : 'bg-white border-violet-200 text-stone-800'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-semibold truncate">{imp.label}</div>
+                              <div className="text-[11px]">
+                                Ombre ajoutée : <strong>-{imp.addedShadePct}%</strong> · Soleil{' '}
+                                <span className="font-mono">
+                                  {imp.beforeSunPct}% → <strong>{imp.afterSunPct}%</strong>
+                                </span>
+                              </div>
+                              {imp.becomesRisky && (
+                                <div className="text-[10px] font-semibold text-red-700">
+                                  ⚠ Passe sous la cible ({imp.recommendedMinSunPct}%)
+                                </div>
+                              )}
+                            </div>
+                            {targetTree && (
+                              <button
+                                type="button"
+                                onClick={() => centerOnTree(targetTree)}
+                                className="px-2 py-1 rounded border border-stone-200 bg-white hover:bg-stone-50 text-[11px] font-semibold text-stone-700 shrink-0 cursor-pointer"
+                              >
+                                Voir
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {toolMode === 'select' &&
+              selectedTreeDetails &&
+              selectedTreeDetails.positionX !== undefined &&
+              selectedTreeShadowFocusAnalysis &&
+              !isAddingTree &&
+              !isMovingTree &&
+              !isCopyingTree && (
+                <div
+                  className={`mb-2.5 px-3 py-2 rounded-xl border text-xs print:hidden transition-colors ${
+                    selectedTreeShadowFocus !== 'none'
+                      ? 'bg-gradient-to-r from-violet-50/90 via-white to-amber-50/80 border-violet-200 space-y-1.5'
+                      : 'bg-white border-stone-200 flex flex-wrap items-center justify-between gap-2'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Sun className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                      <span className="font-semibold text-stone-800 truncate">
+                        Ombres de «{' '}
+                        {selectedTreeDetails.variety
+                          ? `${selectedTreeDetails.species} · ${selectedTreeDetails.variety}`
+                          : selectedTreeDetails.species}
+                        {' '}»
+                      </span>
+                      <span className="text-[11px] text-stone-500 whitespace-nowrap">
+                        (H {formatMetersLabel(selectedTreeShadowFocusAnalysis.targetHeightCm)} ·{' '}
+                        {selectedTreeShadowFocusAnalysis.sunExposurePct}% soleil)
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          { id: 'none', label: 'Masquer', activeCls: 'bg-stone-700 border-stone-700 text-white' },
+                          { id: 'cast', label: 'Ombre qu’il porte', activeCls: 'bg-violet-600 border-violet-600 text-white' },
+                          { id: 'received', label: 'Ombre des autres', activeCls: 'bg-amber-600 border-amber-600 text-white' },
+                          { id: 'both', label: 'Les deux', activeCls: 'bg-indigo-600 border-indigo-600 text-white' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSelectedTreeShadowFocus(opt.id)}
+                          className={`px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                            selectedTreeShadowFocus === opt.id
+                              ? opt.activeCls
+                              : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {selectedTreeShadowFocus !== 'none' && (
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-stone-700 pt-1 border-t border-violet-200/70">
+                      {(selectedTreeShadowFocus === 'cast' || selectedTreeShadowFocus === 'both') && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="w-2.5 h-2.5 rounded-full bg-violet-600 inline-block shrink-0" />
+                          <span>
+                            <strong>Ombre portée :</strong>{' '}
+                            {selectedTreeShadowFocusAnalysis.affectedTreesByCast.length > 0
+                              ? selectedTreeShadowFocusAnalysis.affectedTreesByCast
+                                  .slice(0, 3)
+                                  .map((imp) => `${imp.label} (-${imp.shadeImpactPct}%)`)
+                                  .join(', ')
+                              : "n'ombre aucun autre fruitier"}
+                          </span>
+                        </div>
+                      )}
+                      {(selectedTreeShadowFocus === 'received' || selectedTreeShadowFocus === 'both') && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="w-2.5 h-2.5 rounded-full bg-amber-600 inline-block shrink-0" />
+                          <span>
+                            <strong>Ombres reçues :</strong>{' '}
+                            {selectedTreeShadowFocusAnalysis.receivedSources.length > 0
+                              ? selectedTreeShadowFocusAnalysis.receivedSources
+                                  .slice(0, 3)
+                                  .map((s) => `${s.label} (-${s.contributionPct}%)`)
+                                  .join(', ')
+                              : 'aucune ombre portée sur cet arbre (100% soleil)'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
             <div className="print:block hidden mb-8">
               <h1 className="text-2xl font-serif font-bold text-stone-900 mb-2">Plan du Verger: {selectedTerrain?.value}</h1>
@@ -6750,7 +8939,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 {/* Sticky Top Ruler */}
                 <div
                   className="sticky top-0 z-20 h-5 bg-stone-50/95 backdrop-blur-xs border-b border-stone-300/80 select-none pointer-events-none print:hidden"
-                  style={{ width: canvasW }}
+                  style={{ width: canvasW + planOuterPadPx * 2, paddingLeft: planOuterPadPx }}
                 >
                   <svg width={canvasW} height={20} className="block overflow-visible">
                     {xTicks.map((cm) => {
@@ -6782,7 +8971,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 {/* Sticky Left Ruler */}
                 <div
                   className="sticky left-0 z-20 w-6 bg-stone-50/95 backdrop-blur-xs border-r border-stone-300/80 select-none pointer-events-none print:hidden"
-                  style={{ height: canvasH }}
+                  style={{ height: canvasH + planOuterPadPx * 2, paddingTop: planOuterPadPx }}
                 >
                   <svg width={24} height={canvasH} className="block overflow-visible">
                     {yTicks.map((cm) => {
@@ -6812,6 +9001,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   </svg>
                 </div>
 
+              <div style={{ padding: planOuterPadPx }} className="print:p-0">
               <div 
                 ref={containerRef}
                 onClick={handleCanvasClick}
@@ -6834,6 +9024,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               isAddingStructure ||
                               isMovingTree ||
                               isCopyingTree ||
+                              Boolean(simTree) ||
                               Boolean(redrawingStructureId) ||
                               Boolean(redrawingPolygonStructureId)
                             ? 'cursor-crosshair'
@@ -6934,6 +9125,689 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     />
                   )}
                 </svg>
+
+                {/* Shadow Projection Layer (Sun / North-South orientation, Selected Tree Focus, or Arbitrary Tree Simulation) */}
+                {(((showShadowsLayer || isAdvisorOpen || Boolean(simTree)) && activeVisualShadowShapes.length > 0) ||
+                  (isTreeShadowFocusActive && activeVisualShadowShapes.length > 0)) && (
+                  <svg
+                    width={canvasW}
+                    height={canvasH}
+                    className="absolute inset-0 pointer-events-none z-[2] overflow-visible"
+                  >
+                    {activeVisualShadowShapes.map((sh) => {
+                      const isCast = sh.role === 'cast';
+                      const isReceived = sh.role === 'received';
+                      const polyFill = isCast
+                        ? '#6d28d9'
+                        : sh.isTranslucent
+                          ? '#0284c7'
+                          : isReceived
+                            ? '#b45309'
+                            : '#0f172a';
+                      if (sh.kind === 'polygon' && sh.points && sh.points.length >= 3) {
+                        return (
+                          <polygon
+                            key={sh.id}
+                            points={sh.points.map((pt) => `${pt.x * zoom},${pt.y * zoom}`).join(' ')}
+                            fill={polyFill}
+                            fillOpacity={sh.opacity}
+                            stroke={isReceived ? (sh.isTranslucent ? '#0284c7' : '#92400e') : undefined}
+                            strokeWidth={isReceived ? 1 : undefined}
+                            strokeOpacity={isReceived ? 0.45 : undefined}
+                          />
+                        );
+                      }
+                      if (
+                        sh.kind === 'capsule' &&
+                        sh.cx !== undefined &&
+                        sh.cy !== undefined &&
+                        sh.tx !== undefined &&
+                        sh.ty !== undefined &&
+                        sh.r1 !== undefined &&
+                        sh.r2 !== undefined
+                      ) {
+                        const periodText =
+                          sh.periodTag === 'mid'
+                            ? 'Midi'
+                            : sh.periodTag === 'am'
+                              ? 'Matin'
+                              : sh.periodTag === 'pm'
+                                ? 'Ap.-midi'
+                                : '';
+                        return (
+                          <g key={sh.id}>
+                            <line
+                              x1={sh.cx * zoom}
+                              y1={sh.cy * zoom}
+                              x2={sh.tx * zoom}
+                              y2={sh.ty * zoom}
+                              stroke={polyFill}
+                              strokeOpacity={sh.opacity}
+                              strokeWidth={Math.max(4, (sh.r1 + sh.r2) * zoom)}
+                              strokeLinecap="round"
+                            />
+                            {isCast && zoom >= 0.14 && periodText && (
+                              <text
+                                x={sh.tx * zoom}
+                                y={sh.ty * zoom}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                                fontSize={9.5}
+                                fontWeight={700}
+                                fill="#4c1d95"
+                                stroke="#ffffff"
+                                strokeWidth={2.5}
+                                paintOrder="stroke"
+                              >
+                                {periodText}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      }
+                      return null;
+                    })}
+                  </svg>
+                )}
+
+                {/* Exterior Border Hedges (drawn strictly OUTSIDE interior terrain borders with organic foliage) */}
+                {(showBorderHedgesLayer || isEditingBorderHedges) && terrainEdges.length > 0 && (() => {
+                  const buildHedgeBushPath = (
+                    ax: number,
+                    ay: number,
+                    bx: number,
+                    by: number,
+                    ox: number,
+                    oy: number,
+                    thickPx: number
+                  ) => {
+                    const lenPx = Math.hypot(bx - ax, by - ay);
+                    const lobes = Math.max(3, Math.min(110, Math.round(lenPx / 15)));
+                    const bulge = Math.max(4, Math.min(8, thickPx * 0.28));
+                    const oBx = bx + ox * thickPx;
+                    const oBy = by + oy * thickPx;
+                    const parts: string[] = [
+                      `M ${ax.toFixed(1)} ${ay.toFixed(1)}`,
+                      `L ${bx.toFixed(1)} ${by.toFixed(1)}`,
+                      `L ${oBx.toFixed(1)} ${oBy.toFixed(1)}`,
+                    ];
+                    for (let i = 0; i < lobes; i++) {
+                      const t0 = 1 - i / lobes;
+                      const t1 = 1 - (i + 1) / lobes;
+                      const tm = (t0 + t1) / 2;
+                      const ex = ax + (bx - ax) * t1 + ox * thickPx;
+                      const ey = ay + (by - ay) * t1 + oy * thickPx;
+                      const cx = ax + (bx - ax) * tm + ox * (thickPx + bulge);
+                      const cy = ay + (by - ay) * tm + oy * (thickPx + bulge);
+                      parts.push(`Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+                    }
+                    parts.push('Z');
+                    return parts.join(' ');
+                  };
+
+                  const canClickPlacedHedge =
+                    !isMeasuring &&
+                    !repositioningMeasure &&
+                    !isAddingTree &&
+                    !isAddingStructure &&
+                    !isHandActive &&
+                    !isPanning;
+
+                  const openHedgeSegmentForEdit = (seg: BorderHedgeSegment) => {
+                    const ed = terrainEdges[seg.edgeIndex];
+                    const isFull = Boolean(ed && seg.startCm <= 1 && Math.abs(seg.endCm - ed.lengthCm) <= 5);
+                    setShowBorderHedgesLayer(true);
+                    setIsEditingBorderHedges(true);
+                    setSelectedBorderEdgeIndex(seg.edgeIndex);
+                    setEditingHedgeSegmentId(seg.id);
+                    setHedgeDraft({
+                      fullSide: isFull,
+                      startM: (seg.startCm / 100).toFixed(2),
+                      endM: (seg.endCm / 100).toFixed(2),
+                      heightCm: String(seg.heightCm),
+                      name: seg.name || '',
+                    });
+                  };
+
+                  const renderedHedges = borderHedges
+                    .map((seg) => {
+                      const edge = terrainEdges[seg.edgeIndex];
+                      if (!edge) return null;
+                      const startC = Math.max(0, Math.min(edge.lengthCm, seg.startCm));
+                      const endC = Math.max(0, Math.min(edge.lengthCm, seg.endCm));
+                      if (endC <= startC) return null;
+                      const pA = {
+                        x: edge.p1.x + edge.dirX * startC,
+                        y: edge.p1.y + edge.dirY * startC,
+                      };
+                      const pB = {
+                        x: edge.p1.x + edge.dirX * endC,
+                        y: edge.p1.y + edge.dirY * endC,
+                      };
+                      const ax = pA.x * zoom;
+                      const ay = pA.y * zoom;
+                      const bx = pB.x * zoom;
+                      const by = pB.y * zoom;
+                      const baseThickCm = Math.max(60, Math.min(135, Math.round(seg.heightCm * 0.3)));
+                      const thickPx = Math.max(baseThickCm * zoom, 18);
+                      const pathD = buildHedgeBushPath(ax, ay, bx, by, edge.outwardX, edge.outwardY, thickPx);
+                      const spanM = ((endC - startC) / 100).toFixed(1).replace('.', ',');
+                      const heightM = (seg.heightCm / 100).toFixed(1).replace('.', ',');
+                      const badgeCenterPx = {
+                        x: (ax + bx) / 2 + edge.outwardX * (thickPx * 0.55),
+                        y: (ay + by) / 2 + edge.outwardY * (thickPx * 0.55),
+                      };
+                      const isEditingThis = isEditingBorderHedges && editingHedgeSegmentId === seg.id;
+                      const isVerticalEdge = Math.abs(edge.outwardX) > 0.72;
+                      return {
+                        seg,
+                        edge,
+                        ax,
+                        ay,
+                        bx,
+                        by,
+                        thickPx,
+                        pathD,
+                        spanM,
+                        heightM,
+                        badgeCenterPx,
+                        isEditingThis,
+                        isVerticalEdge,
+                      };
+                    })
+                    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+                  const activeEditEdge = terrainEdges[selectedBorderEdgeIndex] || terrainEdges[0];
+                  const draftPreview = (() => {
+                    if (!isEditingBorderHedges || !activeEditEdge) return null;
+                    const maxM = activeEditEdge.lengthCm / 100;
+                    const rawStartCm = hedgeDraft.fullSide
+                      ? 0
+                      : Math.max(0, Math.min(activeEditEdge.lengthCm, Math.round((parseFloat(hedgeDraft.startM.replace(',', '.')) || 0) * 100)));
+                    const rawEndCm = hedgeDraft.fullSide
+                      ? activeEditEdge.lengthCm
+                      : Math.max(0, Math.min(activeEditEdge.lengthCm, Math.round((parseFloat(hedgeDraft.endM.replace(',', '.')) || maxM) * 100)));
+                    const sCm = Math.min(rawStartCm, rawEndCm);
+                    const eCm = Math.max(rawStartCm, rawEndCm);
+                    if (eCm - sCm < 15) return null;
+                    const draftH = Math.max(30, Number(hedgeDraft.heightCm) || 200);
+                    const ax = (activeEditEdge.p1.x + activeEditEdge.dirX * sCm) * zoom;
+                    const ay = (activeEditEdge.p1.y + activeEditEdge.dirY * sCm) * zoom;
+                    const bx = (activeEditEdge.p1.x + activeEditEdge.dirX * eCm) * zoom;
+                    const by = (activeEditEdge.p1.y + activeEditEdge.dirY * eCm) * zoom;
+                    const baseThickCm = Math.max(60, Math.min(135, Math.round(draftH * 0.3)));
+                    const thickPx = Math.max(baseThickCm * zoom, 18);
+                    return {
+                      ax,
+                      ay,
+                      bx,
+                      by,
+                      thickPx,
+                      pathD: buildHedgeBushPath(ax, ay, bx, by, activeEditEdge.outwardX, activeEditEdge.outwardY, thickPx),
+                      label: `Aperçu : ${(sCm / 100).toFixed(1)}–${(eCm / 100).toFixed(1)} m · H ${(draftH / 100).toFixed(1)} m`,
+                      midX: (ax + bx) / 2 + activeEditEdge.outwardX * (thickPx + 14),
+                      midY: (ay + by) / 2 + activeEditEdge.outwardY * (thickPx + 14),
+                    };
+                  })();
+
+                  return (
+                    <>
+                      {/* 1) Placed Exterior Hedges Foliage & Extent Layer */}
+                      <svg
+                        width={canvasW}
+                        height={canvasH}
+                        className="absolute inset-0 z-[5] overflow-visible pointer-events-none"
+                      >
+                        <defs>
+                          <pattern id="ext-hedge-foliage-pat" width="18" height="18" patternUnits="userSpaceOnUse">
+                            <rect width="18" height="18" fill="#15803d" />
+                            <circle cx="5" cy="5" r="4.5" fill="#166534" opacity="0.8" />
+                            <circle cx="13" cy="6" r="4" fill="#22c55e" opacity="0.55" />
+                            <circle cx="9" cy="13" r="4.5" fill="#14532d" opacity="0.7" />
+                            <circle cx="3" cy="14" r="3" fill="#4ade80" opacity="0.35" />
+                          </pattern>
+                          <pattern id="ext-hedge-foliage-pat-active" width="18" height="18" patternUnits="userSpaceOnUse">
+                            <rect width="18" height="18" fill="#047857" />
+                            <circle cx="5" cy="5" r="4.5" fill="#065f46" opacity="0.85" />
+                            <circle cx="13" cy="6" r="4" fill="#34d399" opacity="0.65" />
+                            <circle cx="9" cy="13" r="4.5" fill="#064e3b" opacity="0.75" />
+                          </pattern>
+                        </defs>
+
+                        {renderedHedges.map(({ seg, edge, ax, ay, bx, by, thickPx, pathD, isEditingThis }) => (
+                          <g key={`ext-hedge-shape-${seg.id}`}>
+                            {/* Subtle soft shadow base along outside edge */}
+                            <path
+                              d={pathD}
+                              fill={isEditingThis ? 'url(#ext-hedge-foliage-pat-active)' : 'url(#ext-hedge-foliage-pat)'}
+                              fillOpacity={0.94}
+                              stroke={isEditingThis ? '#f59e0b' : '#14532d'}
+                              strokeWidth={isEditingThis ? 2.5 : 1.75}
+                              strokeLinejoin="round"
+                              className={canClickPlacedHedge ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'}
+                              onClick={
+                                canClickPlacedHedge
+                                  ? (e) => {
+                                      e.stopPropagation();
+                                      openHedgeSegmentForEdit(seg);
+                                    }
+                                  : undefined
+                              }
+                            />
+                            {/* Crisp start/end boundary ticks showing exact portion covered */}
+                            <line
+                              x1={ax}
+                              y1={ay}
+                              x2={ax + edge.outwardX * (thickPx + 6)}
+                              y2={ay + edge.outwardY * (thickPx + 6)}
+                              stroke={isEditingThis ? '#f59e0b' : '#14532d'}
+                              strokeWidth={2}
+                            />
+                            <line
+                              x1={bx}
+                              y1={by}
+                              x2={bx + edge.outwardX * (thickPx + 6)}
+                              y2={by + edge.outwardY * (thickPx + 6)}
+                              stroke={isEditingThis ? '#f59e0b' : '#14532d'}
+                              strokeWidth={2}
+                            />
+                            {/* Crisp interior terrain contact border */}
+                            <line
+                              x1={ax}
+                              y1={ay}
+                              x2={bx}
+                              y2={by}
+                              stroke="#bbf7d0"
+                              strokeWidth={1.5}
+                              strokeDasharray="4 3"
+                            />
+                          </g>
+                        ))}
+                      </svg>
+
+                      {/* Readable HTML Pill Badges on Placed Hedges */}
+                      <div className="absolute inset-0 pointer-events-none z-[12]">
+                        {renderedHedges.map(({ seg, spanM, heightM, badgeCenterPx, isEditingThis, isVerticalEdge }) => (
+                          <button
+                            key={`ext-hedge-badge-${seg.id}`}
+                            type="button"
+                            onClick={(e) => {
+                              if (!canClickPlacedHedge) return;
+                              e.stopPropagation();
+                              openHedgeSegmentForEdit(seg);
+                            }}
+                            className={`absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full shadow-md border text-[10px] font-semibold whitespace-nowrap transition-transform ${
+                              canClickPlacedHedge ? 'pointer-events-auto cursor-pointer hover:scale-105' : 'pointer-events-none'
+                            } ${
+                              isEditingThis
+                                ? 'bg-amber-500 border-white text-white ring-2 ring-amber-300'
+                                : 'bg-emerald-950/90 border-emerald-300/80 text-white'
+                            }`}
+                            style={{
+                              left: badgeCenterPx.x,
+                              top: badgeCenterPx.y,
+                              transform: isVerticalEdge
+                                ? 'translate(-50%, -50%) rotate(-90deg)'
+                                : 'translate(-50%, -50%)',
+                            }}
+                            title={`Haie extérieure (Côté ${seg.edgeIndex + 1}) : ${spanM} m · Hauteur ${heightM} m — Cliquer pour modifier`}
+                          >
+                            <Shrub className="w-3 h-3 text-emerald-300 shrink-0" />
+                            <span>{seg.name ? seg.name : `Haie Côté ${seg.edgeIndex + 1}`}</span>
+                            <span className="opacity-80">· {spanM}m</span>
+                            <span className="px-1 py-0.2 rounded bg-white/15 font-mono">H {heightM}m</span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* 2) Interactive Côté 1..N Labels, Meter Graduations & Live Draft Preview */}
+                      {isEditingBorderHedges && (
+                        <>
+                          <svg
+                            width={canvasW}
+                            height={canvasH}
+                            className="absolute inset-0 z-[25] overflow-visible pointer-events-none"
+                          >
+                            {/* Live draft preview of the hedge currently configured in the form */}
+                            {draftPreview && activeEditEdge && (
+                              <g className="pointer-events-none">
+                                <path
+                                  d={draftPreview.pathD}
+                                  fill="rgba(245, 158, 11, 0.24)"
+                                  stroke="#d97706"
+                                  strokeWidth={2.25}
+                                  strokeDasharray="6 4"
+                                  strokeLinejoin="round"
+                                />
+                                <line
+                                  x1={draftPreview.ax}
+                                  y1={draftPreview.ay}
+                                  x2={draftPreview.ax + activeEditEdge.outwardX * (draftPreview.thickPx + 10)}
+                                  y2={draftPreview.ay + activeEditEdge.outwardY * (draftPreview.thickPx + 10)}
+                                  stroke="#d97706"
+                                  strokeWidth={2}
+                                />
+                                <line
+                                  x1={draftPreview.bx}
+                                  y1={draftPreview.by}
+                                  x2={draftPreview.bx + activeEditEdge.outwardX * (draftPreview.thickPx + 10)}
+                                  y2={draftPreview.by + activeEditEdge.outwardY * (draftPreview.thickPx + 10)}
+                                  stroke="#d97706"
+                                  strokeWidth={2}
+                                />
+                              </g>
+                            )}
+
+                            {/* All terrain edges clickable targets + selected edge meter ruler */}
+                            {terrainEdges.map((edge) => {
+                              const isSelEdge = selectedBorderEdgeIndex === edge.index;
+                              const lengthM = edge.lengthCm / 100;
+                              const pxPerM = 100 * zoom;
+                              const tickStepM = pxPerM >= 45 ? 1 : pxPerM >= 20 ? 2 : pxPerM >= 8 ? 5 : 10;
+                              const ticksM: number[] = [0];
+                              for (let m = tickStepM; m < lengthM - tickStepM * 0.35; m += tickStepM) {
+                                ticksM.push(m);
+                              }
+                              ticksM.push(Math.round(lengthM * 10) / 10);
+
+                              const startBadgeX = (edge.p1.x + edge.dirX * Math.min(90, edge.lengthCm * 0.14) + edge.inwardX * 16) * zoom;
+                              const startBadgeY = (edge.p1.y + edge.dirY * Math.min(90, edge.lengthCm * 0.14) + edge.inwardY * 16) * zoom;
+
+                              return (
+                                <g
+                                  key={`edge-hit-${edge.index}`}
+                                  className="pointer-events-auto cursor-pointer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    selectBorderEdgeForHedge(edge.index);
+                                  }}
+                                >
+                                  <line
+                                    x1={edge.p1.x * zoom}
+                                    y1={edge.p1.y * zoom}
+                                    x2={edge.p2.x * zoom}
+                                    y2={edge.p2.y * zoom}
+                                    stroke={isSelEdge ? '#059669' : '#0284c7'}
+                                    strokeWidth={isSelEdge ? 5 : 2.75}
+                                    strokeDasharray={isSelEdge ? undefined : '7 4'}
+                                    strokeOpacity={isSelEdge ? 0.98 : 0.72}
+                                  />
+                                  <line
+                                    x1={edge.p1.x * zoom}
+                                    y1={edge.p1.y * zoom}
+                                    x2={edge.p2.x * zoom}
+                                    y2={edge.p2.y * zoom}
+                                    stroke="transparent"
+                                    strokeWidth={26}
+                                  />
+
+                                  {isSelEdge && (
+                                    <g className="pointer-events-none">
+                                      {ticksM.map((mVal, ti) => {
+                                        const cmPos = Math.min(edge.lengthCm, mVal * 100);
+                                        const tx = (edge.p1.x + edge.dirX * cmPos) * zoom;
+                                        const ty = (edge.p1.y + edge.dirY * cmPos) * zoom;
+                                        const inX = tx + edge.inwardX * 9;
+                                        const inY = ty + edge.inwardY * 9;
+                                        const lblX = tx + edge.inwardX * 20;
+                                        const lblY = ty + edge.inwardY * 20;
+                                        return (
+                                          <g key={`tick-${edge.index}-${ti}`}>
+                                            <line
+                                              x1={tx}
+                                              y1={ty}
+                                              x2={inX}
+                                              y2={inY}
+                                              stroke="#065f46"
+                                              strokeWidth={ti === 0 || ti === ticksM.length - 1 ? 2.2 : 1.4}
+                                            />
+                                            <text
+                                              x={lblX}
+                                              y={lblY + 3}
+                                              textAnchor="middle"
+                                              fontSize={9.5}
+                                              fontFamily="ui-monospace, SFMono-Regular, monospace"
+                                              fontWeight="700"
+                                              fill="#065f46"
+                                            >
+                                              {Number.isInteger(mVal) ? `${mVal}m` : `${mVal.toFixed(1)}m`}
+                                            </text>
+                                          </g>
+                                        );
+                                      })}
+                                      <g transform={`translate(${startBadgeX}, ${startBadgeY})`}>
+                                        <rect
+                                          x={-22}
+                                          y={-9}
+                                          width={44}
+                                          height={18}
+                                          rx={9}
+                                          fill="#059669"
+                                          stroke="#ffffff"
+                                          strokeWidth={1.5}
+                                        />
+                                        <text
+                                          x={0}
+                                          y={3.5}
+                                          textAnchor="middle"
+                                          fontSize={9.5}
+                                          fontWeight="700"
+                                          fill="#ffffff"
+                                        >
+                                          0m ▶
+                                        </text>
+                                      </g>
+                                    </g>
+                                  )}
+                                </g>
+                              );
+                            })}
+                          </svg>
+
+                          {/* Crisp HTML Edge Badges (Côté 1, Côté 2...) + Draft Preview Badge */}
+                          <div className="absolute inset-0 pointer-events-none z-[26]">
+                            {terrainEdges.map((edge) => {
+                              const isSelEdge = selectedBorderEdgeIndex === edge.index;
+                              const inwardDistPx = isSelEdge ? 38 : 22;
+                              const bx = ((edge.p1.x + edge.p2.x) / 2) * zoom + edge.inwardX * inwardDistPx;
+                              const by = ((edge.p1.y + edge.p2.y) / 2) * zoom + edge.inwardY * inwardDistPx;
+                              return (
+                                <button
+                                  key={`edge-badge-${edge.index}`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    selectBorderEdgeForHedge(edge.index);
+                                  }}
+                                  className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2.5 py-1 rounded-full border-2 shadow-md text-[11px] font-bold whitespace-nowrap cursor-pointer transition-all ${
+                                    isSelEdge
+                                      ? 'bg-emerald-600 border-white text-white scale-105 ring-2 ring-emerald-300'
+                                      : 'bg-white/95 border-sky-500 text-sky-900 hover:bg-sky-50 hover:scale-105'
+                                  }`}
+                                  style={{ left: bx, top: by }}
+                                  title={`Cliquer pour sélectionner : ${edge.label}`}
+                                >
+                                  <span>Côté {edge.index + 1}</span>
+                                  <span className={isSelEdge ? 'text-emerald-100 font-mono text-[10px]' : 'text-sky-700 font-mono text-[10px]'}>
+                                    {(edge.lengthCm / 100).toFixed(2).replace('.', ',')} m
+                                  </span>
+                                </button>
+                              );
+                            })}
+
+                            {draftPreview && (
+                              <div
+                                className="absolute -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 rounded-full bg-amber-500 border border-white text-white text-[10px] font-bold shadow-md whitespace-nowrap"
+                                style={{ left: draftPreview.midX, top: draftPreview.midY }}
+                              >
+                                {draftPreview.label}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  );
+                })()}
+
+                {/* Exclusion Zones Layer (forbidding planting recommendations inside) */}
+                {(showExclusionZonesLayer || isAdvisorOpen) &&
+                  exclusionZonesInCurrentTerrain.map((zone) => {
+                    return zone.positions.map((p, idx) => {
+                      const widthCm = zone.width || 300;
+                      const heightCm = zone.height || 200;
+                      const width = widthCm * zoom;
+                      const height = heightCm * zoom;
+                      const hasPolygonShape = !zone.isCircular && Array.isArray(zone.shapePoints) && zone.shapePoints.length >= 3;
+                      const isCircularZone = Boolean(zone.isCircular) && !hasPolygonShape;
+                      const effectiveHeightCm = isCircularZone ? widthCm : heightCm;
+                      const effectiveHeight = effectiveHeightCm * zoom;
+                      const rotation = isCircularZone ? 0 : Number(zone.rotation) || 0;
+                      const isDragging = draggingStructureId === zone.id;
+                      const centerX = isDragging && mousePos ? mousePos.x : p.x * zoom;
+                      const centerY = isDragging && mousePos ? mousePos.y : p.y * zoom;
+                      const left = centerX - width / 2;
+                      const top = centerY - effectiveHeight / 2;
+
+                      const startZoneDrag = (e: React.MouseEvent) => {
+                        if (e.button === 1 || isHandActive || isEditingBorderHedges) return;
+                        if (isAddingStructure || Boolean(redrawingStructureId) || Boolean(redrawingPolygonStructureId)) return;
+                        e.stopPropagation();
+                        if (e.button !== 0 || isMeasuring || isPlanLocked || !containerRef.current) return;
+                        const rect = containerRef.current.getBoundingClientRect();
+                        const mx = e.clientX - rect.left;
+                        const my = e.clientY - rect.top;
+                        setDragOffset({ x: mx - p.x * zoom, y: my - p.y * zoom });
+                        setDragStartMousePos({ x: mx, y: my });
+                        setDraggingStructureId(zone.id);
+                        setHoveredPlanItem(null);
+                        setIsActuallyDragging(false);
+                      };
+
+                      const interactiveClass =
+                        isMeasuring || Boolean(repositioningMeasure) || isEditingBorderHedges
+                          ? 'pointer-events-none'
+                          : isPanning
+                            ? 'pointer-events-auto cursor-grabbing'
+                            : isHandActive
+                              ? 'pointer-events-auto cursor-grab'
+                              : isPlanLocked
+                                ? 'pointer-events-auto cursor-pointer'
+                                : 'pointer-events-auto cursor-move';
+
+                      return (
+                        <div
+                          key={`excl-${zone.id}-${idx}`}
+                          onMouseDown={hasPolygonShape ? undefined : startZoneDrag}
+                          onMouseEnter={
+                            hasPolygonShape
+                              ? undefined
+                              : () => {
+                                  if (!isMeasuring && !draggingStructureId && !draggingTreeId && !isPanning) {
+                                    setHoveredPlanItem({ kind: 'structure', structureId: zone.id, posIndex: idx });
+                                  }
+                                }
+                          }
+                          onMouseLeave={
+                            hasPolygonShape
+                              ? undefined
+                              : () => {
+                                  setHoveredPlanItem((prev) =>
+                                    prev?.kind === 'structure' && prev.structureId === zone.id && prev.posIndex === idx ? null : prev
+                                  );
+                                }
+                          }
+                          onClick={hasPolygonShape ? undefined : (e) => handleStructureClick(e, zone.id)}
+                          className={`absolute flex items-center justify-center ${hasPolygonShape ? 'pointer-events-none' : interactiveClass} ${isDragging ? 'z-30 opacity-70' : ''}`}
+                          style={{
+                            left,
+                            top,
+                            width,
+                            height: effectiveHeight,
+                            zIndex: isDragging ? 30 : 3,
+                            transform: rotation ? `rotate(${rotation}deg)` : undefined,
+                            transformOrigin: 'center center',
+                          }}
+                        >
+                          {hasPolygonShape ? (() => {
+                            const polyPts = zone.shapePoints!;
+                            const patId = `excl-pat-${zone.id.replace(/[^a-zA-Z0-9_-]/g, '')}-${idx}`;
+                            const anchor = getLocalPolygonLabelAnchor(polyPts, widthCm, heightCm);
+                            const anchorLeftPct = ((anchor.x + widthCm / 2) / Math.max(1, widthCm)) * 100;
+                            const anchorTopPct = ((anchor.y + heightCm / 2) / Math.max(1, heightCm)) * 100;
+                            const stepPx = Math.max(12, Math.round(26 / Math.max(0.25, zoom)));
+                            return (
+                              <div className="relative w-full h-full pointer-events-none">
+                                <svg
+                                  width={width}
+                                  height={height}
+                                  viewBox={`${-widthCm / 2} ${-heightCm / 2} ${widthCm} ${heightCm}`}
+                                  className="overflow-visible pointer-events-none block"
+                                >
+                                  <defs>
+                                    <pattern id={patId} width={stepPx} height={stepPx} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                                      <rect width={stepPx} height={stepPx} fill="rgba(220, 38, 38, 0.14)" />
+                                      <line x1="0" y1="0" x2="0" y2={stepPx} stroke="rgba(220, 38, 38, 0.34)" strokeWidth={Math.max(2, stepPx * 0.18)} />
+                                    </pattern>
+                                  </defs>
+                                  <polygon
+                                    points={polyPts.map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                                    fill={`url(#${patId})`}
+                                    stroke="#dc2626"
+                                    strokeWidth={2}
+                                    strokeDasharray="6 4"
+                                    vectorEffect="non-scaling-stroke"
+                                    className={interactiveClass}
+                                    onMouseDown={startZoneDrag}
+                                    onMouseEnter={() => {
+                                      if (!isMeasuring && !draggingStructureId && !draggingTreeId && !isPanning) {
+                                        setHoveredPlanItem({ kind: 'structure', structureId: zone.id, posIndex: idx });
+                                      }
+                                    }}
+                                    onMouseLeave={() => {
+                                      setHoveredPlanItem((prev) =>
+                                        prev?.kind === 'structure' && prev.structureId === zone.id && prev.posIndex === idx ? null : prev
+                                      );
+                                    }}
+                                    onClick={(e) => handleStructureClick(e, zone.id)}
+                                  />
+                                </svg>
+                                <span
+                                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-700/90 text-white text-[10px] font-semibold shadow-xs whitespace-normal break-words max-w-[140px] text-center"
+                                  style={{ left: `${anchorLeftPct}%`, top: `${anchorTopPct}%` }}
+                                >
+                                  <Ban className="w-3 h-3 shrink-0" />
+                                  <span>{zone.name || 'Zone interdite'}</span>
+                                </span>
+                              </div>
+                            );
+                          })() : (
+                            <div
+                              className={`w-full h-full flex items-center justify-center border-2 border-dashed border-red-600 ${
+                                isCircularZone ? 'rounded-full' : 'rounded-lg'
+                              }`}
+                              style={{
+                                backgroundImage:
+                                  'repeating-linear-gradient(45deg, rgba(220,38,38,0.16) 0, rgba(220,38,38,0.16) 8px, rgba(254,226,226,0.22) 8px, rgba(254,226,226,0.22) 16px)',
+                              }}
+                            >
+                              <div className="flex flex-col items-center gap-0.5 px-1.5 py-0.5 rounded bg-red-700/90 text-white text-[10px] font-semibold shadow-xs whitespace-normal break-words max-w-[calc(100%-8px)] text-center">
+                                <span className="inline-flex items-center gap-1">
+                                  <Ban className="w-3 h-3 shrink-0" />
+                                  <span>{zone.name || 'Zone interdite'}</span>
+                                </span>
+                                {isCircularZone && width >= 46 && (
+                                  <span className="text-[9px] font-mono text-red-100 leading-none">
+                                    Ø {formatMetersLabel(widthCm)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    });
+                  })}
 
                 {/* 4-Corner Perspective Warp Handles (when active in background calibration) */}
                 {hasBgImage && isBgCalibrating && isBgWarpMode && (
@@ -7111,23 +9985,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             String(rawColor).toLowerCase()
                           );
                           const baseFill =
-                            visualMeta.kind === 'water'
+                            visualMeta.kind === 'greenhouse'
                               ? isDefNeutral
-                                ? 'rgba(125, 211, 252, 0.56)'
-                                : `${rawColor}52`
-                              : visualMeta.kind === 'hedge'
+                                ? 'rgba(224, 242, 254, 0.44)'
+                                : `${rawColor}2e`
+                              : visualMeta.kind === 'water'
                                 ? isDefNeutral
-                                  ? 'rgba(74, 222, 128, 0.36)'
+                                  ? 'rgba(125, 211, 252, 0.56)'
                                   : `${rawColor}52`
-                                : visualMeta.kind === 'wood'
+                                : visualMeta.kind === 'hedge'
                                   ? isDefNeutral
-                                    ? 'rgba(217, 119, 6, 0.34)'
-                                    : `${rawColor}56`
-                                  : visualMeta.kind === 'path'
+                                    ? 'rgba(74, 222, 128, 0.36)'
+                                    : `${rawColor}52`
+                                  : visualMeta.kind === 'wood'
                                     ? isDefNeutral
-                                      ? 'rgba(214, 211, 209, 0.64)'
-                                      : `${rawColor}48`
-                                    : `${rawColor}78`;
+                                      ? 'rgba(217, 119, 6, 0.34)'
+                                      : `${rawColor}56`
+                                    : visualMeta.kind === 'path'
+                                      ? isDefNeutral
+                                        ? 'rgba(214, 211, 209, 0.64)'
+                                        : `${rawColor}48`
+                                      : `${rawColor}78`;
                           const anchor = getLocalPolygonLabelAnchor(polyPts, widthCm, heightCm);
                           const anchorLeftPct = ((anchor.x + widthCm / 2) / Math.max(1, widthCm)) * 100;
                           const anchorTopPct = ((anchor.y + heightCm / 2) / Math.max(1, heightCm)) * 100;
@@ -7160,6 +10038,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                     patternTransform={visualMeta.kind === 'building' ? 'rotate(45)' : undefined}
                                   >
                                     <rect width={stepPx} height={stepPx} fill={baseFill} />
+                                    {visualMeta.kind === 'greenhouse' && (
+                                      <line
+                                        x1="0"
+                                        y1={stepPx / 2}
+                                        x2={stepPx}
+                                        y2={stepPx / 2}
+                                        stroke="rgba(2, 132, 199, 0.32)"
+                                        strokeWidth={Math.max(1.5, stepPx * 0.1)}
+                                      />
+                                    )}
                                     {visualMeta.kind === 'building' && (
                                       <line
                                         x1="0"
@@ -7236,7 +10124,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 ${
                                     width < 72 ? 'text-[9.5px]' : 'text-[11px]'
                                   } font-semibold px-1.5 py-0.5 rounded shadow-xs text-center leading-snug max-w-[140px] whitespace-normal break-words [overflow-wrap:anywhere] ${
-                                    visualMeta.kind === 'water' || visualMeta.kind === 'path'
+                                    visualMeta.kind === 'water' || visualMeta.kind === 'path' || visualMeta.kind === 'greenhouse'
                                       ? 'text-stone-900 bg-white/80 backdrop-blur-[1px] border border-white/80'
                                       : 'text-white bg-stone-900/50 backdrop-blur-[1px]'
                                   }`}
@@ -7275,7 +10163,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 structure.name && (
                                   <span
                                     className={`${width < 72 ? 'text-[9.5px]' : 'text-[11px]'} font-semibold px-1.5 py-0.5 rounded shadow-xs text-center leading-snug max-w-[calc(100%-6px)] whitespace-normal break-words [overflow-wrap:anywhere] ${
-                                      visualMeta.kind === 'water' || visualMeta.kind === 'path'
+                                      visualMeta.kind === 'water' || visualMeta.kind === 'path' || visualMeta.kind === 'greenhouse'
                                         ? 'text-stone-900 bg-white/75 backdrop-blur-[1px] border border-white/80'
                                         : 'text-white bg-stone-900/45 backdrop-blur-[1px]'
                                     }`}
@@ -7304,6 +10192,89 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     );
                   });
                 })}
+
+                {/* Render Non-Fruit Shade Trees Layer */}
+                {showShadeTreesLayer &&
+                  shadeTreesInCurrentTerrain.map((shadeTree) => {
+                    return shadeTree.positions.map((p, idx) => {
+                      const diameterCm = Math.max(40, Number(shadeTree.width) || 600);
+                      const diameterPx = diameterCm * zoom;
+                      const vHeightCm = resolveStructureHeightCm(shadeTree);
+                      const isDragging = draggingStructureId === shadeTree.id;
+                      const centerX = isDragging && mousePos ? mousePos.x : p.x * zoom;
+                      const centerY = isDragging && mousePos ? mousePos.y : p.y * zoom;
+                      const left = centerX - diameterPx / 2;
+                      const top = centerY - diameterPx / 2;
+                      const baseColor = shadeTree.color || '#3f6212';
+
+                      const startShadeDrag = (e: React.MouseEvent) => {
+                        if (e.button === 1 || isHandActive || isEditingBorderHedges) return;
+                        if (isAddingStructure || Boolean(redrawingStructureId) || Boolean(redrawingPolygonStructureId)) return;
+                        e.stopPropagation();
+                        if (e.button !== 0 || isMeasuring || isPlanLocked || !containerRef.current) return;
+                        const rect = containerRef.current.getBoundingClientRect();
+                        const mx = e.clientX - rect.left;
+                        const my = e.clientY - rect.top;
+                        setDragOffset({ x: mx - p.x * zoom, y: my - p.y * zoom });
+                        setDragStartMousePos({ x: mx, y: my });
+                        setDraggingStructureId(shadeTree.id);
+                        setHoveredPlanItem(null);
+                        setIsActuallyDragging(false);
+                      };
+
+                      return (
+                        <div
+                          key={`shade-tree-${shadeTree.id}-${idx}`}
+                          onMouseDown={startShadeDrag}
+                          onMouseEnter={() => {
+                            if (!isMeasuring && !draggingStructureId && !draggingTreeId && !isPanning) {
+                              setHoveredPlanItem({ kind: 'structure', structureId: shadeTree.id, posIndex: idx });
+                            }
+                          }}
+                          onMouseLeave={() => {
+                            setHoveredPlanItem((prev) =>
+                              prev?.kind === 'structure' && prev.structureId === shadeTree.id && prev.posIndex === idx ? null : prev
+                            );
+                          }}
+                          onClick={(e) => handleStructureClick(e, shadeTree.id)}
+                          className={`absolute rounded-full flex items-center justify-center transition-shadow group ${
+                            isMeasuring || Boolean(repositioningMeasure) || isEditingBorderHedges
+                              ? 'pointer-events-none cursor-crosshair'
+                              : isPanning
+                                ? 'cursor-grabbing hover:z-10'
+                                : isHandActive
+                                  ? 'cursor-grab hover:z-10'
+                                  : isPlanLocked
+                                    ? 'cursor-pointer hover:z-10'
+                                    : 'cursor-move hover:z-10'
+                          } ${isDragging ? 'z-30 opacity-70' : ''}`}
+                          style={{
+                            left,
+                            top,
+                            width: diameterPx,
+                            height: diameterPx,
+                            zIndex: isDragging ? 30 : 6,
+                            background: `radial-gradient(circle, ${baseColor}42 0%, ${baseColor}22 68%, ${baseColor}14 100%)`,
+                            border: `2px dashed ${baseColor}`,
+                          }}
+                        >
+                          <div
+                            className="w-7 h-7 rounded-full flex items-center justify-center shadow-sm border border-white/90"
+                            style={{ backgroundColor: baseColor }}
+                          >
+                            <TreePine className="w-4 h-4 text-white" />
+                          </div>
+                          {showTreeNames && !isDragging && (
+                            <span
+                              className="pointer-events-none absolute -bottom-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-stone-900/80 text-white text-[10px] font-medium whitespace-nowrap shadow-xs"
+                            >
+                              {shadeTree.name || "Arbre d'ombrage"} · H {formatMetersLabel(vHeightCm)}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    });
+                  })}
 
                 {/* Render trees */}
                 {(() => {
@@ -7404,13 +10375,48 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               ? varietyTrimmed
                               : `${speciesTrimmed} · ${varietyTrimmed}`
                             : speciesTrimmed || varietyTrimmed || '';
+                        const shadeRisk = shadeRiskMap.get(tree.id);
+                        const shadeRiskMatchesFilter =
+                          showShadeRiskFilter &&
+                          shadeRisk &&
+                          shadeRiskLevelRank(shadeRisk.riskLevel) >= shadeRiskLevelRank(shadeRiskMinLevel);
+                        const isShadeRiskDimmed = showShadeRiskFilter && !shadeRiskMatchesFilter;
+                        const focusCastImpact = castImpactByTreeId.get(tree.id);
+                        const focusReceivedSource = receivedSourceMap.get(tree.id);
+                        const simImpact = simImpactByTreeId.get(tree.id);
+                        const isShadowFocusDimmed =
+                          isTreeShadowFocusActive &&
+                          !isSelected &&
+                          !focusCastImpact &&
+                          !focusReceivedSource;
+                        const shadowFocusRingClass = !isSelected
+                          ? simImpact
+                            ? simImpact.becomesRisky
+                              ? 'ring-[3px] ring-red-600 ring-offset-1 z-10'
+                              : 'ring-[3px] ring-violet-600 ring-offset-1 z-10'
+                            : focusCastImpact
+                              ? 'ring-[3px] ring-violet-600 ring-offset-1 z-10'
+                              : focusReceivedSource
+                                ? 'ring-[3px] ring-amber-600 ring-offset-1 z-10'
+                                : ''
+                          : '';
+                        const shadeRiskRingClass = shadeRiskMatchesFilter && !isSelected
+                          ? shadeRisk.riskLevel === 'critical'
+                            ? 'ring-[3px] ring-red-600 ring-offset-1 z-10'
+                            : shadeRisk.riskLevel === 'high'
+                              ? 'ring-[3px] ring-orange-500 ring-offset-1 z-10'
+                              : shadeRisk.riskLevel === 'moderate'
+                                ? 'ring-2 ring-amber-400 ring-offset-1 z-10'
+                                : 'ring-2 ring-yellow-400 ring-offset-1 z-10'
+                          : '';
                         const shouldShowName =
                           showTreeNames &&
                           !showPollinationLayer &&
                           !isPollinationDimmed &&
                           !isLegendDimmed &&
+                          !isShadeRiskDimmed &&
                           Boolean(displayTreeLabel) &&
-                          (canopyPx >= 15 || isSelected || isLegendHighlighted);
+                          (canopyPx >= 15 || isSelected || isLegendHighlighted || shadeRiskMatchesFilter || Boolean(focusCastImpact) || Boolean(focusReceivedSource) || Boolean(simImpact));
 
                         return (
                           <div
@@ -7452,16 +10458,23 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             } ${
                               isSelected
                                 ? 'ring-2 ring-emerald-500 ring-offset-1 z-10 scale-105'
-                                : partnerRingClass || legendHighlightRing
+                                : shadowFocusRingClass || shadeRiskRingClass || partnerRingClass || legendHighlightRing
                             } ${isOverlappingWithGhost ? 'ring-2 ring-red-500 ring-offset-1 z-20 animate-pulse' : ''} ${draggingTreeId === tree.id ? 'opacity-0' : ''}`}
                             style={{
                               left,
                               top,
                               width: canopyPx,
                               height: canopyPx,
-                              zIndex: isSelected ? 12 : 6,
-                              opacity: isLegendDimmed ? 0.22 : isPollinationDimmed ? 0.38 : 1,
-                              filter: isLegendDimmed ? 'grayscale(55%)' : undefined,
+                              zIndex: isSelected ? 12 : (shadeRiskMatchesFilter || focusCastImpact || focusReceivedSource) ? 10 : 6,
+                              opacity:
+                                isLegendDimmed || isShadeRiskDimmed
+                                  ? 0.25
+                                  : isShadowFocusDimmed
+                                    ? 0.42
+                                    : isPollinationDimmed
+                                      ? 0.38
+                                      : 1,
+                              filter: isLegendDimmed || isShadeRiskDimmed ? 'grayscale(55%)' : undefined,
                               background: isOverlappingWithGhost
                                 ? 'rgba(239, 68, 68, 0.22)'
                                 : `radial-gradient(circle at 34% 30%, rgba(255,255,255,0.34) 0%, ${customColor}44 28%, ${customColor}28 64%, ${customColor}12 88%, ${customColor}08 100%)`,
@@ -7576,6 +10589,47 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 <AlertTriangle className="w-2.5 h-2.5" />
                               </div>
                             )}
+                            {shadeRiskMatchesFilter && shadeRisk && (
+                              <div
+                                className={`pointer-events-none absolute -top-2.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-full text-[9px] font-bold shadow-sm border border-white whitespace-nowrap z-25 ${
+                                  shadeRisk.riskLevel === 'critical'
+                                    ? 'bg-red-600 text-white'
+                                    : shadeRisk.riskLevel === 'high'
+                                      ? 'bg-orange-500 text-white'
+                                      : shadeRisk.riskLevel === 'moderate'
+                                        ? 'bg-amber-400 text-stone-950'
+                                        : 'bg-yellow-300 text-stone-900'
+                                }`}
+                              >
+                                {shadeRisk.riskLevel === 'critical'
+                                  ? 'Critique'
+                                  : shadeRisk.riskLevel === 'high'
+                                    ? 'Élevé'
+                                    : shadeRisk.riskLevel === 'moderate'
+                                      ? 'Modéré'
+                                      : 'Léger'}{' '}
+                                · {shadeRisk.sunExposurePct}%☀
+                              </div>
+                            )}
+                            {simImpact && (
+                              <div
+                                className={`pointer-events-none absolute -top-2.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-full text-[9px] font-bold shadow-sm border border-white whitespace-nowrap z-25 ${
+                                  simImpact.becomesRisky ? 'bg-red-600 text-white' : 'bg-violet-700 text-white'
+                                }`}
+                              >
+                                -{simImpact.addedShadePct}% → {simImpact.afterSunPct}%☀
+                              </div>
+                            )}
+                            {!isSelected && !simImpact && focusCastImpact && (
+                              <div className="pointer-events-none absolute -top-2.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-full text-[9px] font-bold shadow-sm border border-white whitespace-nowrap z-25 bg-violet-600 text-white">
+                                Ombré -{focusCastImpact.shadeImpactPct}%
+                              </div>
+                            )}
+                            {!isSelected && !simImpact && !focusCastImpact && focusReceivedSource && (
+                              <div className="pointer-events-none absolute -top-2.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-full text-[9px] font-bold shadow-sm border border-white whitespace-nowrap z-25 bg-amber-600 text-white">
+                                Ombre -{focusReceivedSource.contributionPct}%
+                              </div>
+                            )}
                             {tree.isLocked && (
                               <div className="absolute -top-1 -right-1 bg-amber-500 text-white p-0.5 rounded-full shadow-sm z-20">
                                 <Lock className="w-2.5 h-2.5" />
@@ -7647,6 +10701,54 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   })
                                 )
                               )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Interactive draggable circle for free shadow tree simulation */}
+                      {simTree && (() => {
+                        const simPx = Math.max(18, simTree.spacingCm * zoom);
+                        const simBadge = Math.max(14, Math.min(30, Math.round(simPx * 0.28)));
+                        return (
+                          <div
+                            onMouseDown={(e) => {
+                              if (e.button !== 0 || isHandActive || isMeasuring || !containerRef.current) return;
+                              e.stopPropagation();
+                              const rect = containerRef.current.getBoundingClientRect();
+                              const mx = e.clientX - rect.left;
+                              const my = e.clientY - rect.top;
+                              simTreeDragOffsetRef.current = {
+                                x: mx - simTree.x * zoom,
+                                y: my - simTree.y * zoom,
+                              };
+                              setIsDraggingSimTree(true);
+                              setIsActuallyDragging(false);
+                              setHoveredPlanItem(null);
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            className={`absolute rounded-full flex items-center justify-center z-30 shadow-lg ${
+                              isDraggingSimTree ? 'cursor-grabbing ring-4 ring-violet-300/60' : 'cursor-grab hover:ring-2 hover:ring-violet-400'
+                            }`}
+                            style={{
+                              left: simTree.x * zoom - simPx / 2,
+                              top: simTree.y * zoom - simPx / 2,
+                              width: simPx,
+                              height: simPx,
+                              background:
+                                'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.42) 0%, rgba(124,58,237,0.28) 45%, rgba(109,40,217,0.14) 100%)',
+                              border: '2.5px dashed #6d28d9',
+                            }}
+                            title="Glisser pour déplacer l'arbre simulé"
+                          >
+                            <div
+                              className="rounded-full bg-violet-700 text-white flex items-center justify-center shadow-sm border-2 border-white"
+                              style={{ width: simBadge, height: simBadge }}
+                            >
+                              <TreePine className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="pointer-events-none absolute -bottom-6 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-violet-900/95 text-white text-[10px] font-semibold whitespace-nowrap shadow-sm border border-violet-400/50">
+                              {simTree.name || 'Arbre simulé'} · Ø {formatMetersLabel(simTree.spacingCm)} · H {formatMetersLabel(simTree.heightCm)}
                             </div>
                           </div>
                         );
@@ -8135,6 +11237,91 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         );
                       })()}
 
+                      {/* Advisor Heatmap & #1..#5 Interactive Pins */}
+                      {isAdvisorOpen && advisorAnalysis && (
+                        <>
+                          <svg
+                            width={canvasW}
+                            height={canvasH}
+                            className="absolute inset-0 pointer-events-none z-[15] overflow-visible"
+                          >
+                            {advisorAnalysis.cells
+                              .filter((c) => c.valid)
+                              .map((c, idx) => {
+                                const fill =
+                                  c.score >= 78
+                                    ? '#16a34a'
+                                    : c.score >= 58
+                                      ? '#65a30d'
+                                      : c.score >= 38
+                                        ? '#d97706'
+                                        : '#ea580c';
+                                const opacity =
+                                  c.score >= 78 ? 0.28 : c.score >= 58 ? 0.2 : c.score >= 38 ? 0.14 : 0.08;
+                                return (
+                                  <rect
+                                    key={`adv-cell-${idx}`}
+                                    x={(c.x - c.stepCm / 2) * zoom}
+                                    y={(c.y - c.stepCm / 2) * zoom}
+                                    width={c.stepCm * zoom}
+                                    height={c.stepCm * zoom}
+                                    fill={fill}
+                                    fillOpacity={opacity}
+                                  />
+                                );
+                              })}
+                            {(() => {
+                              const selRec =
+                                advisorAnalysis.recommendations.find((r) => r.rank === selectedAdvisorRank) ||
+                                advisorAnalysis.recommendations[0];
+                              if (!selRec) return null;
+                              const candRadiusPx = ((Math.max(40, advisorSpec.spacingCm) / 2) * zoom);
+                              return (
+                                <circle
+                                  cx={selRec.x * zoom}
+                                  cy={selRec.y * zoom}
+                                  r={candRadiusPx}
+                                  fill="rgba(245, 158, 11, 0.12)"
+                                  stroke="#d97706"
+                                  strokeWidth={2.5}
+                                  strokeDasharray="6 4"
+                                />
+                              );
+                            })()}
+                          </svg>
+
+                          {advisorAnalysis.recommendations.map((rec) => {
+                            const isSel = selectedAdvisorRank === rec.rank;
+                            return (
+                              <button
+                                key={`adv-pin-${rec.rank}`}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedAdvisorRank(rec.rank);
+                                }}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePlaceTreeAtAdvisorSpot(rec.x, rec.y);
+                                }}
+                                className={`absolute z-[25] -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 px-2 py-1 rounded-full border-2 shadow-lg text-xs font-bold transition-transform cursor-pointer ${
+                                  isSel
+                                    ? 'bg-amber-500 border-white text-white scale-110 ring-2 ring-amber-400'
+                                    : rec.rank === 1
+                                      ? 'bg-emerald-600 border-white text-white hover:scale-105'
+                                      : 'bg-white/95 border-amber-500 text-amber-950 hover:scale-105'
+                                }`}
+                                style={{ left: rec.x * zoom, top: rec.y * zoom }}
+                                title={`#${rec.rank} (${rec.score}/100 · Soleil ${rec.sunExposurePct}%) — Clic pour inspecter · Double-clic pour poser`}
+                              >
+                                <span>#{rec.rank}</span>
+                                <span className="text-[10px] opacity-90">{rec.score}</span>
+                              </button>
+                            );
+                          })}
+                        </>
+                      )}
+
                       {/* Render ghost element */}
                       {mousePos &&
                         !isMeasuring &&
@@ -8159,6 +11346,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 !draggingTreeId &&
                                 !draggingStructureId &&
                                 newStructure.type !== 'landmark' &&
+                                newStructure.type !== 'shade_tree' &&
                                 (structurePlacementMode === 'uShape' || structurePlacementMode === 'lShape')
                               ? structurePlacementMode === 'uShape'
                                 ? buildUShapePoints(newStructure.width || 900, newStructure.height || 700, uShapeArmCm)
@@ -8202,32 +11390,37 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 transformOrigin: 'center center',
                               } : draggingStructureId ? (() => {
                                 const structure = structures?.find(s => s.id === draggingStructureId);
+                                const isCircle = structure?.type === 'shade_tree' || Boolean(structure?.isCircular);
                                 const wPx = (structure?.width || 200) * zoom;
-                                const hPx = Math.max(5, (structure?.height || 200) * zoom);
-                                const rot = structure?.type === 'landmark' ? 0 : (Number(structure?.rotation) || 0);
+                                const hPx = isCircle ? wPx : Math.max(5, (structure?.height || 200) * zoom);
+                                const rot = structure?.type === 'landmark' || isCircle ? 0 : (Number(structure?.rotation) || 0);
                                 return {
                                   left: mousePos.x - wPx / 2,
                                   top: mousePos.y - hPx / 2,
                                   width: wPx,
                                   height: hPx,
-                                  backgroundColor: `${structure?.color || '#78716c'}60`,
+                                  backgroundColor: `${structure?.color || '#78716c'}45`,
                                   border: `2px dashed ${structure?.color || '#78716c'}`,
-                                  borderRadius: hPx < 22 ? '4px' : '8px',
+                                  borderRadius: isCircle ? '50%' : hPx < 22 ? '4px' : '8px',
                                   transform: rot ? `rotate(${rot}deg)` : undefined,
                                   transformOrigin: 'center center',
                                 };
                               })() : isAddingStructure ? (() => {
+                                const isCircle =
+                                  newStructure.type === 'shade_tree' ||
+                                  (newStructure.type === 'exclusion_zone' &&
+                                    (structurePlacementMode === 'circle' || Boolean(newStructure.isCircular)));
                                 const wPx = (newStructure.width || 200) * zoom;
-                                const hPx = Math.max(5, (newStructure.height || 200) * zoom);
-                                const rot = newStructure.type === 'landmark' ? 0 : (Number(newStructure.rotation) || 0);
+                                const hPx = isCircle ? wPx : Math.max(5, (newStructure.height || 200) * zoom);
+                                const rot = newStructure.type === 'landmark' || isCircle ? 0 : (Number(newStructure.rotation) || 0);
                                 return {
                                   left: mousePos.x - wPx / 2,
                                   top: mousePos.y - hPx / 2,
                                   width: wPx,
                                   height: hPx,
-                                  backgroundColor: `${newStructure.color}60`,
+                                  backgroundColor: `${newStructure.color}45`,
                                   border: `2px dashed ${newStructure.color}`,
-                                  borderRadius: hPx < 22 ? '4px' : '8px',
+                                  borderRadius: isCircle ? '50%' : hPx < 22 ? '4px' : '8px',
                                   transform: rot ? `rotate(${rot}deg)` : undefined,
                                   transformOrigin: 'center center',
                                 };
@@ -10076,6 +13269,36 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                     : `${partnerInfo.qualityLabel} · ${formatMetersLabel(partnerInfo.distanceCm)}`}
                                 </div>
                               )}
+                              {(() => {
+                                const risk = shadeRiskMap.get(tree.id);
+                                if (!risk) return null;
+                                const riskCls =
+                                  risk.riskLevel === 'critical'
+                                    ? 'bg-red-50 border-red-200 text-red-700'
+                                    : risk.riskLevel === 'high'
+                                      ? 'bg-orange-50 border-orange-200 text-orange-700'
+                                      : risk.riskLevel === 'moderate'
+                                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                        : 'bg-emerald-50 border-emerald-200 text-emerald-700';
+                                return (
+                                  <div className={`col-span-2 text-[10.5px] font-semibold border rounded-md px-1.5 py-1 mt-0.5 space-y-0.5 ${riskCls}`}>
+                                    <div>
+                                      ☀ {risk.sunExposurePct}% soleil · Ombre : {risk.shadePct}%
+                                    </div>
+                                    <div>
+                                      Déficit soleil : {risk.deficitPct > 0 ? `-${risk.deficitPct}%` : '0%'}{' '}
+                                      <span className="font-normal opacity-85">
+                                        (cible ≥ {risk.recommendedMinSunPct}% · {risk.riskLabel})
+                                      </span>
+                                    </div>
+                                    {risk.mainSources.length > 0 && (
+                                      <div className="text-[9.5px] font-normal opacity-90 leading-tight">
+                                        Source principale : {risk.mainSources[0].label} (H {formatMetersLabel(risk.mainSources[0].heightCm)} · -{risk.mainSources[0].contributionPct}%)
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                               {(tree.comments || notesCount > 0) && (
                                 <div className="col-span-2 text-[10.5px] text-stone-500 truncate mt-0.5">
                                   {tree.comments ? tree.comments : `${notesCount} note${notesCount > 1 ? 's' : ''}`}
@@ -10094,19 +13317,24 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     }
 
                     if (hoveredPlanItem.kind === 'structure') {
-                      const structure = structuresInCurrentTerrain.find(
+                      const structure = allStructuresInCurrentTerrain.find(
                         (s) => s.id === hoveredPlanItem.structureId
                       );
                       const pos = structure?.positions?.[hoveredPlanItem.posIndex];
                       if (!structure || !pos) return null;
 
                       const isLandmark = structure.type === 'landmark';
+                      const isShadeTree = structure.type === 'shade_tree';
+                      const isExclusionZone = structure.type === 'exclusion_zone';
+                      const isCircularShape = isShadeTree || (isExclusionZone && Boolean(structure.isCircular));
                       const visualMeta = getStructureVisualMeta(structure, false);
+                      const shadowProfile = resolveStructureShadowProfile(structure);
                       const typeLabel = visualMeta.typeLabel;
-                      const rotation = isLandmark ? 0 : Number(structure.rotation) || 0;
+                      const rotation = isLandmark || isCircularShape ? 0 : Number(structure.rotation) || 0;
+                      const structHeightCm = resolveStructureHeightCm(structure);
                       const visualH = isLandmark
                         ? (structure.height || 40) * zoom
-                        : Math.max(10, (structure.height || 200) * zoom);
+                        : Math.max(10, (isCircularShape ? (structure.width || (isShadeTree ? 600 : 400)) : (structure.height || 200)) * zoom);
                       const cx = clampX((Number(pos.x) || 0) * zoom);
                       const topEdge = (Number(pos.y) || 0) * zoom - visualH / 2;
                       const bottomEdge = (Number(pos.y) || 0) * zoom + visualH / 2;
@@ -10115,17 +13343,23 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       const StructIcon =
                         isLandmark && structure.icon && ICON_MAP[structure.icon as keyof typeof ICON_MAP]
                           ? ICON_MAP[structure.icon as keyof typeof ICON_MAP]
-                          : visualMeta.kind === 'water'
-                            ? Droplets
-                            : visualMeta.kind === 'hedge'
-                              ? Shrub
-                              : visualMeta.kind === 'path' || visualMeta.kind === 'wood'
-                                ? Grid3X3
-                                : visualMeta.kind === 'fence' || visualMeta.kind === 'wall'
-                                  ? Ruler
-                                  : isLandmark
-                                    ? MapPin
-                                    : Home;
+                          : isShadeTree
+                            ? TreePine
+                            : isExclusionZone
+                              ? Ban
+                              : visualMeta.kind === 'greenhouse'
+                                ? Sun
+                                : visualMeta.kind === 'water'
+                                  ? Droplets
+                                  : visualMeta.kind === 'hedge'
+                                    ? Shrub
+                                    : visualMeta.kind === 'path' || visualMeta.kind === 'wood'
+                                      ? Grid3X3
+                                      : visualMeta.kind === 'fence' || visualMeta.kind === 'wall'
+                                        ? Ruler
+                                        : isLandmark
+                                          ? MapPin
+                                          : Home;
 
                       return (
                         <div
@@ -10163,10 +13397,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             <div className="mt-2 pt-2 border-t border-stone-100 grid grid-cols-2 gap-x-2.5 gap-y-1 text-[11px]">
                               {!isLandmark && (
                                 <div className="col-span-2">
-                                  <span className="text-stone-400">Dimensions : </span>
-                                  <span className="font-mono font-semibold text-stone-800">
-                                    {formatMetersLabel(structure.width || 0)} × {formatMetersLabel(structure.height || 0)}
+                                  <span className="text-stone-400">
+                                    {isCircularShape ? 'Envergure : ' : 'Dimensions : '}
                                   </span>
+                                  <span className="font-mono font-semibold text-stone-800">
+                                    {isCircularShape
+                                      ? `Ø ${formatMetersLabel(structure.width || (isShadeTree ? 600 : 400))}`
+                                      : `${formatMetersLabel(structure.width || 0)} × ${formatMetersLabel(structure.height || 0)}`}
+                                  </span>
+                                </div>
+                              )}
+                              {structHeightCm > 0 && (
+                                <div className="col-span-2">
+                                  <span className="text-stone-400">Hauteur verticale : </span>
+                                  <span className="font-mono font-semibold text-stone-800">
+                                    {formatMetersLabel(structHeightCm)}
+                                  </span>
+                                </div>
+                              )}
+                              {structHeightCm > 0 && shadowProfile.isTranslucent && (
+                                <div className="col-span-2 text-sky-700 font-medium">
+                                  Translucide (~{shadowProfile.lightTransmissionPct}% soleil transmis
+                                  {shadowProfile.isTunnelArch ? ' · tunnel demi-cercle' : ''})
                                 </div>
                               )}
                               <div>
@@ -10175,7 +13427,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   {Math.round(pos.x)}×{Math.round(pos.y)}
                                 </span>
                               </div>
-                              {!isLandmark && rotation !== 0 && (
+                              {!isLandmark && !isCircularShape && rotation !== 0 && (
                                 <div>
                                   <span className="text-stone-400">Angle : </span>
                                   <span className="font-mono font-medium text-stone-800">{rotation}°</span>
@@ -10189,6 +13441,40 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   {compassDir.bearingDeg !== null ? ` (${compassDir.bearingDeg}°)` : ''}
                                 </span>
                               </div>
+                              {(() => {
+                                const structSun = assessStructureSunExposure({
+                                  structure,
+                                  pos,
+                                  shadowScene,
+                                  northAngleDeg: northAngle,
+                                });
+                                const boxCls =
+                                  structSun.deficitVsFruitTargetPct > 20
+                                    ? 'bg-orange-50 border-orange-200 text-orange-800'
+                                    : structSun.deficitVsFullSunPct > 15
+                                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                      : 'bg-emerald-50 border-emerald-200 text-emerald-800';
+                                return (
+                                  <div className={`col-span-2 text-[10.5px] border rounded-md px-1.5 py-1 mt-0.5 space-y-0.5 ${boxCls}`}>
+                                    <div className="font-semibold">
+                                      ☀ {structSun.sunExposurePct}% soleil · Ombre : {structSun.shadePct}%
+                                    </div>
+                                    <div className="font-semibold">
+                                      Déficit soleil :{' '}
+                                      {structSun.deficitVsFullSunPct > 0 ? `-${structSun.deficitVsFullSunPct}%` : '0%'}{' '}
+                                      <span className="font-normal opacity-85">
+                                        (vs cible 75% : {structSun.deficitVsFruitTargetPct > 0 ? `-${structSun.deficitVsFruitTargetPct}%` : '0%'})
+                                      </span>
+                                    </div>
+                                    <div className="text-[9.5px] opacity-85 leading-tight">
+                                      Matin {structSun.morningPct}% · Midi {structSun.noonPct}% · Ap.-midi {structSun.afternoonPct}%
+                                      {structSun.topSource
+                                        ? ` · Source : ${structSun.topSource.label} (-${structSun.topSource.contributionPct}%)`
+                                        : ''}
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </div>
 
                             <div className="mt-2 pt-1.5 border-t border-stone-100 text-[10px] text-stone-400 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
@@ -10269,6 +13555,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     </div>
                   </div>
                 )}
+              </div>
               </div>
               </div>
             </div>
@@ -11013,6 +14300,49 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-sm font-medium text-stone-700">Hauteur adulte estimée (cm)</label>
+                        {newTree.heightCm !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() => setNewTree({ ...newTree, heightCm: undefined })}
+                            className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                          >
+                            Auto ({getTreeAutoHeightCm(newTree.species, newTree.rootstock, newTree.spacing)} cm)
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        min="40"
+                        step="10"
+                        value={newTree.heightCm ?? ''}
+                        placeholder={`Auto : ${getTreeAutoHeightCm(newTree.species, newTree.rootstock, newTree.spacing)} cm`}
+                        onChange={e => setNewTree({ ...newTree, heightCm: parsePositiveSpacingCm(e.target.value) })}
+                        className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAdvisorWithCandidate({
+                          species: newTree.species,
+                          variety: newTree.variety,
+                          rootstock: newTree.rootstock,
+                          spacingCm: Number(newTree.spacing) || undefined,
+                          heightCmStr: newTree.heightCm ? String(newTree.heightCm) : '',
+                        })
+                      }
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold cursor-pointer transition-colors"
+                      title="Lancer l'assistant Où planter ? pour ce sujet"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                      <span>Trouver le meilleur emplacement</span>
+                    </button>
+                  </div>
+
                   <div>
                     <label className="block text-sm font-medium text-stone-700 mb-1">Date de plantation</label>
                     <input
@@ -11269,6 +14599,30 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             Modifier ici met à jour la référence du Catalogue.
                           </p>
                         </div>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-xs font-medium text-stone-600">Hauteur adulte (cm)</label>
+                          {editTreeData.heightCm !== undefined && (
+                            <button
+                              type="button"
+                              onClick={() => setEditTreeData({ ...editTreeData, heightCm: undefined })}
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                            >
+                              Réinitialiser Auto ({getTreeAutoHeightCm(editTreeData.species, editTreeData.rootstock, editTreeData.spacing)} cm)
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          min="40"
+                          step="10"
+                          value={editTreeData.heightCm ?? ''}
+                          placeholder={`Auto : ${getTreeAutoHeightCm(editTreeData.species, editTreeData.rootstock, editTreeData.spacing)} cm`}
+                          onChange={e => setEditTreeData({ ...editTreeData, heightCm: parsePositiveSpacingCm(e.target.value) })}
+                          className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500"
+                        />
                       </div>
                       </div>
 
@@ -12100,6 +15454,276 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               </button>
                             )}
                           </div>
+                          {(() => {
+                            const hInfo = getTreeHeightInfo(selectedTreeDetails, encyclopedia, config, placedTrees);
+                            const isEditingInlineHeight = inlineHeightEdit?.treeId === selectedTreeDetails.id;
+                            const sourceLabel =
+                              hInfo.source === 'tree'
+                                ? 'personnalisée'
+                                : hInfo.source === 'catalog'
+                                  ? 'catalogue'
+                                  : 'auto';
+                            return (
+                              <div className="flex items-center justify-between gap-2 py-2 border-b border-stone-100 flex-wrap">
+                                <span className="text-stone-500">Hauteur adulte</span>
+                                {isEditingInlineHeight ? (
+                                  <form
+                                    onSubmit={async (e) => {
+                                      e.preventDefault();
+                                      const parsed = parsePositiveSpacingCm(inlineHeightEdit.value);
+                                      if (!parsed) return;
+                                      await fb.update('trees', selectedTreeDetails.id, { heightCm: parsed });
+                                      setInlineHeightEdit(null);
+                                    }}
+                                    className="flex items-center gap-1 flex-wrap"
+                                  >
+                                    <input
+                                      type="number"
+                                      min="40"
+                                      step="10"
+                                      autoFocus
+                                      value={inlineHeightEdit.value}
+                                      onChange={(e) =>
+                                        setInlineHeightEdit({ treeId: selectedTreeDetails.id, value: e.target.value })
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Escape') setInlineHeightEdit(null);
+                                      }}
+                                      className="w-20 px-2 py-1 text-xs font-semibold rounded-md border border-emerald-300 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-right"
+                                    />
+                                    <span className="text-xs text-stone-500">cm</span>
+                                    <button
+                                      type="submit"
+                                      className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                                      title="Enregistrer la hauteur pour cet arbre"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    {selectedTreeDetails.heightCm !== undefined && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          await fb.update('trees', selectedTreeDetails.id, { heightCm: undefined });
+                                          setInlineHeightEdit(null);
+                                        }}
+                                        className="px-1.5 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold cursor-pointer"
+                                        title="Revenir à la hauteur du Catalogue / Auto"
+                                      >
+                                        Auto
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => setInlineHeightEdit(null)}
+                                      className="p-1 rounded-md bg-stone-100 hover:bg-stone-200 text-stone-600 cursor-pointer"
+                                      title="Annuler"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </form>
+                                ) : (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setInlineHeightEdit({
+                                          treeId: selectedTreeDetails.id,
+                                          value: String(hInfo.heightCm),
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1.5 font-medium text-stone-900 hover:text-emerald-700 px-2 py-0.5 rounded-md hover:bg-emerald-50 border border-transparent hover:border-emerald-200 transition-colors cursor-pointer"
+                                      title="Cliquer pour modifier la hauteur adulte de cet arbre"
+                                    >
+                                      <span>
+                                        {hInfo.heightCm} cm{' '}
+                                        <span className="text-xs text-stone-500">({sourceLabel})</span>
+                                      </span>
+                                      <Edit2 className="w-3 h-3 text-stone-400" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                          {(() => {
+                            const risk = shadeRiskMap.get(selectedTreeDetails.id);
+                            if (!risk) return null;
+                            const badgeCls =
+                              risk.riskLevel === 'critical'
+                                ? 'bg-red-600 text-white'
+                                : risk.riskLevel === 'high'
+                                  ? 'bg-orange-500 text-white'
+                                  : risk.riskLevel === 'moderate'
+                                    ? 'bg-amber-400 text-stone-950'
+                                    : risk.riskLevel === 'low'
+                                      ? 'bg-yellow-200 text-yellow-950'
+                                      : 'bg-emerald-600 text-white';
+                            const boxCls =
+                              risk.riskLevel === 'critical'
+                                ? 'bg-red-50/75 border-red-200'
+                                : risk.riskLevel === 'high'
+                                  ? 'bg-orange-50/75 border-orange-200'
+                                  : risk.riskLevel === 'moderate'
+                                    ? 'bg-amber-50/75 border-amber-200'
+                                    : 'bg-emerald-50/55 border-emerald-200/80';
+                            return (
+                              <div className={`rounded-xl border p-3 space-y-2 text-xs ${boxCls}`}>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-stone-800 flex items-center gap-1.5">
+                                    <Sun className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                    <span>Ensoleillement : {risk.sunExposurePct}%</span>
+                                  </span>
+                                  <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold ${badgeCls}`}>
+                                    {risk.riskLabel}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap gap-1 text-[10px] font-medium text-stone-600">
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Matin {risk.periodExposure.morningPct}%
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Midi {risk.periodExposure.noonPct}%
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Ap.-midi {risk.periodExposure.afternoonPct}%
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/90 border border-stone-200/80">
+                                    Cible ≥ {risk.recommendedMinSunPct}%
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-stone-800 leading-snug bg-white/80 rounded-lg px-2 py-1.5 border border-stone-200/70">
+                                  <span className="font-semibold text-stone-900">Explication : </span>
+                                  {risk.reasonSummary}
+                                </p>
+                                <p className="text-[11px] text-stone-600 leading-snug">{risk.advice}</p>
+                                {risk.mainSources.length > 0 && (
+                                  <div className="text-[11px] text-stone-700 space-y-0.5 pt-0.5 border-t border-stone-200/60">
+                                    <div className="text-[10.5px] font-semibold text-stone-500">
+                                      Détail des obstacles (H {formatMetersLabel(risk.targetHeightCm)} pour cet arbre) :
+                                    </div>
+                                    {risk.mainSources.map((s) => (
+                                      <div key={s.id} className="flex items-center justify-between gap-2 text-[10.5px]">
+                                        <span className="truncate">
+                                          • {s.label} — H {formatMetersLabel(s.heightCm)} · à {formatMetersLabel(s.distanceCm)} · {s.periods.join('/')}
+                                        </span>
+                                        <span className="font-mono font-semibold text-stone-800 shrink-0">
+                                          -{s.contributionPct}%
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                {selectedTreeShadowFocusAnalysis && (
+                                  <div className="text-[11px] text-stone-700 space-y-1 pt-1 border-t border-stone-200/60">
+                                    <div className="text-[10.5px] font-semibold text-stone-500">
+                                      Ombre portée par cet arbre sur ses voisins :
+                                    </div>
+                                    {selectedTreeShadowFocusAnalysis.affectedTreesByCast.length === 0 ? (
+                                      <div className="text-[10.5px] text-stone-500">
+                                        N’ombre aucun autre fruitier actuellement placé.
+                                      </div>
+                                    ) : (
+                                      <div className="space-y-0.5">
+                                        {selectedTreeShadowFocusAnalysis.affectedTreesByCast.map((imp) => {
+                                          const neighbor = placedTrees.find((t: any) => t.id === imp.treeId);
+                                          return (
+                                            <div key={imp.treeId} className="flex items-center justify-between gap-2 text-[10.5px]">
+                                              <span className="truncate">• {imp.label}</span>
+                                              <div className="flex items-center gap-1.5 shrink-0">
+                                                <span className="font-mono font-semibold text-violet-700">
+                                                  -{imp.shadeImpactPct}%
+                                                </span>
+                                                {neighbor && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      setSelectedTreeId(neighbor.id);
+                                                      centerOnTree(neighbor);
+                                                    }}
+                                                    className="text-[10px] underline text-stone-500 hover:text-stone-800 cursor-pointer"
+                                                  >
+                                                    Voir
+                                                  </button>
+                                                )}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                    <div className="grid grid-cols-2 gap-1.5 pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setSelectedTreeShadowFocus((prev) => (prev === 'cast' ? 'none' : 'cast'))
+                                        }
+                                        className={`px-2 py-1 rounded-md border text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                                          selectedTreeShadowFocus === 'cast'
+                                            ? 'bg-violet-600 border-violet-600 text-white'
+                                            : 'bg-white border-stone-200 text-violet-700 hover:bg-violet-50'
+                                        }`}
+                                      >
+                                        {selectedTreeShadowFocus === 'cast' ? '✓ Ombre qu’il porte' : 'Ombre qu’il porte'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setSelectedTreeShadowFocus((prev) => (prev === 'received' ? 'none' : 'received'))
+                                        }
+                                        className={`px-2 py-1 rounded-md border text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                                          selectedTreeShadowFocus === 'received'
+                                            ? 'bg-amber-600 border-amber-600 text-white'
+                                            : 'bg-white border-stone-200 text-amber-800 hover:bg-amber-50'
+                                        }`}
+                                      >
+                                        {selectedTreeShadowFocus === 'received' ? '✓ Ombre des autres' : 'Ombre des autres'}
+                                      </button>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedTreeShadowFocus((prev) => (prev === 'both' ? 'none' : 'both'))
+                                      }
+                                      className={`w-full px-2 py-1 rounded-md border text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                                        selectedTreeShadowFocus === 'both'
+                                          ? 'bg-indigo-600 border-indigo-600 text-white'
+                                          : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
+                                      }`}
+                                    >
+                                      {selectedTreeShadowFocus === 'both'
+                                        ? '✓ Les deux (portée + reçue)'
+                                        : 'Voir les deux (portée + reçue)'}
+                                    </button>
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedTreeShadowFocus('none');
+                                      setShowShadowsLayer((v) => !v);
+                                    }}
+                                    className="px-2 py-1 rounded-md bg-white border border-stone-200 hover:bg-stone-50 text-[11px] font-semibold text-stone-700 cursor-pointer"
+                                  >
+                                    {showShadowsLayer ? 'Masquer ombres globales' : 'Ombres globales'}
+                                  </button>
+                                  {(risk.riskLevel === 'moderate' ||
+                                    risk.riskLevel === 'high' ||
+                                    risk.riskLevel === 'critical') &&
+                                    !selectedTreeDetails.isLocked &&
+                                    !isPlanLocked && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setIsMovingTree(true)}
+                                        className="px-2 py-1 rounded-md bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-semibold cursor-pointer"
+                                      >
+                                        Déplacer l’arbre
+                                      </button>
+                                    )}
+                                </div>
+                              </div>
+                            );
+                          })()}
                           {selectedTreeDetails.comments && (
                             <div className="py-2">
                               <span className="text-stone-500 block mb-1">Commentaires</span>
@@ -12785,12 +16409,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             )}
 
             {!isAddingTree && !selectedTreeDetails && (() => {
-              const totalOnPlanCount = placedTrees.length + structuresInCurrentTerrain.length;
+              const totalOnPlanCount = placedTrees.length + allStructuresInCurrentTerrain.length;
               const effectiveTab: 'toPlace' | 'onPlan' =
                 isPlanFullscreen && showPlanElementsDrawer ? 'onPlan' : sideListMode;
               const qPlan = onPlanSearch.trim().toLowerCase();
 
-              const sortedStructuresList = [...structuresInCurrentTerrain]
+              const sortedStructuresList = [...allStructuresInCurrentTerrain]
                 .sort((a, b) =>
                   String(a.name || '').localeCompare(String(b.name || ''), 'fr', {
                     sensitivity: 'base',
@@ -12922,7 +16546,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         {(
                           [
                             { id: 'all', label: `Tout (${totalOnPlanCount})` },
-                            { id: 'structures', label: `Éléments (${structuresInCurrentTerrain.length})` },
+                            { id: 'structures', label: `Éléments (${allStructuresInCurrentTerrain.length})` },
                             { id: 'trees', label: `Arbres (${placedTrees.length})` },
                           ] as const
                         ).map((f) => (

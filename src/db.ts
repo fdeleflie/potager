@@ -71,6 +71,15 @@ export interface SureCoteRecord {
   distanceCm?: number;
 }
 
+export interface BorderHedgeSegment {
+  id: string;
+  edgeIndex: number;
+  startCm: number;
+  endCm: number;
+  heightCm: number;
+  name?: string;
+}
+
 export interface Tree {
   id: string;
   terrainId: string;
@@ -82,6 +91,7 @@ export interface Tree {
   positionX?: number; // grid x
   positionY?: number; // grid y
   spacing?: number; // wingspan in cm
+  heightCm?: number; // mature height in cm (override)
   rootstock?: string;
   isLocked?: boolean;
   isDeleted: boolean;
@@ -104,6 +114,10 @@ export interface Structure {
   positions: {x: number, y: number}[];
   width?: number;
   height?: number;
+  heightCm?: number; // vertical mature height in cm
+  isTranslucent?: boolean; // e.g. plastic/glass greenhouse allowing most light through
+  isTunnelArch?: boolean; // half-circle tunnel profile (lower effective shadow reach at edges)
+  isCircular?: boolean; // circular footprint (e.g. exclusion zone matching future tree canopy)
   rotation?: number; // degrees clockwise
   color?: string;
   icon?: string;
@@ -177,6 +191,7 @@ export interface EncyclopediaEntry {
   exposure: 'Plein soleil' | 'Mi-ombre' | 'Ombre';
   waterNeeds: 'Faible' | 'Moyen' | 'Élevé';
   spacing: string;
+  heightCm?: number;
   goodCompanions: string[];
   badCompanions: string[];
   tips: string;
