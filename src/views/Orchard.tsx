@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, Tree, Note, NoteUpdate, Structure, ConfigItem, SureCoteRecord, BorderHedgeSegment } from '../db';
 import { useFirebaseData, fb } from '../hooks/useFirebaseData';
 import { StructureEditor } from '../components/StructureEditor';
+import { NumericInput } from '../components/NumericInput';
 import { 
   Trees, Plus, Map as MapIcon, Image as ImageIcon, Trash2, Edit2, 
   Camera, CheckCircle2, XCircle, Sprout, Leaf, Flower2, Apple, Grape, Carrot, 
@@ -12,7 +13,7 @@ import {
   BookOpen, ChevronDown, ChevronUp, Check, ExternalLink, Filter, Layers, Info, History,
   AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList, RotateCw,
   PanelBottom, PanelRight, Tag, Droplets, Hand, Eye, EyeOff, Maximize2, Minimize2,
-  Sun, Ban, ShieldAlert, ArrowUpDown
+  Sun, Ban, ShieldAlert, ArrowUpDown, Copy
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
@@ -64,8 +65,10 @@ import {
 } from '../utils/orchardGeometry';
 import {
   CastShadowImpact,
+  MultiSimulatedTreeImpactResult,
   ShadeRiskLevel,
   SimulatedTreeImpactResult,
+  SimulatedTreeSpec,
   SunNeedLevel,
   TreeShadeRiskAssessment,
   TreeShadeSource,
@@ -83,7 +86,7 @@ import {
   resolveStructureHeightCm,
   resolveStructureShadowProfile,
   shadeRiskLevelRank,
-  simulateArbitraryTreeImpact,
+  simulateArbitraryTreesImpact,
 } from '../utils/plantingAdvisor';
 
 function buildUShapePoints(
@@ -393,14 +396,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [selectedTreeShadowFocus, setSelectedTreeShadowFocus] = useState<'none' | 'cast' | 'received' | 'both'>('none');
   const [showShadeRiskFilter, setShowShadeRiskFilter] = useState<boolean>(false);
   const [shadeRiskMinLevel, setShadeRiskMinLevel] = useState<'low' | 'moderate' | 'high' | 'critical'>('moderate');
-  const [simTree, setSimTree] = useState<{
-    name: string;
-    x: number;
-    y: number;
-    spacingCm: number;
-    heightCm: number;
-  } | null>(null);
-  const [isDraggingSimTree, setIsDraggingSimTree] = useState<boolean>(false);
+  const [simTrees, setSimTrees] = useState<SimulatedTreeSpec[]>([]);
+  const [selectedSimTreeId, setSelectedSimTreeId] = useState<string | null>(null);
+  const [simClickMode, setSimClickMode] = useState<'move' | 'add'>('move');
+  const [draggingSimTreeId, setDraggingSimTreeId] = useState<string | null>(null);
   const simTreeDragOffsetRef = useRef<{ x: number; y: number } | null>(null);
   const [showBorderHedgesLayer, setShowBorderHedgesLayer] = useState<boolean>(true);
   const [isEditingBorderHedges, setIsEditingBorderHedges] = useState<boolean>(false);
@@ -1372,14 +1371,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     return map;
   }, [shadeRiskAssessments]);
 
-  const simTreeImpact = useMemo<SimulatedTreeImpactResult | null>(() => {
-    if (!simTree) return null;
+  const isSimModeActive = simTrees.length > 0;
+  const activeSimTree = useMemo(
+    () => simTrees.find((t) => t.id === selectedSimTreeId) ?? simTrees[0] ?? null,
+    [simTrees, selectedSimTreeId]
+  );
+
+  const clearSimTrees = () => {
+    setSimTrees([]);
+    setSelectedSimTreeId(null);
+    setDraggingSimTreeId(null);
+    setSimClickMode('move');
+    simTreeDragOffsetRef.current = null;
+  };
+
+  const simTreesImpact = useMemo<MultiSimulatedTreeImpactResult | null>(() => {
+    if (simTrees.length === 0) return null;
     const baselineSunByTreeId = new Map<string, number>();
     shadeRiskMap.forEach((risk, id) => {
       baselineSunByTreeId.set(id, risk.sunExposurePct);
     });
-    return simulateArbitraryTreeImpact({
-      sim: simTree,
+    return simulateArbitraryTreesImpact({
+      sims: simTrees,
       placedTrees,
       shadowScene,
       northAngleDeg: northAngle,
@@ -1387,7 +1400,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       encyclopedia,
       config,
     });
-  }, [simTree, shadeRiskMap, placedTrees, shadowScene, northAngle, encyclopedia, config]);
+  }, [simTrees, shadeRiskMap, placedTrees, shadowScene, northAngle, encyclopedia, config]);
 
   const shadeRiskCounts = useMemo(() => {
     let critical = 0;
@@ -2802,8 +2815,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
 
-    if (simTree && !isAddingTree && !isMovingTree && !isCopyingTree) {
-      setSimTree((prev) => (prev ? { ...prev, x: cmX, y: cmY } : prev));
+    if (isSimModeActive && !isAddingTree && !isMovingTree && !isCopyingTree) {
+      if (simClickMode === 'add' || !activeSimTree) {
+        const base = activeSimTree;
+        const newId = uuidv4();
+        const nextNum = simTrees.length + 1;
+        const baseName = base?.name?.trim().replace(/\s+\d+$/, '') || 'Arbre simulé';
+        const created: SimulatedTreeSpec = {
+          id: newId,
+          name: `${baseName} ${nextNum}`,
+          x: cmX,
+          y: cmY,
+          spacingCm: base?.spacingCm ?? 500,
+          heightCm: base?.heightCm ?? 600,
+        };
+        setSimTrees((prev) => [...prev, created]);
+        setSelectedSimTreeId(newId);
+      } else {
+        const targetId = activeSimTree.id;
+        setSimTrees((prev) =>
+          prev.map((item) => (item.id === targetId ? { ...item, x: cmX, y: cmY } : item))
+        );
+      }
       return;
     }
 
@@ -3218,9 +3251,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setMousePos(null);
     setIsEditingBorderHedges(false);
     setIsAdvisorOpen(false);
-    setSimTree(null);
-    setIsDraggingSimTree(false);
-    simTreeDragOffsetRef.current = null;
+    clearSimTrees();
   };
 
   const activeActionModeLabel = isMeasuring
@@ -3241,8 +3272,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               ? 'Haies extérieures'
               : isAdvisorOpen
                 ? 'Assistant plantation'
-                : simTree
-                  ? 'Simulation ombrage'
+                : isSimModeActive
+                  ? simTrees.length > 1
+                    ? `Simulation (${simTrees.length} arbres)`
+                    : 'Simulation ombrage'
                   : isMovingTree
                     ? 'Déplacement arbre'
                     : isCopyingTree
@@ -3633,7 +3666,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const mouseY = e.clientY - rect.top;
 
     // Auto-scroll logic
-    if (draggingTreeId || draggingStructureId || isDraggingSimTree || isAddingStructure || redrawingStructureId || redrawingPolygonStructureId || isAddingTree || isMovingTree || isCopyingTree) {
+    if (draggingTreeId || draggingStructureId || draggingSimTreeId || isAddingStructure || redrawingStructureId || redrawingPolygonStructureId || isAddingTree || isMovingTree || isCopyingTree) {
       const scrollThreshold = 50;
       const scrollSpeed = 10;
       const parent = planScrollRef.current || containerRef.current.parentElement;
@@ -3646,12 +3679,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       }
     }
 
-    if (isDraggingSimTree && simTree && simTreeDragOffsetRef.current) {
+    if (draggingSimTreeId && simTreeDragOffsetRef.current) {
       const rawCmX = (mouseX - simTreeDragOffsetRef.current.x) / zoom;
       const rawCmY = (mouseY - simTreeDragOffsetRef.current.y) / zoom;
       const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
       const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
-      setSimTree((prev) => (prev ? { ...prev, x: cmX, y: cmY } : prev));
+      const targetId = draggingSimTreeId;
+      setSimTrees((prev) =>
+        prev.map((item) => (item.id === targetId ? { ...item, x: cmX, y: cmY } : item))
+      );
       setIsActuallyDragging(true);
       return;
     }
@@ -3847,8 +3883,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const handleMouseUp = async (e: React.MouseEvent) => {
     wasDraggingRef.current = isActuallyDragging;
-    if (isDraggingSimTree) {
-      setIsDraggingSimTree(false);
+    if (draggingSimTreeId) {
+      setDraggingSimTreeId(null);
       simTreeDragOffsetRef.current = null;
       setIsActuallyDragging(false);
       window.setTimeout(() => {
@@ -3933,7 +3969,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setActiveAlignGuides([]);
     setDraggingStructureId(null);
     setDraggingTreeId(null);
-    setIsDraggingSimTree(false);
+    setDraggingSimTreeId(null);
     simTreeDragOffsetRef.current = null;
     setIsActuallyDragging(false);
     setDragStartMousePos(null);
@@ -4303,10 +4339,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   );
 
   const activeVisualShadowShapes = useMemo(() => {
-    if (simTree && simTreeImpact) {
+    if (isSimModeActive && simTreesImpact) {
       return showShadowsLayer
-        ? [...visualShadowShapes, ...simTreeImpact.castShapes]
-        : simTreeImpact.castShapes;
+        ? [...visualShadowShapes, ...simTreesImpact.castShapes]
+        : simTreesImpact.castShapes;
     }
     if (isTreeShadowFocusActive && selectedTreeShadowFocusAnalysis) {
       if (selectedTreeShadowFocus === 'cast') return selectedTreeShadowFocusAnalysis.castShapes;
@@ -4317,7 +4353,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       ];
     }
     return visualShadowShapes;
-  }, [simTree, simTreeImpact, showShadowsLayer, isTreeShadowFocusActive, selectedTreeShadowFocusAnalysis, selectedTreeShadowFocus, visualShadowShapes]);
+  }, [isSimModeActive, simTreesImpact, showShadowsLayer, isTreeShadowFocusActive, selectedTreeShadowFocusAnalysis, selectedTreeShadowFocus, visualShadowShapes]);
 
   const castImpactByTreeId = useMemo(() => {
     const map = new Map<string, CastShadowImpact>();
@@ -4349,13 +4385,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const simImpactByTreeId = useMemo(() => {
     const map = new Map<string, SimulatedTreeImpactResult['affectedTrees'][number]>();
-    if (simTree && simTreeImpact) {
-      for (const imp of simTreeImpact.affectedTrees) {
+    if (isSimModeActive && simTreesImpact) {
+      for (const imp of simTreesImpact.affectedTrees) {
         map.set(imp.treeId, imp);
       }
     }
     return map;
-  }, [simTree, simTreeImpact]);
+  }, [isSimModeActive, simTreesImpact]);
 
   const unlinkedTreesInTerrain = useMemo(
     () => placedTrees.filter((t: any) => getTreeCatalogLinkInfo(t).status !== 'catalog'),
@@ -5280,7 +5316,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       if (next) {
                         setIsAdvisorOpen(false);
                         setIsEditingBorderHedges(false);
-                        setSimTree(null);
+                        clearSimTrees();
                       }
                       setRedrawingStructureId(null);
                       setRedrawingPolygonStructureId(null);
@@ -5308,7 +5344,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         setIsAdvisorOpen(false);
                       } else {
                         if (toolMode === 'pan') setToolMode('select');
-                        setSimTree(null);
+                        clearSimTrees();
                         openAdvisorWithCandidate();
                       }
                     }}
@@ -5326,10 +5362,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   <button
                     type="button"
                     onClick={() => {
-                      if (simTree) {
-                        setSimTree(null);
-                        setIsDraggingSimTree(false);
-                        simTreeDragOffsetRef.current = null;
+                      if (isSimModeActive) {
+                        clearSimTrees();
                       } else {
                         if (toolMode === 'pan') setToolMode('select');
                         setIsAddingStructure(false);
@@ -5341,24 +5375,30 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         setIsMovingTree(false);
                         setIsCopyingTree(false);
                         setSelectedTreeShadowFocus('none');
-                        setSimTree({
-                          name: 'Arbre simulé',
-                          x: Math.round((terrainBounds.minX + terrainBounds.maxX) / 2),
-                          y: Math.round((terrainBounds.minY + terrainBounds.maxY) / 2),
-                          spacingCm: 500,
-                          heightCm: 600,
-                        });
+                        const initialId = uuidv4();
+                        setSimTrees([
+                          {
+                            id: initialId,
+                            name: 'Arbre simulé 1',
+                            x: Math.round((terrainBounds.minX + terrainBounds.maxX) / 2),
+                            y: Math.round((terrainBounds.minY + terrainBounds.maxY) / 2),
+                            spacingCm: 500,
+                            heightCm: 600,
+                          },
+                        ]);
+                        setSelectedSimTreeId(initialId);
+                        setSimClickMode('move');
                       }
                     }}
                     className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all h-[32px] cursor-pointer whitespace-nowrap ${
-                      simTree
+                      isSimModeActive
                         ? 'bg-violet-600 border-violet-600 text-white shadow-xs'
                         : 'bg-violet-50 border-violet-200 text-violet-800 hover:bg-violet-100'
                     }`}
-                    title="Simuler librement un arbre hors catalogue (hauteur et envergure au choix) et déplacer son cercle sur le plan pour voir son ombre portée"
+                    title="Simuler librement un ou plusieurs arbres hors catalogue (hauteur et envergure au choix) et voir l'ombre cumulée sur le plan"
                   >
                     <TreePine className="w-3.5 h-3.5" />
-                    <span>Simuler arbre</span>
+                    <span>{simTrees.length > 1 ? `Simuler (${simTrees.length})` : 'Simuler arbre'}</span>
                   </button>
 
                   <button
@@ -5371,7 +5411,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         setShowBorderHedgesLayer(true);
                         setIsAddingStructure(false);
                         setIsAdvisorOpen(false);
-                        setSimTree(null);
+                        clearSimTrees();
                         setIsMeasuring(false);
                         setMeasureStart(null);
                         selectBorderEdgeForHedge(selectedBorderEdgeIndex);
@@ -5461,19 +5501,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       aria-label="Curseur de zoom fin"
                     />
                     <div className="flex items-center text-xs font-semibold text-stone-700">
-                      <input
-                        type="number"
+                      <NumericInput
+                        integer
                         min={5}
                         max={500}
-                        step={1}
                         value={Math.round(zoom * 100)}
-                        onChange={(e) => {
-                          const val = parseFloat(e.target.value);
-                          if (!Number.isNaN(val)) {
+                        onValueChange={(val) => {
+                          if (val !== undefined) {
                             setZoom(Math.max(0.05, Math.min(5, val / 100)));
                           }
                         }}
-                        className="w-8 text-right bg-transparent outline-none focus:bg-stone-100 rounded px-0.5 tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        className="w-8 text-right bg-transparent outline-none focus:bg-stone-100 rounded px-0.5 tabular-nums"
                         aria-label="Pourcentage de zoom"
                       />
                       <span>%</span>
@@ -6732,14 +6770,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   : 'Envergure couronne Ø (cm)'}
                               </label>
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  min="40"
-                                  step="10"
+                                <NumericInput
+                                  integer
+                                  min={40}
                                   value={newStructure.width}
-                                  onChange={(e) => {
-                                    const nextW = Math.max(40, Number(e.target.value) || 40);
-                                    setNewStructure({ ...newStructure, width: nextW, height: nextW });
+                                  onValueChange={(nextW) => {
+                                    if (nextW !== undefined) {
+                                      setNewStructure({ ...newStructure, width: nextW, height: nextW });
+                                    }
                                   }}
                                   className="w-28 px-3 py-1.5 rounded-lg border border-stone-200 text-sm bg-white"
                                 />
@@ -6778,11 +6816,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         ? 'Longueur (cm)'
                                         : 'Largeur (cm)'}
                                   </label>
-                                  <input
-                                    type="number"
-                                    min="1"
+                                  <NumericInput
+                                    integer
+                                    min={1}
                                     value={newStructure.width}
-                                    onChange={e => setNewStructure({...newStructure, width: Number(e.target.value)})}
+                                    onValueChange={(val) => {
+                                      if (val !== undefined) {
+                                        setNewStructure({ ...newStructure, width: val });
+                                      }
+                                    }}
                                     className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
                                   />
                                 </div>
@@ -6795,11 +6837,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                       ? 'Épaisseur (cm)'
                                       : 'Profondeur (cm)'}
                                 </label>
-                                <input
-                                  type="number"
-                                  min="1"
+                                <NumericInput
+                                  integer
+                                  min={1}
                                   value={newStructure.height}
-                                  onChange={e => setNewStructure({...newStructure, height: Number(e.target.value)})}
+                                  onValueChange={(val) => {
+                                    if (val !== undefined) {
+                                      setNewStructure({ ...newStructure, height: val });
+                                    }
+                                  }}
                                   className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
                                 />
                               </div>
@@ -6810,12 +6856,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <label className="block text-xs font-medium text-stone-600 mb-1">
                                 Épaisseur ailes (cm)
                               </label>
-                              <input
-                                type="number"
-                                min="40"
-                                step="10"
+                              <NumericInput
+                                integer
+                                min={40}
                                 value={uShapeArmCm}
-                                onChange={e => setUShapeArmCm(Math.max(40, Number(e.target.value) || 40))}
+                                onValueChange={(val) => {
+                                  if (val !== undefined) setUShapeArmCm(val);
+                                }}
                                 className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
                               />
                             </div>
@@ -6825,14 +6872,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <label className="block text-xs font-medium text-stone-600 mb-1">
                                 Hauteur verticale (cm)
                               </label>
-                              <input
-                                type="number"
-                                min="20"
-                                step="10"
+                              <NumericInput
+                                integer
+                                min={20}
+                                allowEmpty
                                 placeholder={`Auto ${getStructureDefaultHeightCm(newStructure)} cm`}
-                                value={newStructure.heightCm ?? ''}
-                                onChange={(e) => {
-                                  const val = parsePositiveSpacingCm(e.target.value);
+                                value={newStructure.heightCm}
+                                onValueChange={(val) => {
                                   setNewStructure({ ...newStructure, heightCm: val });
                                 }}
                                 className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white"
@@ -6845,13 +6891,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             (structurePlacementMode === 'point' || isCustomShapePreset) && (
                             <div>
                               <label className="block text-xs font-medium text-stone-600 mb-1">Angle (°)</label>
-                              <input
-                                type="number"
-                                min="-180"
-                                max="180"
-                                step="0.5"
+                              <NumericInput
+                                min={-180}
+                                max={180}
                                 value={newStructure.rotation}
-                                onChange={e => setNewStructure({...newStructure, rotation: parseFloat(e.target.value) || 0})}
+                                onValueChange={(val) => {
+                                  if (val !== undefined) {
+                                    setNewStructure({ ...newStructure, rotation: val });
+                                  }
+                                }}
                                 className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm bg-white font-mono"
                               />
                             </div>
@@ -7125,10 +7173,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <div>
                                 <span className="block text-[10px] text-stone-500 mb-0.5">Début depuis 0 m</span>
                                 <input
-                                  type="number"
-                                  min="0"
-                                  max={edgeMaxM}
-                                  step="0.1"
+                                  type="text"
+                                  inputMode="decimal"
                                   value={hedgeDraft.startM}
                                   onChange={(e) => setHedgeDraft((prev) => ({ ...prev, startM: e.target.value }))}
                                   placeholder="Début (m)"
@@ -7138,10 +7184,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <div>
                                 <span className="block text-[10px] text-stone-500 mb-0.5">Fin (max {edgeMaxM} m)</span>
                                 <input
-                                  type="number"
-                                  min="0.1"
-                                  max={edgeMaxM}
-                                  step="0.1"
+                                  type="text"
+                                  inputMode="decimal"
                                   value={hedgeDraft.endM}
                                   onChange={(e) => setHedgeDraft((prev) => ({ ...prev, endM: e.target.value }))}
                                   placeholder="Fin (m)"
@@ -7194,10 +7238,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       <div className="md:col-span-3">
                         <label className="block text-[11px] font-semibold text-stone-600 mb-1">Hauteur haie (cm)</label>
                         <input
-                          type="number"
-                          min="30"
-                          max="1500"
-                          step="10"
+                          type="text"
+                          inputMode="numeric"
                           value={hedgeDraft.heightCm}
                           onChange={(e) => setHedgeDraft((prev) => ({ ...prev, heightCm: e.target.value }))}
                           className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono"
@@ -7472,17 +7514,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
                   <div>
                     <label className="block text-[11px] font-semibold text-stone-600 mb-1">Envergure Ø (cm)</label>
-                    <input
-                      type="number"
-                      min="40"
-                      step="10"
+                    <NumericInput
+                      integer
+                      min={40}
                       value={advisorSpec.spacingCm}
-                      onChange={(e) =>
-                        setAdvisorSpec((prev) => ({
-                          ...prev,
-                          spacingCm: Math.max(40, parsePositiveSpacingCm(e.target.value) || 40),
-                        }))
-                      }
+                      onValueChange={(val) => {
+                        if (val !== undefined) {
+                          setAdvisorSpec((prev) => ({ ...prev, spacingCm: val }));
+                        }
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono"
                     />
                   </div>
@@ -7501,9 +7541,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       )}
                     </div>
                     <input
-                      type="number"
-                      min="40"
-                      step="10"
+                      type="text"
+                      inputMode="numeric"
                       value={advisorSpec.heightCmStr}
                       placeholder={`Auto : ${getTreeAutoHeightCm(advisorSpec.species, advisorSpec.rootstock, advisorSpec.spacingCm)} cm`}
                       onChange={(e) => setAdvisorSpec((prev) => ({ ...prev, heightCmStr: e.target.value }))}
@@ -7825,19 +7864,124 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   </div>
                 )}
 
-            {simTree && simTreeImpact && (
+            {activeSimTree && simTreesImpact && (() => {
+              const activeSelfSun = simTreesImpact.perSimSun[activeSimTree.id] || {
+                sunExposurePct: 100,
+                deficitVsFullSunPct: 0,
+              };
+              const activeIndex = simTrees.findIndex((t) => t.id === activeSimTree.id);
+              const spawnSimulatedTree = (duplicateActive: boolean) => {
+                const newId = uuidv4();
+                const nextNum = simTrees.length + 1;
+                const offsetStep = 220 + ((simTrees.length % 3) * 80);
+                const rawX = Math.round((activeSimTree?.x ?? (terrainBounds.minX + terrainBounds.maxX) / 2) + offsetStep);
+                const rawY = Math.round((activeSimTree?.y ?? (terrainBounds.minY + terrainBounds.maxY) / 2) + (simTrees.length % 2 === 0 ? 120 : -120));
+                const clampedX = Math.max(terrainBounds.minX + 60, Math.min(terrainBounds.maxX - 60, rawX));
+                const clampedY = Math.max(terrainBounds.minY + 60, Math.min(terrainBounds.maxY - 60, rawY));
+                const baseLabel = duplicateActive
+                  ? activeSimTree.name.trim().replace(/\s+\d+$/, '') || 'Arbre simulé'
+                  : 'Arbre simulé';
+                const created: SimulatedTreeSpec = {
+                  id: newId,
+                  name: `${baseLabel} ${nextNum}`,
+                  x: clampedX,
+                  y: clampedY,
+                  spacingCm: duplicateActive ? activeSimTree.spacingCm : 500,
+                  heightCm: duplicateActive ? activeSimTree.heightCm : 600,
+                };
+                setSimTrees((prev) => [...prev, created]);
+                setSelectedSimTreeId(newId);
+              };
+              const removeSimulatedTree = (targetId: string) => {
+                setSimTrees((prev) => {
+                  const next = prev.filter((item) => item.id !== targetId);
+                  if (selectedSimTreeId === targetId) {
+                    setSelectedSimTreeId(next[0]?.id ?? null);
+                  }
+                  if (next.length === 0) {
+                    setDraggingSimTreeId(null);
+                    setSimClickMode('move');
+                    simTreeDragOffsetRef.current = null;
+                  }
+                  return next;
+                });
+              };
+              const fixSimTreeList = async (itemsToFix: SimulatedTreeSpec[]) => {
+                if (!selectedTerrainId || itemsToFix.length === 0) return;
+                for (const item of itemsToFix) {
+                  await fb.add('structures', {
+                    id: uuidv4(),
+                    terrainId: selectedTerrainId,
+                    name: item.name.trim() || "Arbre d'ombrage",
+                    type: 'shade_tree',
+                    positions: [{ x: Math.round(item.x), y: Math.round(item.y) }],
+                    width: Math.max(40, item.spacingCm),
+                    height: Math.max(40, item.spacingCm),
+                    heightCm: Math.max(40, item.heightCm),
+                    rotation: 0,
+                    color: '#3f6212',
+                    icon: 'TreePine',
+                  });
+                }
+                setShowShadeTreesLayer(true);
+                if (itemsToFix.length >= simTrees.length) {
+                  clearSimTrees();
+                } else {
+                  const fixedIds = new Set(itemsToFix.map((i) => i.id));
+                  setSimTrees((prev) => {
+                    const next = prev.filter((i) => !fixedIds.has(i.id));
+                    setSelectedSimTreeId(next[0]?.id ?? null);
+                    return next;
+                  });
+                }
+              };
+
+              return (
               <div className="mb-3 p-3.5 bg-gradient-to-br from-violet-50/90 via-white to-emerald-50/60 border border-violet-200 rounded-xl space-y-3 print:hidden">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h4 className="text-sm font-semibold text-violet-950 flex items-center gap-1.5">
                       <TreePine className="w-4 h-4 text-violet-600" />
-                      <span>Simulation d’ombrage — Arbre libre (hors catalogue)</span>
+                      <span>
+                        Simulation d’ombrage — {simTrees.length > 1 ? `${simTrees.length} arbres libres` : 'Arbre libre (hors catalogue)'}
+                      </span>
                     </h4>
                     <p className="text-xs text-violet-900/80 mt-0.5">
-                      Glissez le cercle violet sur le plan ou cliquez à n’importe quel endroit pour tester son ombre portée (Matin, Midi, Après-midi) et l’impact sur vos fruitiers.
+                      Glissez n’importe quel cercle violet sur le plan, ajoutez plusieurs arbres pour cumuler leurs ombres (Matin, Midi, Après-midi) et ajustez chaque gabarit ci-dessous.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => spawnSimulatedTree(false)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                      title="Ajouter un nouvel arbre simulé sur le plan"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Ajouter un arbre</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => spawnSimulatedTree(true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-violet-200 hover:bg-violet-50 text-violet-800 text-xs font-semibold cursor-pointer"
+                      title="Dupliquer l'arbre sélectionné avec les mêmes dimensions"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Dupliquer</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimClickMode((m) => (m === 'move' ? 'add' : 'move'))}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                        simClickMode === 'add'
+                          ? 'bg-violet-700 border-violet-700 text-white'
+                          : 'bg-white border-violet-200 text-violet-900 hover:bg-violet-50'
+                      }`}
+                      title="Choisir l'action au clic dans le vide sur le plan : déplacer l'arbre sélectionné ou poser un nouvel arbre"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                      <span>Clic plan : {simClickMode === 'add' ? '+ Poser' : 'Déplacer'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setShowShadowsLayer((v) => !v)}
@@ -7852,37 +7996,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     </button>
                     <button
                       type="button"
-                      onClick={async () => {
-                        if (!selectedTerrainId) return;
-                        await fb.add('structures', {
-                          id: uuidv4(),
-                          terrainId: selectedTerrainId,
-                          name: simTree.name.trim() || "Arbre d'ombrage",
-                          type: 'shade_tree',
-                          positions: [{ x: Math.round(simTree.x), y: Math.round(simTree.y) }],
-                          width: Math.max(40, simTree.spacingCm),
-                          height: Math.max(40, simTree.spacingCm),
-                          heightCm: Math.max(40, simTree.heightCm),
-                          rotation: 0,
-                          color: '#3f6212',
-                          icon: 'TreePine',
-                        });
-                        setShowShadeTreesLayer(true);
-                        setSimTree(null);
-                      }}
+                      onClick={() => fixSimTreeList([activeSimTree])}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer shadow-xs"
-                      title="Enregistrer cet arbre simulé sur le plan comme arbre d'ombrage fixe"
+                      title="Enregistrer l'arbre sélectionné sur le plan comme arbre d'ombrage fixe"
                     >
                       <Save className="w-3.5 h-3.5" />
-                      <span>Fixer sur le plan</span>
+                      <span>{simTrees.length > 1 ? `Fixer #${activeIndex + 1}` : 'Fixer sur le plan'}</span>
                     </button>
+                    {simTrees.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => fixSimTreeList(simTrees)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                        title="Enregistrer tous les arbres simulés comme arbres d'ombrage fixes"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>Tout fixer ({simTrees.length})</span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => {
-                        setSimTree(null);
-                        setIsDraggingSimTree(false);
-                        simTreeDragOffsetRef.current = null;
-                      }}
+                      onClick={clearSimTrees}
                       className="p-1 rounded-lg text-violet-900 hover:bg-violet-100 cursor-pointer"
                       title="Fermer la simulation"
                     >
@@ -7891,8 +8025,55 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   </div>
                 </div>
 
+                {/* Simulated trees selector strip */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {simTrees.map((st, idx) => {
+                    const isActive = st.id === activeSimTree.id;
+                    const sunInfo = simTreesImpact.perSimSun[st.id];
+                    return (
+                      <div
+                        key={st.id}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border pl-2.5 pr-1.5 py-1 text-xs transition-all ${
+                          isActive
+                            ? 'bg-violet-600 border-violet-600 text-white shadow-xs'
+                            : 'bg-white border-violet-200 text-violet-950 hover:bg-violet-50'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSimTreeId(st.id)}
+                          className="inline-flex items-center gap-1.5 cursor-pointer text-left"
+                        >
+                          <span className={`font-bold ${isActive ? 'text-violet-100' : 'text-violet-700'}`}>
+                            #{idx + 1}
+                          </span>
+                          <span className="font-semibold truncate max-w-[140px]">
+                            {st.name || `Arbre ${idx + 1}`}
+                          </span>
+                          <span className={`text-[10px] font-mono ${isActive ? 'text-violet-100' : 'text-stone-500'}`}>
+                            Ø{formatMetersLabel(st.spacingCm)}·H{formatMetersLabel(st.heightCm)}
+                            {sunInfo ? `·☀${sunInfo.sunExposurePct}%` : ''}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeSimulatedTree(st.id)}
+                          className={`p-0.5 rounded cursor-pointer ${
+                            isActive ? 'hover:bg-violet-500 text-violet-100' : 'hover:bg-violet-100 text-stone-400 hover:text-red-600'
+                          }`}
+                          title="Retirer cet arbre simulé"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="font-semibold text-stone-600 mr-1">Gabarits rapides :</span>
+                  <span className="font-semibold text-stone-600 mr-1">
+                    Gabarits (#{activeIndex + 1}) :
+                  </span>
                   {[
                     { label: 'Fruitier nain (Ø 2,5m · H 2,5m)', spacingCm: 250, heightCm: 250 },
                     { label: 'Fruitier moyen (Ø 4m · H 4m)', spacingCm: 400, heightCm: 400 },
@@ -7904,12 +8085,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       key={preset.label}
                       type="button"
                       onClick={() =>
-                        setSimTree((prev) =>
-                          prev ? { ...prev, spacingCm: preset.spacingCm, heightCm: preset.heightCm } : prev
+                        setSimTrees((prev) =>
+                          prev.map((item) =>
+                            item.id === activeSimTree.id
+                              ? { ...item, spacingCm: preset.spacingCm, heightCm: preset.heightCm }
+                              : item
+                          )
                         )
                       }
                       className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
-                        simTree.spacingCm === preset.spacingCm && simTree.heightCm === preset.heightCm
+                        activeSimTree.spacingCm === preset.spacingCm && activeSimTree.heightCm === preset.heightCm
                           ? 'bg-violet-600 border-violet-600 text-white'
                           : 'bg-white border-violet-200 text-violet-900 hover:bg-violet-50'
                       }`}
@@ -7921,11 +8106,18 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 bg-white p-3 rounded-xl border border-violet-200/80">
                   <div>
-                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Nom affiché</label>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">
+                      Nom affiché (#{activeIndex + 1})
+                    </label>
                     <input
                       type="text"
-                      value={simTree.name}
-                      onChange={(e) => setSimTree((prev) => (prev ? { ...prev, name: e.target.value } : prev))}
+                      value={activeSimTree.name}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setSimTrees((prev) =>
+                          prev.map((item) => (item.id === activeSimTree.id ? { ...item, name: nextName } : item))
+                        );
+                      }}
                       placeholder="Ex. Tilleul, Chêne, Noyer..."
                       className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs outline-none focus:ring-2 focus:ring-violet-500"
                     />
@@ -7933,73 +8125,73 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-[11px] font-semibold text-stone-600">Envergure Ø (cm)</label>
-                      <span className="text-[10px] font-mono text-stone-500">{formatMetersLabel(simTree.spacingCm)}</span>
+                      <span className="text-[10px] font-mono text-stone-500">{formatMetersLabel(activeSimTree.spacingCm)}</span>
                     </div>
-                    <input
-                      type="number"
-                      min="40"
-                      step="25"
-                      value={simTree.spacingCm}
-                      onChange={(e) =>
-                        setSimTree((prev) =>
-                          prev
-                            ? { ...prev, spacingCm: Math.max(40, parsePositiveSpacingCm(e.target.value) || 40) }
-                            : prev
-                        )
-                      }
+                    <NumericInput
+                      integer
+                      min={40}
+                      value={activeSimTree.spacingCm}
+                      onValueChange={(val) => {
+                        if (val !== undefined) {
+                          setSimTrees((prev) =>
+                            prev.map((item) => (item.id === activeSimTree.id ? { ...item, spacingCm: val } : item))
+                          );
+                        }
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono outline-none focus:ring-2 focus:ring-violet-500"
                     />
                   </div>
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-[11px] font-semibold text-stone-600">Hauteur (cm)</label>
-                      <span className="text-[10px] font-mono text-stone-500">{formatMetersLabel(simTree.heightCm)}</span>
+                      <span className="text-[10px] font-mono text-stone-500">{formatMetersLabel(activeSimTree.heightCm)}</span>
                     </div>
-                    <input
-                      type="number"
-                      min="40"
-                      step="25"
-                      value={simTree.heightCm}
-                      onChange={(e) =>
-                        setSimTree((prev) =>
-                          prev
-                            ? { ...prev, heightCm: Math.max(40, parsePositiveSpacingCm(e.target.value) || 40) }
-                            : prev
-                        )
-                      }
+                    <NumericInput
+                      integer
+                      min={40}
+                      value={activeSimTree.heightCm}
+                      onValueChange={(val) => {
+                        if (val !== undefined) {
+                          setSimTrees((prev) =>
+                            prev.map((item) => (item.id === activeSimTree.id ? { ...item, heightCm: val } : item))
+                          );
+                        }
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 text-xs font-mono outline-none focus:ring-2 focus:ring-violet-500"
                     />
                   </div>
                   <div className="flex flex-col justify-center bg-violet-50/70 border border-violet-100 rounded-lg px-2.5 py-1.5 text-xs">
                     <div className="font-semibold text-violet-950">
-                      ☀ Soleil à cet endroit : {simTreeImpact.selfSunExposurePct}%
+                      ☀ Soleil (#{activeIndex + 1}) : {activeSelfSun.sunExposurePct}%
                     </div>
                     <div className="text-[11px] text-violet-800">
                       Déficit plein soleil :{' '}
                       <strong>
-                        {simTreeImpact.selfDeficitVsFullSunPct > 0
-                          ? `-${simTreeImpact.selfDeficitVsFullSunPct}%`
+                        {activeSelfSun.deficitVsFullSunPct > 0
+                          ? `-${activeSelfSun.deficitVsFullSunPct}%`
                           : '0%'}
                       </strong>
                     </div>
                     <div className="text-[10px] font-mono text-stone-500 mt-0.5">
-                      Pos : {Math.round(simTree.x)} × {Math.round(simTree.y)} cm
+                      Pos : {Math.round(activeSimTree.x)} × {Math.round(activeSimTree.y)} cm
                     </div>
                   </div>
                 </div>
 
-                {simTreeImpact.affectedTrees.length === 0 ? (
+                {simTreesImpact.affectedTrees.length === 0 ? (
                   <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>Aucun fruitier existant n’est significativement ombré à cet emplacement (&lt; 3%).</span>
+                    <span>
+                      Aucun fruitier existant n’est significativement ombré par {simTrees.length > 1 ? 'ces arbres simulés' : 'cet arbre'} (&lt; 3%).
+                    </span>
                   </div>
                 ) : (
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-violet-950">
-                      Fruitiers impactés par l’ombre de cet arbre ({simTreeImpact.affectedTrees.length}) :
+                      Fruitiers impactés par l’ombre {simTrees.length > 1 ? 'cumulée' : 'de cet arbre'} ({simTreesImpact.affectedTrees.length}) :
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
-                      {simTreeImpact.affectedTrees.map((imp) => {
+                      {simTreesImpact.affectedTrees.map((imp) => {
                         const targetTree = placedTrees.find((t: any) => t.id === imp.treeId);
                         return (
                           <div
@@ -8018,6 +8210,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   {imp.beforeSunPct}% → <strong>{imp.afterSunPct}%</strong>
                                 </span>
                               </div>
+                              {simTrees.length > 1 && imp.sources && imp.sources.length > 0 && (
+                                <div className="text-[10px] text-violet-700 truncate">
+                                  Par : {imp.sources.join(', ')}
+                                </div>
+                              )}
                               {imp.becomesRisky && (
                                 <div className="text-[10px] font-semibold text-red-700">
                                   ⚠ Passe sous la cible ({imp.recommendedMinSunPct}%)
@@ -8040,7 +8237,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             {toolMode === 'select' &&
               selectedTreeDetails &&
@@ -8263,18 +8461,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             aria-label="Angle du Nord en degrés"
                           />
                           <div className="flex items-center border border-stone-200 rounded-lg px-1.5 py-0.5 bg-stone-50">
-                            <input
-                              type="number"
+                            <NumericInput
+                              integer
                               min={0}
                               max={359}
                               value={northAngle}
-                              onChange={(e) => {
-                                const val = parseInt(e.target.value, 10);
-                                if (!Number.isNaN(val)) {
+                              onValueChange={(val) => {
+                                if (val !== undefined) {
                                   persistNorthAngle(val);
                                 }
                               }}
-                              className="w-9 text-right bg-transparent outline-none font-mono font-semibold text-stone-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              className="w-9 text-right bg-transparent outline-none font-mono font-semibold text-stone-800"
                               aria-label="Valeur exacte en degrés"
                             />
                             <span className="text-stone-400 ml-0.5">°</span>
@@ -8524,21 +8721,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="font-semibold text-stone-700">Rotation</span>
                           <div className="flex items-center border border-stone-200 rounded-lg px-1.5 py-0.5 bg-stone-50">
-                            <input
-                              type="number"
+                            <NumericInput
                               min={-180}
                               max={180}
-                              step={0.5}
                               value={bgRotation}
-                              onChange={(e) => {
-                                const val = parseFloat(e.target.value);
-                                if (!Number.isNaN(val)) {
-                                  const clamped = Math.max(-180, Math.min(180, val));
-                                  setBgRotation(clamped);
+                              onValueChange={(val) => {
+                                if (val !== undefined) {
+                                  setBgRotation(val);
                                 }
                               }}
                               onBlur={() => persistBgCalibration()}
-                              className="w-11 text-right bg-transparent outline-none font-mono font-semibold text-stone-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              className="w-11 text-right bg-transparent outline-none font-mono font-semibold text-stone-800"
                             />
                             <span className="text-stone-400 ml-0.5">°</span>
                           </div>
@@ -8576,21 +8769,18 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="font-semibold text-stone-700">Échelle / Zoom photo</span>
                           <div className="flex items-center border border-stone-200 rounded-lg px-1.5 py-0.5 bg-stone-50">
-                            <input
-                              type="number"
+                            <NumericInput
+                              integer
                               min={20}
                               max={1000}
-                              step={1}
                               value={Math.round(bgScale * 100)}
-                              onChange={(e) => {
-                                const val = parseFloat(e.target.value);
-                                if (!Number.isNaN(val)) {
-                                  const next = Math.max(0.2, Math.min(10, val / 100));
-                                  setBgScale(next);
+                              onValueChange={(val) => {
+                                if (val !== undefined) {
+                                  setBgScale(Math.max(0.2, Math.min(10, val / 100)));
                                 }
                               }}
                               onBlur={() => persistBgCalibration()}
-                              className="w-11 text-right bg-transparent outline-none font-mono font-semibold text-stone-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              className="w-11 text-right bg-transparent outline-none font-mono font-semibold text-stone-800"
                             />
                             <span className="text-stone-400 ml-0.5">%</span>
                           </div>
@@ -9024,7 +9214,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               isAddingStructure ||
                               isMovingTree ||
                               isCopyingTree ||
-                              Boolean(simTree) ||
+                              isSimModeActive ||
                               Boolean(redrawingStructureId) ||
                               Boolean(redrawingPolygonStructureId)
                             ? 'cursor-crosshair'
@@ -9127,7 +9317,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 </svg>
 
                 {/* Shadow Projection Layer (Sun / North-South orientation, Selected Tree Focus, or Arbitrary Tree Simulation) */}
-                {(((showShadowsLayer || isAdvisorOpen || Boolean(simTree)) && activeVisualShadowShapes.length > 0) ||
+                {(((showShadowsLayer || isAdvisorOpen || isSimModeActive) && activeVisualShadowShapes.length > 0) ||
                   (isTreeShadowFocusActive && activeVisualShadowShapes.length > 0)) && (
                   <svg
                     width={canvasW}
@@ -10706,12 +10896,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         );
                       })()}
 
-                      {/* Interactive draggable circle for free shadow tree simulation */}
-                      {simTree && (() => {
-                        const simPx = Math.max(18, simTree.spacingCm * zoom);
-                        const simBadge = Math.max(14, Math.min(30, Math.round(simPx * 0.28)));
+                      {/* Interactive draggable circles for free shadow tree simulation */}
+                      {simTrees.map((st, idx) => {
+                        const simPx = Math.max(18, st.spacingCm * zoom);
+                        const simBadge = Math.max(16, Math.min(30, Math.round(simPx * 0.28)));
+                        const isActiveSim = activeSimTree?.id === st.id;
+                        const isDraggingThis = draggingSimTreeId === st.id;
                         return (
                           <div
+                            key={st.id}
                             onMouseDown={(e) => {
                               if (e.button !== 0 || isHandActive || isMeasuring || !containerRef.current) return;
                               e.stopPropagation();
@@ -10719,40 +10912,60 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               const mx = e.clientX - rect.left;
                               const my = e.clientY - rect.top;
                               simTreeDragOffsetRef.current = {
-                                x: mx - simTree.x * zoom,
-                                y: my - simTree.y * zoom,
+                                x: mx - st.x * zoom,
+                                y: my - st.y * zoom,
                               };
-                              setIsDraggingSimTree(true);
+                              setSelectedSimTreeId(st.id);
+                              setDraggingSimTreeId(st.id);
                               setIsActuallyDragging(false);
                               setHoveredPlanItem(null);
                             }}
-                            onClick={(e) => e.stopPropagation()}
-                            className={`absolute rounded-full flex items-center justify-center z-30 shadow-lg ${
-                              isDraggingSimTree ? 'cursor-grabbing ring-4 ring-violet-300/60' : 'cursor-grab hover:ring-2 hover:ring-violet-400'
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedSimTreeId(st.id);
+                            }}
+                            className={`absolute rounded-full flex items-center justify-center shadow-lg ${
+                              isActiveSim ? 'z-30' : 'z-25'
+                            } ${
+                              isDraggingThis
+                                ? 'cursor-grabbing ring-4 ring-violet-300/80'
+                                : isActiveSim
+                                  ? 'cursor-grab ring-2 ring-violet-500 ring-offset-1'
+                                  : 'cursor-grab hover:ring-2 hover:ring-violet-400'
                             }`}
                             style={{
-                              left: simTree.x * zoom - simPx / 2,
-                              top: simTree.y * zoom - simPx / 2,
+                              left: st.x * zoom - simPx / 2,
+                              top: st.y * zoom - simPx / 2,
                               width: simPx,
                               height: simPx,
-                              background:
-                                'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.42) 0%, rgba(124,58,237,0.28) 45%, rgba(109,40,217,0.14) 100%)',
-                              border: '2.5px dashed #6d28d9',
+                              background: isActiveSim
+                                ? 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.45) 0%, rgba(124,58,237,0.32) 45%, rgba(109,40,217,0.16) 100%)'
+                                : 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.35) 0%, rgba(124,58,237,0.22) 45%, rgba(109,40,217,0.10) 100%)',
+                              border: isActiveSim ? '2.5px solid #6d28d9' : '2px dashed #7c3aed',
                             }}
-                            title="Glisser pour déplacer l'arbre simulé"
+                            title={`#${idx + 1} ${st.name || 'Arbre simulé'} — cliquer pour sélectionner ou glisser pour déplacer`}
                           >
                             <div
-                              className="rounded-full bg-violet-700 text-white flex items-center justify-center shadow-sm border-2 border-white"
+                              className={`rounded-full text-white flex items-center justify-center shadow-sm border-2 border-white font-bold text-[10px] ${
+                                isActiveSim ? 'bg-violet-700' : 'bg-violet-500'
+                              }`}
                               style={{ width: simBadge, height: simBadge }}
                             >
-                              <TreePine className="w-3.5 h-3.5" />
+                              {simTrees.length > 1 ? `#${idx + 1}` : <TreePine className="w-3.5 h-3.5" />}
                             </div>
-                            <div className="pointer-events-none absolute -bottom-6 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-violet-900/95 text-white text-[10px] font-semibold whitespace-nowrap shadow-sm border border-violet-400/50">
-                              {simTree.name || 'Arbre simulé'} · Ø {formatMetersLabel(simTree.spacingCm)} · H {formatMetersLabel(simTree.heightCm)}
+                            <div
+                              className={`pointer-events-none absolute -bottom-6 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md text-white text-[10px] font-semibold whitespace-nowrap shadow-sm border ${
+                                isActiveSim
+                                  ? 'bg-violet-900/95 border-violet-300'
+                                  : 'bg-violet-800/90 border-violet-400/50'
+                              }`}
+                            >
+                              {simTrees.length > 1 ? `#${idx + 1} ` : ''}
+                              {st.name || 'Arbre simulé'} · Ø {formatMetersLabel(st.spacingCm)} · H {formatMetersLabel(st.heightCm)}
                             </div>
                           </div>
                         );
-                      })()}
+                      })}
 
                       {/* Alignment Guides SVG */}
                       {activeAlignGuides.length > 0 && !isMeasuring && (
@@ -13296,6 +13509,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         Source principale : {risk.mainSources[0].label} (H {formatMetersLabel(risk.mainSources[0].heightCm)} · -{risk.mainSources[0].contributionPct}%)
                                       </div>
                                     )}
+                                    {(() => {
+                                      const simImp = simImpactByTreeId.get(tree.id);
+                                      if (!simImp) return null;
+                                      return (
+                                        <div className="text-[9.5px] font-semibold text-violet-900 bg-violet-100/90 rounded px-1 py-0.5 mt-0.5 leading-tight">
+                                          Avec simulation : -{simImp.addedShadePct}% ombre → {simImp.afterSunPct}% soleil
+                                          {simImp.becomesRisky ? ' ⚠' : ''}
+                                        </div>
+                                      );
+                                    })()}
                                   </div>
                                 );
                               })()}
@@ -13949,13 +14172,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               Depuis bord gauche (X)
                             </label>
                             <div className="flex items-center gap-1">
-                              <input
-                                type="number"
-                                step="1"
+                              <NumericInput
+                                integer
                                 value={distG}
-                                onChange={(e) => {
-                                  const val = Number(e.target.value);
-                                  if (Number.isFinite(val)) {
+                                onValueChange={(val) => {
+                                  if (val !== undefined) {
                                     setNewTree({ ...newTree, positionX: Math.round(bounds.minX + val) });
                                   }
                                 }}
@@ -13972,13 +14193,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               Depuis bord haut (Y)
                             </label>
                             <div className="flex items-center gap-1">
-                              <input
-                                type="number"
-                                step="1"
+                              <NumericInput
+                                integer
                                 value={distH}
-                                onChange={(e) => {
-                                  const val = Number(e.target.value);
-                                  if (Number.isFinite(val)) {
+                                onValueChange={(val) => {
+                                  if (val !== undefined) {
                                     setNewTree({ ...newTree, positionY: Math.round(bounds.minY + val) });
                                   }
                                 }}
@@ -14029,12 +14248,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                     <option value="up">En haut (-Y)</option>
                                   </select>
                                   <div className="flex items-center gap-1">
-                                    <input
-                                      type="number"
-                                      min="10"
-                                      step="10"
+                                    <NumericInput
+                                      integer
+                                      min={10}
                                       value={relDistanceCm}
-                                      onChange={(e) => setRelDistanceCm(Number(e.target.value) || 0)}
+                                      onValueChange={(val) => {
+                                        if (val !== undefined) setRelDistanceCm(val);
+                                      }}
                                       className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs font-mono"
                                       title="Entraxe souhaité en cm"
                                     />
@@ -14289,12 +14509,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-stone-700 mb-1">Envergure / Espacement (cm)</label>
-                      <input
-                        type="number"
-                        min="40"
-                        step="10"
+                      <NumericInput
+                        integer
+                        min={40}
                         value={newTree.spacing || 200}
-                        onChange={e => setNewTree({ ...newTree, spacing: parsePositiveSpacingCm(e.target.value) || 200 })}
+                        onValueChange={(val) => {
+                          if (val !== undefined) setNewTree({ ...newTree, spacing: val });
+                        }}
                         className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white"
                       />
                     </div>
@@ -14314,13 +14535,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           </button>
                         )}
                       </div>
-                      <input
-                        type="number"
-                        min="40"
-                        step="10"
-                        value={newTree.heightCm ?? ''}
+                      <NumericInput
+                        integer
+                        min={40}
+                        allowEmpty
+                        value={newTree.heightCm}
                         placeholder={`Auto : ${getTreeAutoHeightCm(newTree.species, newTree.rootstock, newTree.spacing)} cm`}
-                        onChange={e => setNewTree({ ...newTree, heightCm: parsePositiveSpacingCm(e.target.value) })}
+                        onValueChange={(val) => setNewTree({ ...newTree, heightCm: val })}
                         className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm bg-white"
                       />
                     </div>
@@ -14587,12 +14808,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         </div>
                         <div>
                           <label className="block text-xs font-medium text-stone-600 mb-1">Envergure (cm)</label>
-                          <input
-                            type="number"
-                            min="40"
-                            step="10"
+                          <NumericInput
+                            integer
+                            min={40}
                             value={editTreeData.spacing || 200}
-                            onChange={e => setEditTreeData({...editTreeData, spacing: parsePositiveSpacingCm(e.target.value) || 200})}
+                            onValueChange={(val) => {
+                              if (val !== undefined) setEditTreeData({ ...editTreeData, spacing: val });
+                            }}
                             className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500"
                           />
                           <p className="mt-1 text-[10px] text-stone-500">
@@ -14614,13 +14836,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             </button>
                           )}
                         </div>
-                        <input
-                          type="number"
-                          min="40"
-                          step="10"
-                          value={editTreeData.heightCm ?? ''}
+                        <NumericInput
+                          integer
+                          min={40}
+                          allowEmpty
+                          value={editTreeData.heightCm}
                           placeholder={`Auto : ${getTreeAutoHeightCm(editTreeData.species, editTreeData.rootstock, editTreeData.spacing)} cm`}
-                          onChange={e => setEditTreeData({ ...editTreeData, heightCm: parsePositiveSpacingCm(e.target.value) })}
+                          onValueChange={(val) => setEditTreeData({ ...editTreeData, heightCm: val })}
                           className="w-full px-3 py-2 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500"
                         />
                       </div>
@@ -14659,13 +14881,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             <div className="grid grid-cols-2 gap-2.5">
                               <div>
                                 <label className="block text-[11px] text-stone-500 mb-0.5">Bord gauche / X (cm)</label>
-                                <input
-                                  type="number"
+                                <NumericInput
+                                  integer
                                   disabled={Boolean(editTreeData.isLocked)}
                                   value={distG}
-                                  onChange={e => {
-                                    const val = Number(e.target.value);
-                                    if (Number.isFinite(val)) {
+                                  onValueChange={(val) => {
+                                    if (val !== undefined) {
                                       setEditTreeData({ ...editTreeData, positionX: Math.round(bounds.minX + val) });
                                     }
                                   }}
@@ -14675,13 +14896,12 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               </div>
                               <div>
                                 <label className="block text-[11px] text-stone-500 mb-0.5">Bord haut / Y (cm)</label>
-                                <input
-                                  type="number"
+                                <NumericInput
+                                  integer
                                   disabled={Boolean(editTreeData.isLocked)}
                                   value={distH}
-                                  onChange={e => {
-                                    const val = Number(e.target.value);
-                                    if (Number.isFinite(val)) {
+                                  onValueChange={(val) => {
+                                    if (val !== undefined) {
                                       setEditTreeData({ ...editTreeData, positionY: Math.round(bounds.minY + val) });
                                     }
                                   }}
@@ -15414,9 +15634,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 className="flex items-center gap-1"
                               >
                                 <input
-                                  type="number"
-                                  min="40"
-                                  step="10"
+                                  type="text"
+                                  inputMode="numeric"
                                   autoFocus
                                   value={inlineSpacingEdit.value}
                                   onChange={(e) => setInlineSpacingEdit({ treeId: selectedTreeDetails.id, value: e.target.value })}
@@ -15478,9 +15697,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                     className="flex items-center gap-1 flex-wrap"
                                   >
                                     <input
-                                      type="number"
-                                      min="40"
-                                      step="10"
+                                      type="text"
+                                      inputMode="numeric"
                                       autoFocus
                                       value={inlineHeightEdit.value}
                                       onChange={(e) =>

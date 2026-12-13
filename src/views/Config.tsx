@@ -4,6 +4,7 @@ import { db, ConfigItem } from '../db';
 import { v4 as uuidv4 } from 'uuid';
 import { Settings, Plus, Trash2, Edit2, Palette, XCircle, CheckCircle2, Trees, BookOpen, Info, Activity, Calendar, RefreshCw, Sparkles, AlertCircle, AlertTriangle, Zap, ShieldCheck, Database, HardDrive, CheckCircle, ExternalLink, ArrowRight, Check, X, CheckSquare, Square, MapPin } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
+import { NumericInput } from '../components/NumericInput';
 import { ICON_LIST, ICON_MAP, GARDEN_EMOJIS, GARDEN_EMOJI_CATEGORIES } from '../constants';
 import { getDistinctColor } from '../utils/common';
 import { PLANT_CATALOG } from '../catalog';
@@ -1439,9 +1440,8 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                   <div className="flex items-center gap-1 bg-stone-50 border border-stone-200 rounded-md px-2 py-1 shrink-0" title="Envergure par défaut suggérée pour ce porte-greffe (en cm)">
                     <span className="text-[11px] font-medium text-stone-500">Ø</span>
                     <input
-                      type="number"
-                      min="40"
-                      step="10"
+                      type="text"
+                      inputMode="numeric"
                       value={newRootstockSpacingCm}
                       onChange={e => setNewRootstockSpacingCm(e.target.value)}
                       placeholder="cm"
@@ -1573,9 +1573,8 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                                 <div className="flex items-center gap-1 bg-white border border-stone-300 rounded px-2 py-1 shrink-0" title="Envergure conseillée par défaut (cm)">
                                   <span className="text-[11px] text-stone-500 font-medium">Ø</span>
                                   <input
-                                    type="number"
-                                    min="40"
-                                    step="10"
+                                    type="text"
+                                    inputMode="numeric"
                                     value={editingRootstockSpacingCm}
                                     onChange={e => setEditingRootstockSpacingCm(e.target.value)}
                                     placeholder={String(getDefaultSpacingForRootstockName(editingItemValue || item.value) || 350)}
@@ -1782,15 +1781,36 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
                         </div>
                         <div className="space-y-1">
                           <label className="text-[10px] font-medium text-stone-600 uppercase tracking-wider">Largeur (cm)</label>
-                          <input type="number" min="1" value={zoneAttrs.width || ''} onChange={e => setZoneAttrs({...zoneAttrs, width: Number(e.target.value)})} className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs" />
+                          <NumericInput
+                            integer
+                            allowEmpty
+                            min={1}
+                            value={zoneAttrs.width}
+                            onValueChange={val => setZoneAttrs((prev: any) => ({ ...prev, width: val }))}
+                            className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-white"
+                          />
                         </div>
                         <div className="space-y-1">
                           <label className="text-[10px] font-medium text-stone-600 uppercase tracking-wider">Longueur (cm)</label>
-                          <input type="number" min="1" value={zoneAttrs.height || ''} onChange={e => setZoneAttrs({...zoneAttrs, height: Number(e.target.value)})} className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs" />
+                          <NumericInput
+                            integer
+                            allowEmpty
+                            min={1}
+                            value={zoneAttrs.height}
+                            onValueChange={val => setZoneAttrs((prev: any) => ({ ...prev, height: val }))}
+                            className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-white"
+                          />
                         </div>
                         <div className="space-y-1">
                           <label className="text-[10px] font-medium text-stone-600 uppercase tracking-wider">Espacement (cm)</label>
-                          <input type="number" min="1" value={zoneAttrs.scale || 10} onChange={e => setZoneAttrs({...zoneAttrs, scale: Number(e.target.value)})} className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs" />
+                          <NumericInput
+                            integer
+                            min={1}
+                            fallbackOnBlur={10}
+                            value={zoneAttrs.scale ?? 10}
+                            onValueChange={val => setZoneAttrs((prev: any) => ({ ...prev, scale: val ?? 10 }))}
+                            className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-white"
+                          />
                         </div>
                         <div className="md:col-span-3 flex justify-end gap-2 mt-1">
                           <button type="button" onClick={() => setEditingZoneId(null)} className="px-3 py-1.5 text-xs text-stone-600 hover:bg-stone-200 rounded-md">Annuler</button>
@@ -1836,47 +1856,51 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
 
                           <div className="space-y-1">
                             <label className="text-[10px] font-medium text-stone-600 uppercase tracking-wider">Largeur Totale (cm)</label>
-                            <input 
-                              type="number" 
-                              value={terrainAttrs.width || ''} 
-                              onChange={e => {
-                                const w = Number(e.target.value);
-                                if (terrainShapeType !== 'custom') {
+                            <NumericInput
+                              integer
+                              allowEmpty
+                              min={1}
+                              value={terrainAttrs.width}
+                              onValueChange={val => {
+                                if (val !== undefined && val > 0 && terrainShapeType !== 'custom') {
+                                  const w = val;
                                   const h = terrainAttrs.height || 1000;
-                                  let pts = [];
+                                  let pts: { x: number; y: number }[] = [];
                                   if (terrainShapeType === 'rectangle') pts = [{x:0,y:0}, {x:w,y:0}, {x:w,y:h}, {x:0,y:h}];
                                   else if (terrainShapeType === 'l-shape') pts = [{x:0,y:0}, {x:w,y:0}, {x:w,y:h}, {x:w/2,y:h}, {x:w/2,y:h/2}, {x:0,y:h/2}];
                                   else if (terrainShapeType === 'u-shape') pts = [{x:0,y:0}, {x:w,y:0}, {x:w,y:h}, {x:w*0.7,y:h}, {x:w*0.7,y:h*0.3}, {x:w*0.3,y:h*0.3}, {x:w*0.3,y:h}, {x:0,y:h}];
-                                  setTerrainAttrs({...terrainAttrs, width: w, points: pts});
+                                  setTerrainAttrs((prev: any) => ({ ...prev, width: val, points: pts }));
                                   setPointsRaw(pts.map(p => `${p.x},${p.y}`).join('; '));
                                 } else {
-                                  setTerrainAttrs({...terrainAttrs, width: w});
+                                  setTerrainAttrs((prev: any) => ({ ...prev, width: val }));
                                 }
-                              }} 
-                              className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs" 
+                              }}
+                              className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-white"
                             />
                           </div>
 
                           <div className="space-y-1">
                             <label className="text-[10px] font-medium text-stone-600 uppercase tracking-wider">Longueur Totale (cm)</label>
-                            <input 
-                              type="number" 
-                              value={terrainAttrs.height || ''} 
-                              onChange={e => {
-                                const h = Number(e.target.value);
-                                if (terrainShapeType !== 'custom') {
+                            <NumericInput
+                              integer
+                              allowEmpty
+                              min={1}
+                              value={terrainAttrs.height}
+                              onValueChange={val => {
+                                if (val !== undefined && val > 0 && terrainShapeType !== 'custom') {
                                   const w = terrainAttrs.width || 1000;
-                                  let pts = [];
+                                  const h = val;
+                                  let pts: { x: number; y: number }[] = [];
                                   if (terrainShapeType === 'rectangle') pts = [{x:0,y:0}, {x:w,y:0}, {x:w,y:h}, {x:0,y:h}];
                                   else if (terrainShapeType === 'l-shape') pts = [{x:0,y:0}, {x:w,y:0}, {x:w,y:h}, {x:w/2,y:h}, {x:w/2,y:h/2}, {x:0,y:h/2}];
                                   else if (terrainShapeType === 'u-shape') pts = [{x:0,y:0}, {x:w,y:0}, {x:w,y:h}, {x:w*0.7,y:h}, {x:w*0.7,y:h*0.3}, {x:w*0.3,y:h*0.3}, {x:w*0.3,y:h}, {x:0,y:h}];
-                                  setTerrainAttrs({...terrainAttrs, height: h, points: pts});
+                                  setTerrainAttrs((prev: any) => ({ ...prev, height: val, points: pts }));
                                   setPointsRaw(pts.map(p => `${p.x},${p.y}`).join('; '));
                                 } else {
-                                  setTerrainAttrs({...terrainAttrs, height: h});
+                                  setTerrainAttrs((prev: any) => ({ ...prev, height: val }));
                                 }
-                              }} 
-                              className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs" 
+                              }}
+                              className="w-full px-2 py-1.5 rounded-md border border-stone-200 text-xs bg-white"
                             />
                           </div>
 

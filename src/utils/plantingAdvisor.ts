@@ -2027,6 +2027,15 @@ export function assessStructureSunExposure(params: {
   };
 }
 
+export interface SimulatedTreeSpec {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  spacingCm: number;
+  heightCm: number;
+}
+
 export interface SimulatedTreeAffectedNeighbor {
   treeId: string;
   label: string;
@@ -2035,6 +2044,13 @@ export interface SimulatedTreeAffectedNeighbor {
   afterSunPct: number;
   recommendedMinSunPct: number;
   becomesRisky: boolean;
+  sources?: string[];
+}
+
+export interface SimulatedTreeSelfSun {
+  id: string;
+  sunExposurePct: number;
+  deficitVsFullSunPct: number;
 }
 
 export interface SimulatedTreeImpactResult {
@@ -2042,6 +2058,195 @@ export interface SimulatedTreeImpactResult {
   selfSunExposurePct: number;
   selfDeficitVsFullSunPct: number;
   affectedTrees: SimulatedTreeAffectedNeighbor[];
+}
+
+export interface MultiSimulatedTreeImpactResult {
+  castShapes: VisualShadowShape[];
+  perSimSun: Record<string, SimulatedTreeSelfSun>;
+  affectedTrees: SimulatedTreeAffectedNeighbor[];
+}
+
+export function simulateArbitraryTreesImpact(params: {
+  sims: SimulatedTreeSpec[];
+  placedTrees: any[];
+  shadowScene: ShadowScene;
+  northAngleDeg: number;
+  baselineSunByTreeId?: Map<string, number>;
+  encyclopedia?: any[];
+  config?: any[];
+}): MultiSimulatedTreeImpactResult {
+  const { sims, placedTrees, shadowScene, northAngleDeg, baselineSunByTreeId, encyclopedia, config } = params;
+  if (!sims || sims.length === 0) {
+    return {
+      castShapes: [],
+      perSimSun: {},
+      affectedTrees: [],
+    };
+  }
+
+  const renderSpecs: Array<{ sample: SunSample; tag: 'mid' | 'am' | 'pm'; opacity: number }> = [
+    { sample: SUN_SAMPLES[0], tag: 'mid', opacity: 0.30 },
+    { sample: SUN_SAMPLES[1], tag: 'am', opacity: 0.16 },
+    { sample: SUN_SAMPLES[2], tag: 'pm', opacity: 0.16 },
+  ];
+
+  const castShapes: VisualShadowShape[] = [];
+  const simCircles: Array<ShadowCasterCircle & { displayLabel: string }> = [];
+
+  sims.forEach((sim, idx) => {
+    const spacing = Math.max(40, Number(sim.spacingCm) || 400);
+    const heightCm = Math.max(40, Number(sim.heightCm) || 500);
+    const radiusCm = spacing / 2;
+    const displayLabel = `#${idx + 1} ${(sim.name || 'Arbre simulé').trim()}`;
+
+    for (const spec of renderSpecs) {
+      const { vx, vy } = getShadowVector(northAngleDeg, spec.sample, heightCm);
+      castShapes.push({
+        id: `sim-cast-${sim.id}-${spec.tag}`,
+        kind: 'capsule',
+        cx: sim.x,
+        cy: sim.y,
+        r1: radiusCm,
+        tx: sim.x + vx,
+        ty: sim.y + vy,
+        r2: radiusCm * 0.84,
+        opacity: spec.opacity,
+        role: 'cast',
+        periodTag: spec.tag,
+      });
+    }
+
+    simCircles.push({
+      id: `__sim_tree_${sim.id}`,
+      label: displayLabel,
+      displayLabel,
+      kind: 'shade_tree',
+      cx: sim.x,
+      cy: sim.y,
+      radiusCm,
+      heightCm,
+    });
+  });
+
+  // Evaluate each simulated tree's own sun exposure (including existing scene + other simulated trees)
+  const perSimSun: Record<string, SimulatedTreeSelfSun> = {};
+  for (let i = 0; i < sims.length; i++) {
+    const sim = sims[i];
+    const selfCircle = simCircles[i];
+    let totalShade = 0;
+    for (const sample of SUN_SAMPLES) {
+      let maxS = 0;
+      for (const poly of shadowScene.polys) {
+        const s = computePolygonShadowStrengthAt(sim.x, sim.y, poly, northAngleDeg, sample, selfCircle.heightCm);
+        if (s > maxS) maxS = s;
+      }
+      for (const seg of shadowScene.segments) {
+        const s = computeSegmentShadowStrengthAt(sim.x, sim.y, seg, northAngleDeg, sample, selfCircle.heightCm);
+        if (s > maxS) maxS = s;
+      }
+      for (const circ of shadowScene.circles) {
+        const s = computeCircleShadowStrengthAt(sim.x, sim.y, circ, northAngleDeg, sample, selfCircle.heightCm);
+        if (s > maxS) maxS = s;
+      }
+      for (let j = 0; j < simCircles.length; j++) {
+        if (i === j) continue;
+        const s = computeCircleShadowStrengthAt(sim.x, sim.y, simCircles[j], northAngleDeg, sample, selfCircle.heightCm);
+        if (s > maxS) maxS = s;
+      }
+      totalShade += sample.weight * Math.min(1, maxS);
+    }
+    const sunExposurePct = Math.max(0, Math.min(100, Math.round((1 - totalShade) * 100)));
+    perSimSun[sim.id] = {
+      id: sim.id,
+      sunExposurePct,
+      deficitVsFullSunPct: 100 - sunExposurePct,
+    };
+  }
+
+  const affectedTrees: SimulatedTreeAffectedNeighbor[] = [];
+
+  for (const other of placedTrees) {
+    if (!other || other.positionX === undefined || other.positionY === undefined) continue;
+    const ox = Number(other.positionX);
+    const oy = Number(other.positionY);
+    if (!Number.isFinite(ox) || !Number.isFinite(oy)) continue;
+
+    const candidateSims = simCircles.filter((sc) => {
+      const maxReach = sc.heightCm * 1.45 + sc.radiusCm + 40;
+      return Math.hypot(ox - sc.cx, oy - sc.cy) <= maxReach;
+    });
+    if (candidateSims.length === 0) continue;
+
+    const otherH = resolveTreeHeightCm(other, encyclopedia, config, placedTrees);
+    const sunNeed = resolveSpeciesSunNeed(other.species);
+    const recommendedMinSunPct = sunNeed === 'full_sun' ? 75 : 50;
+
+    let totalShadeWithSim = 0;
+    let totalShadeWithoutSim = 0;
+    let addedRawShade = 0;
+    const contribBySim = new Map<string, number>();
+
+    for (const sample of SUN_SAMPLES) {
+      let existingMax = 0;
+      for (const poly of shadowScene.polys) {
+        const s = computePolygonShadowStrengthAt(ox, oy, poly, northAngleDeg, sample, otherH);
+        if (s > existingMax) existingMax = s;
+      }
+      for (const seg of shadowScene.segments) {
+        const s = computeSegmentShadowStrengthAt(ox, oy, seg, northAngleDeg, sample, otherH);
+        if (s > existingMax) existingMax = s;
+      }
+      for (const circ of shadowScene.circles) {
+        if (circ.id === other.id) continue;
+        const s = computeCircleShadowStrengthAt(ox, oy, circ, northAngleDeg, sample, otherH);
+        if (s > existingMax) existingMax = s;
+      }
+
+      let maxSimShade = 0;
+      for (const sc of candidateSims) {
+        const s = computeCircleShadowStrengthAt(ox, oy, sc, northAngleDeg, sample, otherH);
+        if (s > maxSimShade) maxSimShade = s;
+        if (s > 0) {
+          contribBySim.set(sc.displayLabel, (contribBySim.get(sc.displayLabel) || 0) + sample.weight * s);
+        }
+      }
+
+      addedRawShade += sample.weight * maxSimShade;
+      totalShadeWithoutSim += sample.weight * Math.min(1, existingMax);
+      totalShadeWithSim += sample.weight * Math.min(1, Math.max(existingMax, maxSimShade));
+    }
+
+    const addedShadePct = Math.min(100, Math.round(addedRawShade * 100));
+    if (addedShadePct >= 3) {
+      const beforeSunPct =
+        baselineSunByTreeId?.get(other.id) ??
+        Math.max(0, Math.min(100, Math.round((1 - totalShadeWithoutSim) * 100)));
+      const afterSunPct = Math.max(0, Math.min(100, Math.round((1 - totalShadeWithSim) * 100)));
+      const sources = Array.from(contribBySim.entries())
+        .filter(([, w]) => w >= 0.025)
+        .sort((a, b) => b[1] - a[1])
+        .map(([lbl]) => lbl);
+
+      affectedTrees.push({
+        treeId: other.id,
+        label: other.variety ? `${other.species} (${other.variety})` : other.species || 'Arbre',
+        addedShadePct,
+        beforeSunPct,
+        afterSunPct,
+        recommendedMinSunPct,
+        becomesRisky: afterSunPct < recommendedMinSunPct,
+        sources,
+      });
+    }
+  }
+
+  affectedTrees.sort((a, b) => b.addedShadePct - a.addedShadePct);
+
+  return {
+    castShapes,
+    perSimSun,
+    affectedTrees,
+  };
 }
 
 export function simulateArbitraryTreeImpact(params: {
@@ -2059,114 +2264,20 @@ export function simulateArbitraryTreeImpact(params: {
   encyclopedia?: any[];
   config?: any[];
 }): SimulatedTreeImpactResult {
-  const { sim, placedTrees, shadowScene, northAngleDeg, baselineSunByTreeId, encyclopedia, config } = params;
-  const spacing = Math.max(40, Number(sim.spacingCm) || 400);
-  const heightCm = Math.max(40, Number(sim.heightCm) || 500);
-  const radiusCm = spacing / 2;
-
-  const renderSpecs: Array<{ sample: SunSample; tag: 'mid' | 'am' | 'pm'; opacity: number }> = [
-    { sample: SUN_SAMPLES[0], tag: 'mid', opacity: 0.30 },
-    { sample: SUN_SAMPLES[1], tag: 'am', opacity: 0.16 },
-    { sample: SUN_SAMPLES[2], tag: 'pm', opacity: 0.16 },
-  ];
-
-  const castShapes: VisualShadowShape[] = renderSpecs.map((spec) => {
-    const { vx, vy } = getShadowVector(northAngleDeg, spec.sample, heightCm);
-    return {
-      id: `sim-cast-${spec.tag}`,
-      kind: 'capsule',
-      cx: sim.x,
-      cy: sim.y,
-      r1: radiusCm,
-      tx: sim.x + vx,
-      ty: sim.y + vy,
-      r2: radiusCm * 0.84,
-      opacity: spec.opacity,
-      role: 'cast',
-      periodTag: spec.tag,
-    };
+  const res = simulateArbitraryTreesImpact({
+    sims: [{ id: 'single', ...params.sim }],
+    placedTrees: params.placedTrees,
+    shadowScene: params.shadowScene,
+    northAngleDeg: params.northAngleDeg,
+    baselineSunByTreeId: params.baselineSunByTreeId,
+    encyclopedia: params.encyclopedia,
+    config: params.config,
   });
-
-  const selfSunExposurePct = evaluatePointSunExposure(
-    sim.x,
-    sim.y,
-    shadowScene,
-    northAngleDeg,
-    heightCm
-  );
-
-  const simCircle: ShadowCasterCircle = {
-    id: '__sim_tree__',
-    label: sim.name || 'Arbre simulé',
-    kind: 'shade_tree',
-    cx: sim.x,
-    cy: sim.y,
-    radiusCm,
-    heightCm,
-  };
-
-  const maxReach = heightCm * 1.45 + radiusCm + 40;
-  const affectedTrees: SimulatedTreeAffectedNeighbor[] = [];
-
-  for (const other of placedTrees) {
-    if (!other || other.positionX === undefined || other.positionY === undefined) continue;
-    const ox = Number(other.positionX);
-    const oy = Number(other.positionY);
-    if (!Number.isFinite(ox) || !Number.isFinite(oy)) continue;
-    if (Math.hypot(ox - sim.x, oy - sim.y) > maxReach) continue;
-
-    const otherH = resolveTreeHeightCm(other, encyclopedia, config, placedTrees);
-    const sunNeed = resolveSpeciesSunNeed(other.species);
-    const recommendedMinSunPct = sunNeed === 'full_sun' ? 75 : 50;
-
-    // Evaluate existing shade per sample vs combined with simulated tree so overlap is physically exact
-    let totalShadeWithSim = 0;
-    let totalShadeWithoutSim = 0;
-    let addedRawShade = 0;
-
-    for (const sample of SUN_SAMPLES) {
-      let existingMax = 0;
-      for (const poly of shadowScene.polys) {
-        const s = computePolygonShadowStrengthAt(ox, oy, poly, northAngleDeg, sample, otherH);
-        if (s > existingMax) existingMax = s;
-      }
-      for (const seg of shadowScene.segments) {
-        const s = computeSegmentShadowStrengthAt(ox, oy, seg, northAngleDeg, sample, otherH);
-        if (s > existingMax) existingMax = s;
-      }
-      for (const circ of shadowScene.circles) {
-        if (circ.id === other.id) continue;
-        const s = computeCircleShadowStrengthAt(ox, oy, circ, northAngleDeg, sample, otherH);
-        if (s > existingMax) existingMax = s;
-      }
-      const simShade = computeCircleShadowStrengthAt(ox, oy, simCircle, northAngleDeg, sample, otherH);
-      addedRawShade += sample.weight * simShade;
-      totalShadeWithoutSim += sample.weight * Math.min(1, existingMax);
-      totalShadeWithSim += sample.weight * Math.min(1, Math.max(existingMax, simShade));
-    }
-
-    const addedShadePct = Math.min(100, Math.round(addedRawShade * 100));
-    if (addedShadePct >= 3) {
-      const beforeSunPct = baselineSunByTreeId?.get(other.id) ?? Math.max(0, Math.min(100, Math.round((1 - totalShadeWithoutSim) * 100)));
-      const afterSunPct = Math.max(0, Math.min(100, Math.round((1 - totalShadeWithSim) * 100)));
-      affectedTrees.push({
-        treeId: other.id,
-        label: other.variety ? `${other.species} (${other.variety})` : other.species || 'Arbre',
-        addedShadePct,
-        beforeSunPct,
-        afterSunPct,
-        recommendedMinSunPct,
-        becomesRisky: afterSunPct < recommendedMinSunPct,
-      });
-    }
-  }
-
-  affectedTrees.sort((a, b) => b.addedShadePct - a.addedShadePct);
-
+  const self = res.perSimSun['single'] || { sunExposurePct: 100, deficitVsFullSunPct: 0 };
   return {
-    castShapes,
-    selfSunExposurePct,
-    selfDeficitVsFullSunPct: 100 - selfSunExposurePct,
-    affectedTrees,
+    castShapes: res.castShapes,
+    selfSunExposurePct: self.sunExposurePct,
+    selfDeficitVsFullSunPct: self.deficitVsFullSunPct,
+    affectedTrees: res.affectedTrees,
   };
 }

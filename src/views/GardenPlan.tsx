@@ -4,6 +4,7 @@ import { useFirebaseData, fb } from '../hooks/useFirebaseData';
 import { StructureEditor } from '../components/StructureEditor';
 import { Map as MapIcon, Sprout, Leaf, Flower2, Trees, Apple, Grape, Carrot, Cherry, Citrus, Wheat, Shrub, Palmtree, TreePine, ZoomIn, ZoomOut, Magnet, Home, Square, X, Printer, Trash2, List, Grid3X3, Ruler, BookOpen, CheckCircle2, Type, RotateCcw, EyeOff, Eye } from 'lucide-react';
 import { ConfirmModal, PromptModal } from '../components/Modals';
+import { NumericInput } from '../components/NumericInput';
 import { ICON_MAP, GARDEN_EMOJIS, isEmoji } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
 import { printElement } from '../utils/common';
@@ -1076,19 +1077,23 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
               </div>
               <div>
                 <label className="block text-xs font-medium text-stone-600 mb-1">Largeur (cm)</label>
-                <input 
-                  type="number" 
-                  value={newStructure.width} 
-                  onChange={e => setNewStructure({...newStructure, width: parseInt(e.target.value) || 50})}
+                <NumericInput
+                  integer
+                  min={1}
+                  fallbackOnBlur={50}
+                  value={newStructure.width}
+                  onValueChange={val => setNewStructure(prev => ({ ...prev, width: val ?? 50 }))}
                   className="w-24 px-3 py-1.5 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
               <div>
                 <label className="block text-xs font-medium text-stone-600 mb-1">Hauteur (cm)</label>
-                <input 
-                  type="number" 
-                  value={newStructure.height} 
-                  onChange={e => setNewStructure({...newStructure, height: parseInt(e.target.value) || 50})}
+                <NumericInput
+                  integer
+                  min={1}
+                  fallbackOnBlur={50}
+                  value={newStructure.height}
+                  onValueChange={val => setNewStructure(prev => ({ ...prev, height: val ?? 50 }))}
                   className="w-24 px-3 py-1.5 rounded-lg border border-stone-200 text-sm outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>

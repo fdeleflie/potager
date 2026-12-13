@@ -12,6 +12,7 @@ import {
   Clock, Globe, RotateCcw, MessageSquare, Settings, Copy, ArrowUpDown
 } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
+import { NumericInput } from '../components/NumericInput';
 import { DuplicateDetectorModal } from '../components/PlantCatalogModals';
 import { DeletePlantModal } from '../components/PlantCatalogModals';
 import { PlantCatalogExportModal } from '../components/PlantCatalogModals';
@@ -3391,7 +3392,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                   <div className="space-y-1.5">
                     <label className="text-xs font-bold text-stone-500 uppercase">Espacement sur plan (Ø en cm)</label>
                     <input
-                      type="number"
+                      type="text"
+                      inputMode="numeric"
                       placeholder="ex: 400"
                       value={editForm.spacing}
                       onChange={e => setEditForm({ ...editForm, spacing: e.target.value })}
@@ -3400,25 +3402,24 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-xs font-bold text-stone-500 uppercase">Hauteur adulte (cm)</label>
-                    <input
-                      type="number"
-                      min="20"
-                      step="10"
+                    <NumericInput
+                      integer
+                      allowEmpty
+                      min={20}
                       placeholder={`Auto : ${getTreeAutoHeightCm(editForm.name, undefined, parsePositiveSpacingCm(editForm.spacing))} cm`}
-                      value={editForm.heightCm ?? ''}
-                      onChange={e => setEditForm({ ...editForm, heightCm: parsePositiveSpacingCm(e.target.value) })}
+                      value={editForm.heightCm}
+                      onValueChange={val => setEditForm((prev: any) => ({ ...prev, heightCm: val }))}
                       className="w-full px-4 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm"
                     />
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-xs font-bold text-stone-500 uppercase">Prix estimé (€/kg)</label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="0"
+                    <NumericInput
+                      allowEmpty
+                      min={0}
                       placeholder="ex: 3.5"
-                      value={editForm.pricePerKg || ""}
-                      onChange={e => setEditForm({ ...editForm, pricePerKg: e.target.value ? Number(e.target.value) : undefined })}
+                      value={editForm.pricePerKg}
+                      onValueChange={val => setEditForm((prev: any) => ({ ...prev, pricePerKg: val }))}
                       className="w-full px-4 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm"
                     />
                   </div>
@@ -4133,9 +4134,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                   >
                                     <Move className="w-3.5 h-3.5 text-stone-400 shrink-0" />
                                     <input
-                                      type="number"
-                                      min="40"
-                                      step="10"
+                                      type="text"
+                                      inputMode="numeric"
                                       placeholder={String(selectedVeg.spacing || 200)}
                                       value={newVarietySpacing}
                                       onChange={(e) => setNewVarietySpacing(e.target.value)}
@@ -4149,9 +4149,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                   >
                                     <ArrowUpDown className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                     <input
-                                      type="number"
-                                      min="30"
-                                      step="10"
+                                      type="text"
+                                      inputMode="numeric"
                                       placeholder={`H ${selectedVeg.heightCm || getTreeAutoHeightCm(selectedVeg.name, undefined, parsePositiveSpacingCm(newVarietySpacing) ?? parsePositiveSpacingCm(selectedVeg.spacing))}`}
                                       value={newVarietyHeightCm}
                                       onChange={(e) => setNewVarietyHeightCm(e.target.value)}
@@ -4163,12 +4162,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                               )}
                               <div className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-sm">
                                 <span className="text-xs text-stone-500 font-medium">Quantité :</span>
-                                <input
-                                  type="number"
-                                  min="1"
+                                <NumericInput
+                                  integer
+                                  min={1}
+                                  fallbackOnBlur={1}
                                   value={newVarietyQuantity}
-                                  onChange={(e) => {
-                                    const q = Math.max(1, parseInt(e.target.value) || 1);
+                                  onValueChange={(val) => {
+                                    const q = Math.max(1, val ?? 1);
                                     setNewVarietyQuantity(q);
                                     setNewVarietyPlantings(prev =>
                                       q > prev.length
@@ -4329,13 +4329,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                             title="Envergure / espacement pour cet exemplaire (cm)"
                                           >
                                             <span className="text-[11px] text-stone-400">Ø</span>
-                                            <input
-                                              type="number"
-                                              min="40"
-                                              step="10"
+                                            <NumericInput
+                                              integer
+                                              allowEmpty
+                                              min={40}
                                               placeholder={String(slotPlaceholderSpacing)}
-                                              value={entry.spacingCm ?? ''}
-                                              onChange={(e) => updateSlot({ spacingCm: parsePositiveSpacingCm(e.target.value) })}
+                                              value={entry.spacingCm}
+                                              onValueChange={(val) => updateSlot({ spacingCm: val })}
                                               className="w-14 bg-transparent text-xs font-semibold text-stone-800 outline-none text-right"
                                             />
                                             <span className="text-[11px] text-stone-400">cm</span>
@@ -4345,17 +4345,17 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                             title="Hauteur adulte pour cet exemplaire (cm)"
                                           >
                                             <span className="text-[11px] text-emerald-600 font-semibold">H</span>
-                                            <input
-                                              type="number"
-                                              min="30"
-                                              step="10"
+                                            <NumericInput
+                                              integer
+                                              allowEmpty
+                                              min={30}
                                               placeholder={String(
                                                 parsePositiveSpacingCm(newVarietyHeightCm) ??
                                                   selectedVeg.heightCm ??
                                                   getTreeAutoHeightCm(selectedVeg.name, entry.rootstock, entry.spacingCm ?? slotPlaceholderSpacing)
                                               )}
-                                              value={entry.heightCm ?? ''}
-                                              onChange={(e) => updateSlot({ heightCm: parsePositiveSpacingCm(e.target.value) })}
+                                              value={entry.heightCm}
+                                              onValueChange={(val) => updateSlot({ heightCm: val })}
                                               className="w-14 bg-transparent text-xs font-semibold text-stone-800 outline-none text-right"
                                             />
                                             <span className="text-[11px] text-stone-400">cm</span>
@@ -4511,12 +4511,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                       </div>
                                       <div>
                                         <label className="block text-xs font-medium text-stone-500 mb-1">Quantité possédée</label>
-                                        <input
-                                          type="number"
-                                          min="1"
+                                        <NumericInput
+                                          integer
+                                          min={1}
+                                          fallbackOnBlur={1}
                                           value={varietyEditForm.quantity}
-                                          onChange={e => {
-                                            const q = Math.max(1, parseInt(e.target.value) || 1);
+                                          onValueChange={val => {
+                                            const q = Math.max(1, val ?? 1);
                                             setVarietyEditForm(prev => ({
                                               ...prev,
                                               quantity: q,
@@ -4537,9 +4538,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                               <span>Espacement / Envergure (cm)</span>
                                             </label>
                                             <input
-                                              type="number"
-                                              min="40"
-                                              step="10"
+                                              type="text"
+                                              inputMode="numeric"
                                               value={varietyEditForm.spacing}
                                               onChange={e => setVarietyEditForm(prev => ({ ...prev, spacing: e.target.value }))}
                                               placeholder={`Défaut espèce : ${selectedVeg.spacing || 200} cm`}
@@ -4552,9 +4552,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                               <span>Hauteur adulte (cm)</span>
                                             </label>
                                             <input
-                                              type="number"
-                                              min="30"
-                                              step="10"
+                                              type="text"
+                                              inputMode="numeric"
                                               value={varietyEditForm.heightCm}
                                               onChange={e => setVarietyEditForm(prev => ({ ...prev, heightCm: e.target.value }))}
                                               placeholder={`Auto : ${selectedVeg.heightCm || getTreeAutoHeightCm(selectedVeg.name, varietyEditForm.plantings[0]?.rootstock, parsePositiveSpacingCm(varietyEditForm.spacing) ?? (parseInt(selectedVeg.spacing) || 200))} cm`}
@@ -4818,13 +4817,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                       title={`Espacement spécifique à cet exemplaire (suggestion : ${slotSpacingPlaceholder} cm)`}
                                                     >
                                                       <span className="text-[10px] text-stone-400">Ø</span>
-                                                      <input
-                                                        type="number"
-                                                        min="40"
-                                                        step="10"
+                                                      <NumericInput
+                                                        integer
+                                                        allowEmpty
+                                                        min={40}
                                                         placeholder={String(slotSpacingPlaceholder)}
-                                                        value={entry.spacingCm ?? ''}
-                                                        onChange={e => updateEditSlot({ spacingCm: parsePositiveSpacingCm(e.target.value) })}
+                                                        value={entry.spacingCm}
+                                                        onValueChange={val => updateEditSlot({ spacingCm: val })}
                                                         className="w-full min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-stone-800 outline-none text-right"
                                                       />
                                                       <span className="text-[10px] text-stone-400 shrink-0">cm</span>
@@ -4841,17 +4840,17 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                       title="Hauteur adulte spécifique à cet exemplaire (cm)"
                                                     >
                                                       <span className="text-[10px] text-emerald-600 font-semibold">H</span>
-                                                      <input
-                                                        type="number"
-                                                        min="30"
-                                                        step="10"
+                                                      <NumericInput
+                                                        integer
+                                                        allowEmpty
+                                                        min={30}
                                                         placeholder={String(
                                                           parsePositiveSpacingCm(varietyEditForm.heightCm) ??
                                                             selectedVeg.heightCm ??
                                                             getTreeAutoHeightCm(selectedVeg.name, entry.rootstock, entry.spacingCm ?? slotSpacingPlaceholder)
                                                         )}
-                                                        value={entry.heightCm ?? ''}
-                                                        onChange={e => updateEditSlot({ heightCm: parsePositiveSpacingCm(e.target.value) })}
+                                                        value={entry.heightCm}
+                                                        onValueChange={val => updateEditSlot({ heightCm: val })}
                                                         className="w-full min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-stone-800 outline-none text-right"
                                                       />
                                                       <span className="text-[10px] text-stone-400 shrink-0">cm</span>
@@ -5467,9 +5466,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                 >
                                                   <Move className="w-3 h-3 text-sky-600 shrink-0" />
                                                   <input
-                                                    type="number"
-                                                    min="40"
-                                                    step="10"
+                                                    type="text"
+                                                    inputMode="numeric"
                                                     autoFocus
                                                     value={inlineVarietySpacingEdit.value}
                                                     onChange={(e) => setInlineVarietySpacingEdit({ varietyId: variety.id, value: e.target.value })}
@@ -5537,9 +5535,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                 >
                                                   <ArrowUpDown className="w-3 h-3 text-emerald-600 shrink-0" />
                                                   <input
-                                                    type="number"
-                                                    min="30"
-                                                    step="10"
+                                                    type="text"
+                                                    inputMode="numeric"
                                                     autoFocus
                                                     value={inlineVarietyHeightEdit.value}
                                                     onChange={(e) => setInlineVarietyHeightEdit({ varietyId: variety.id, value: e.target.value })}
@@ -5643,9 +5640,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                         className="inline-flex items-center gap-1"
                                                       >
                                                         <input
-                                                          type="number"
-                                                          min="40"
-                                                          step="10"
+                                                          type="text"
+                                                          inputMode="numeric"
                                                           autoFocus
                                                           value={inlineVarietySpacingEdit.value}
                                                           onChange={(e) => setInlineVarietySpacingEdit({ varietyId: variety.id, slotIndex: slotIdx, value: e.target.value })}
@@ -5710,9 +5706,8 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                                                         className="inline-flex items-center gap-1"
                                                       >
                                                         <input
-                                                          type="number"
-                                                          min="30"
-                                                          step="10"
+                                                          type="text"
+                                                          inputMode="numeric"
                                                           autoFocus
                                                           value={inlineVarietyHeightEdit.value}
                                                           onChange={(e) => setInlineVarietyHeightEdit({ varietyId: variety.id, slotIndex: slotIdx, value: e.target.value })}

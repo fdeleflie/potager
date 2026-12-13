@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Trash2, Ruler, Compass, RotateCw } from 'lucide-react';
 import { getRotatedHalfExtents } from '../utils/orchardGeometry';
 import { getStructureDefaultHeightCm, resolveStructureShadowProfile } from '../utils/plantingAdvisor';
+import { NumericInput } from './NumericInput';
 
 interface Structure {
   id: string;
@@ -44,10 +45,10 @@ export const StructureEditor = ({
   const [name, setName] = React.useState(structure.name);
   const [width, setWidth] = React.useState(structure.width || 50);
   const [height, setHeight] = React.useState(structure.height || 50);
-  const [heightCm, setHeightCm] = React.useState<string>(
+  const [heightCm, setHeightCm] = React.useState<number | undefined>(
     structure.heightCm !== undefined && structure.heightCm !== null && Number(structure.heightCm) > 0
-      ? String(structure.heightCm)
-      : ''
+      ? Number(structure.heightCm)
+      : undefined
   );
   const [rotation, setRotation] = React.useState(Number(structure.rotation) || 0);
 
@@ -57,8 +58,8 @@ export const StructureEditor = ({
     setHeight(structure.height || 50);
     setHeightCm(
       structure.heightCm !== undefined && structure.heightCm !== null && Number(structure.heightCm) > 0
-        ? String(structure.heightCm)
-        : ''
+        ? Number(structure.heightCm)
+        : undefined
     );
     setRotation(Number(structure.rotation) || 0);
   }, [structure.id, structure.width, structure.height, structure.heightCm, structure.rotation]);
@@ -70,8 +71,8 @@ export const StructureEditor = ({
 
   const hasPolygon = Array.isArray(structure.shapePoints) && structure.shapePoints.length >= 3;
 
-  const handleWidthChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseInt(e.target.value) || 0;
+  const commitWidthValue = (val: number | undefined) => {
+    if (val === undefined) return;
     const prevW = width || 1;
     setWidth(val);
     if (structure.type === 'shade_tree' || structure.isCircular) {
@@ -93,8 +94,8 @@ export const StructureEditor = ({
     }
   };
 
-  const handleHeightChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseInt(e.target.value) || 0;
+  const commitHeightValue = (val: number | undefined) => {
+    if (val === undefined) return;
     const prevH = height || 1;
     setHeight(val);
     if (hasPolygon && val > 0 && structure.shapePoints) {
@@ -111,17 +112,9 @@ export const StructureEditor = ({
     }
   };
 
-  const handleVerticalHeightChange = (raw: string) => {
-    setHeightCm(raw);
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      onUpdate({ heightCm: undefined });
-      return;
-    }
-    const parsed = parseInt(trimmed, 10);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      onUpdate({ heightCm: parsed });
-    }
+  const handleVerticalHeightChange = (val: number | undefined) => {
+    setHeightCm(val);
+    onUpdate({ heightCm: val && val > 0 ? val : undefined });
   };
 
   const handleRotationChange = (deg: number) => {
@@ -244,12 +237,11 @@ export const StructureEditor = ({
               ? 'Envergure / diamètre circulaire Ø (cm)'
               : 'Envergure / diamètre couronne (cm)'}
           </label>
-          <input
-            type="number"
-            min="40"
-            step="10"
+          <NumericInput
+            integer
+            min={40}
             value={width}
-            onChange={handleWidthChange}
+            onValueChange={commitWidthValue}
             className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
           />
         </div>
@@ -259,11 +251,11 @@ export const StructureEditor = ({
             <label className="block text-sm font-medium text-stone-700 mb-1">
               {isLinear ? 'Longueur (cm)' : 'Largeur (cm)'}
             </label>
-            <input
-              type="number"
-              min="1"
+            <NumericInput
+              integer
+              min={1}
               value={width}
-              onChange={handleWidthChange}
+              onValueChange={commitWidthValue}
               className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
             />
           </div>
@@ -271,11 +263,11 @@ export const StructureEditor = ({
             <label className="block text-sm font-medium text-stone-700 mb-1">
               {isLinear ? 'Épaisseur (cm)' : 'Profondeur (cm)'}
             </label>
-            <input
-              type="number"
-              min="1"
+            <NumericInput
+              integer
+              min={1}
               value={height}
-              onChange={handleHeightChange}
+              onValueChange={commitHeightValue}
               className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none"
             />
           </div>
@@ -288,22 +280,22 @@ export const StructureEditor = ({
             <label className="block text-xs font-semibold text-sky-950">
               Hauteur verticale pour l'ombre (cm)
             </label>
-            {heightCm.trim() !== '' && (
+            {heightCm !== undefined && (
               <button
                 type="button"
-                onClick={() => handleVerticalHeightChange('')}
+                onClick={() => handleVerticalHeightChange(undefined)}
                 className="text-[11px] font-semibold text-sky-700 hover:underline cursor-pointer"
               >
                 Auto ({autoHeightCm} cm)
               </button>
             )}
           </div>
-          <input
-            type="number"
-            min="10"
-            step="10"
+          <NumericInput
+            integer
+            min={10}
+            allowEmpty
             value={heightCm}
-            onChange={(e) => handleVerticalHeightChange(e.target.value)}
+            onValueChange={handleVerticalHeightChange}
             placeholder={`Auto : ${autoHeightCm} cm`}
             className="w-full px-3 py-1.5 rounded-lg border border-sky-200 bg-white focus:ring-2 focus:ring-sky-500 outline-none text-sm"
           />
@@ -384,13 +376,13 @@ export const StructureEditor = ({
               className="flex-1 accent-amber-600"
             />
             <div className="flex items-center gap-1 shrink-0">
-              <input
-                type="number"
-                min="-180"
-                max="180"
-                step="0.5"
+              <NumericInput
+                min={-180}
+                max={180}
                 value={rotation}
-                onChange={(e) => handleRotationChange(parseFloat(e.target.value) || 0)}
+                onValueChange={(val) => {
+                  if (val !== undefined) handleRotationChange(val);
+                }}
                 className="w-16 px-2 py-1 rounded-lg border border-stone-200 bg-white text-xs font-mono text-right"
               />
               <span className="text-xs text-stone-500">°</span>
@@ -448,12 +440,11 @@ export const StructureEditor = ({
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] text-stone-500 mb-0.5">Bord gauche</label>
-              <input
-                type="number"
+              <NumericInput
+                integer
                 value={Math.round(pos.x - halfW - terrainBounds.minX)}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) {
+                onValueChange={(val) => {
+                  if (val !== undefined) {
                     onUpdate({ positions: [{ x: Math.round(terrainBounds.minX + halfW + val), y: pos.y }] });
                   }
                 }}
@@ -462,12 +453,11 @@ export const StructureEditor = ({
             </div>
             <div>
               <label className="block text-[11px] text-stone-500 mb-0.5">Bord droit</label>
-              <input
-                type="number"
+              <NumericInput
+                integer
                 value={Math.round(terrainBounds.maxX - (pos.x + halfW))}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) {
+                onValueChange={(val) => {
+                  if (val !== undefined) {
                     onUpdate({ positions: [{ x: Math.round(terrainBounds.maxX - halfW - val), y: pos.y }] });
                   }
                 }}
@@ -476,12 +466,11 @@ export const StructureEditor = ({
             </div>
             <div>
               <label className="block text-[11px] text-stone-500 mb-0.5">Bord haut</label>
-              <input
-                type="number"
+              <NumericInput
+                integer
                 value={Math.round(pos.y - halfH - terrainBounds.minY)}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) {
+                onValueChange={(val) => {
+                  if (val !== undefined) {
                     onUpdate({ positions: [{ x: pos.x, y: Math.round(terrainBounds.minY + halfH + val) }] });
                   }
                 }}
@@ -490,12 +479,11 @@ export const StructureEditor = ({
             </div>
             <div>
               <label className="block text-[11px] text-stone-500 mb-0.5">Bord bas</label>
-              <input
-                type="number"
+              <NumericInput
+                integer
                 value={Math.round(terrainBounds.maxY - (pos.y + halfH))}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) {
+                onValueChange={(val) => {
+                  if (val !== undefined) {
                     onUpdate({ positions: [{ x: pos.x, y: Math.round(terrainBounds.maxY - halfH - val) }] });
                   }
                 }}
