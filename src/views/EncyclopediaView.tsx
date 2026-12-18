@@ -799,18 +799,24 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
 
       return {
         id: p.id,
+        configId: p.configId,
+        encyclopediaId: p.encyclopediaId,
         name: p.name,
         category: p.category,
+        categories: p.categories,
         sowingPeriod: p.sowingPeriod,
         plantingPeriod: p.plantingPeriod,
         harvestPeriod: p.harvestPeriod,
         exposure: p.exposure,
         waterNeeds: p.waterNeeds,
         spacing: p.spacing,
+        heightCm: p.heightCm,
         pricePerKg: p.pricePerKg,
         goodCompanions: p.goodCompanions,
         badCompanions: p.badCompanions,
         tips: p.tips,
+        trackPlantingDate: p.trackPlantingDate,
+        allowOrchardPlacement: p.allowOrchardPlacement,
         color: p.color,
         icon: p.icon,
         varieties: vars,
@@ -2592,11 +2598,11 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
           <button
             type="button"
             onClick={() => setIsExportModalOpen(true)}
-            className="px-2 py-1.5 bg-white hover:bg-stone-50 text-stone-700 border border-stone-200 rounded-xl text-[11px] font-semibold transition-all flex items-center gap-1 shadow-2xs cursor-pointer whitespace-nowrap"
-            title="Exporter les données du catalogue au format Excel, CSV ou JSON"
+            className="px-2.5 py-1.5 bg-white hover:bg-emerald-50 text-stone-700 hover:text-emerald-900 border border-stone-200 hover:border-emerald-300 rounded-xl text-[11px] font-semibold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
+            title="Exporter / sauvegarder tout le catalogue des plantes et variétés (CSV détaillé ou JSON complet)"
           >
             <Download className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-            <span className="hidden 2xl:inline">Exporter</span>
+            <span className="hidden sm:inline">Exporter</span>
           </button>
 
           <button

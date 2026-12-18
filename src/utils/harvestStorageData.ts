@@ -3,7 +3,7 @@
  * Grounded in the orchard planning specifications and visual charts.
  */
 
-import { normalizeSpeciesName, normalizeVarietyKey, areVarietiesEquivalent, isTechnicalId, getVarietyPlantings } from './varietyUtils';
+import { normalizeSpeciesName, normalizeVarietyKey, areVarietiesEquivalent, isTechnicalId, getVarietyPlantings, parsePositiveSpacingCm } from './varietyUtils';
 import { getCanonicalCategory } from './categories';
 
 export type HarvestSource = 'manual' | 'reference' | 'species_default' | 'auto' | 'none';
@@ -2017,6 +2017,8 @@ export function analyzeAllOrchardPollination(
 
 export interface ExportPlantItem {
   id: string;
+  configId?: string;
+  encyclopediaId?: string;
   name: string;
   category: string;
   categories?: string[];
@@ -2026,10 +2028,13 @@ export interface ExportPlantItem {
   exposure?: string;
   waterNeeds?: string;
   spacing?: string;
+  heightCm?: number;
   pricePerKg?: number;
   goodCompanions?: string[];
   badCompanions?: string[];
   tips?: string;
+  trackPlantingDate?: boolean;
+  allowOrchardPlacement?: boolean;
   color?: string;
   icon?: string;
   varieties?: Array<{
@@ -2107,15 +2112,17 @@ export function generatePlantsSummaryCSV(
 ): string {
   const headers = [
     'Nom de la plante',
-    'Catégorie',
+    'Catégories',
     'Nombre de variétés',
     'Variétés répertoriées',
+    'Total plants / exemplaires',
     'Période de semis',
     'Période de plantation',
     'Période de récolte',
     'Exposition',
     'Besoins en eau',
     'Espacement (cm)',
+    'Hauteur adulte (cm)',
     'Prix estimé (€/kg)',
     'Bons compagnons',
     'Mauvais compagnons',
@@ -2128,18 +2135,23 @@ export function generatePlantsSummaryCSV(
   plants.forEach(plant => {
     const varietyNames = (plant.varieties || []).map(v => v.name).join(', ');
     const varietyCount = (plant.varieties || []).length;
+    const categoriesLabel = plant.categories && plant.categories.length > 0
+      ? plant.categories.join(', ')
+      : (plant.category || '');
 
     rows.push([
       plant.name || '',
-      plant.category || '',
+      categoriesLabel,
       String(varietyCount),
       varietyNames,
+      plant.totalCount !== undefined ? String(plant.totalCount) : '',
       plant.sowingPeriod || '',
       plant.plantingPeriod || '',
       plant.harvestPeriod || '',
       plant.exposure || '',
       plant.waterNeeds || '',
       plant.spacing || '',
+      plant.heightCm ? String(plant.heightCm) : '',
       plant.pricePerKg ? String(plant.pricePerKg) : '',
       (plant.goodCompanions || []).join(', '),
       (plant.badCompanions || []).join(', '),
@@ -2160,19 +2172,26 @@ export function generatePlantVarietiesDetailedCSV(
 
   const headers = [
     'Nom de la plante',
-    'Catégorie',
+    'Catégories',
     'Nom de la variété',
+    'Quantité',
+    'Statut',
     'Date de plantation',
     'Emplacement terrain',
     'Porte-greffe',
+    'Envergure variété (cm)',
+    'Hauteur adulte variété (cm)',
+    'Récolte variété',
+    'Conservation variété',
     ...dynamicAttrHeaders,
     'Commentaire',
     'Période de semis',
     'Période de plantation',
-    'Période de récolte',
+    'Période de récolte (espèce)',
     'Exposition',
     'Besoins en eau',
-    'Espacement (cm)',
+    'Espacement espèce (cm)',
+    'Hauteur adulte espèce (cm)',
     'Prix estimé (€/kg)',
     'Bons compagnons',
     'Mauvais compagnons',
@@ -2183,15 +2202,31 @@ export function generatePlantVarietiesDetailedCSV(
 
   plants.forEach(plant => {
     const varieties = plant.varieties || [];
+    const categoriesLabel = plant.categories && plant.categories.length > 0
+      ? plant.categories.join(', ')
+      : (plant.category || '');
+
     if (varieties.length === 0) {
       const attrValues = attributeTypes.map(() => '');
+      const resolvedDefault = resolveVarietyHarvestAndStorage(
+        plant.name,
+        'Standard',
+        undefined,
+        plant.harvestPeriod
+      );
       rows.push([
         plant.name || '',
-        plant.category || '',
+        categoriesLabel,
         '(Toutes / Sans variété spécifique)',
+        plant.totalCount !== undefined ? String(plant.totalCount) : '',
         '',
         '',
         '',
+        '',
+        '',
+        '',
+        formatMonthRangeSummary(resolvedDefault.harvestMonths),
+        formatMonthRangeSummary(resolvedDefault.storageMonths),
         ...attrValues,
         '',
         plant.sowingPeriod || '',
@@ -2200,6 +2235,7 @@ export function generatePlantVarietiesDetailedCSV(
         plant.exposure || '',
         plant.waterNeeds || '',
         plant.spacing || '',
+        plant.heightCm ? String(plant.heightCm) : '',
         plant.pricePerKg ? String(plant.pricePerKg) : '',
         (plant.goodCompanions || []).join(', '),
         (plant.badCompanions || []).join(', '),
@@ -2212,32 +2248,64 @@ export function generatePlantVarietiesDetailedCSV(
           return val ? String(val) : '';
         });
 
+        const isTemporary = Boolean(v.attributes?.isTemporary || v.attributes?.status === 'temporary');
+        const resolvedSchedule = resolveVarietyHarvestAndStorage(
+          plant.name,
+          v.name,
+          v.attributes,
+          plant.harvestPeriod
+        );
+
         const plantingsList = getVarietyPlantings(v.attributes)
           .map((p, idx) => ({ ...p, num: idx + 1 }))
-          .filter(p => p.datePlanted || p.dateUnknown || p.location || p.rootstock);
+          .filter(p => p.datePlanted || p.dateUnknown || p.location || p.rootstock || p.spacingCm || p.heightCm);
 
         const formatEntryDate = (p: { datePlanted: string; dateUnknown?: boolean }) =>
           p.datePlanted || (p.dateUnknown ? 'Date inconnue' : '');
 
-        const dateCell = plantingsList.length > 1 || plantingsList.some(p => p.num > 1)
+        const hasMulti = plantingsList.length > 1 || plantingsList.some(p => p.num > 1);
+
+        const dateCell = hasMulti
           ? plantingsList.filter(p => p.datePlanted || p.dateUnknown).map(p => `#${p.num}: ${formatEntryDate(p)}`).join(' | ')
           : formatEntryDate(plantingsList[0] || { datePlanted: '' });
 
-        const locationCell = plantingsList.length > 1 || plantingsList.some(p => p.num > 1)
+        const locationCell = hasMulti
           ? plantingsList.filter(p => p.location).map(p => `#${p.num}: ${p.location}`).join(' | ')
           : (plantingsList[0]?.location || '');
 
-        const rootstockCell = plantingsList.length > 1 || plantingsList.some(p => p.num > 1)
+        const rootstockCell = hasMulti
           ? plantingsList.filter(p => p.rootstock).map(p => `#${p.num}: ${p.rootstock}`).join(' | ')
           : (plantingsList[0]?.rootstock || '');
 
+        const varietySpacing = parsePositiveSpacingCm(v.attributes?.spacingCm ?? v.attributes?.spacing);
+        const slotSpacings = plantingsList.filter(p => p.spacingCm);
+        const spacingCell = slotSpacings.length > 0
+          ? (hasMulti
+              ? slotSpacings.map(p => `#${p.num}: ${p.spacingCm}`).join(' | ')
+              : String(slotSpacings[0].spacingCm))
+          : (varietySpacing ? String(varietySpacing) : '');
+
+        const varietyHeight = parsePositiveSpacingCm(v.attributes?.heightCm);
+        const slotHeights = plantingsList.filter(p => p.heightCm);
+        const heightCell = slotHeights.length > 0
+          ? (hasMulti
+              ? slotHeights.map(p => `#${p.num}: ${p.heightCm}`).join(' | ')
+              : String(slotHeights[0].heightCm))
+          : (varietyHeight ? String(varietyHeight) : '');
+
         rows.push([
           plant.name || '',
-          plant.category || '',
+          categoriesLabel,
           v.name || '',
+          v.quantity !== undefined ? String(v.quantity) : '1',
+          isTemporary ? 'En projet (temporaire)' : 'Confirmée',
           dateCell,
           locationCell,
           rootstockCell,
+          spacingCell,
+          heightCell,
+          formatMonthRangeSummary(resolvedSchedule.harvestMonths),
+          formatMonthRangeSummary(resolvedSchedule.storageMonths),
           ...attrValues,
           v.attributes?.comment ? String(v.attributes.comment) : '',
           plant.sowingPeriod || '',
@@ -2246,6 +2314,7 @@ export function generatePlantVarietiesDetailedCSV(
           plant.exposure || '',
           plant.waterNeeds || '',
           plant.spacing || '',
+          plant.heightCm ? String(plant.heightCm) : '',
           plant.pricePerKg ? String(plant.pricePerKg) : '',
           (plant.goodCompanions || []).join(', '),
           (plant.badCompanions || []).join(', '),
@@ -2289,15 +2358,52 @@ export function generateHealthIssuesCSV(
 
 export function generateCatalogJSON(
   plants: ExportPlantItem[],
-  healthIssues: ExportHealthItem[] = []
+  healthIssues: ExportHealthItem[] = [],
+  attributeTypes: Array<{ id: string; value: string }> = []
 ): string {
+  const enrichedPlants = plants.map(plant => ({
+    ...plant,
+    categories: plant.categories && plant.categories.length > 0 ? plant.categories : [plant.category].filter(Boolean),
+    varieties: (plant.varieties || []).map(v => {
+      const attrs = v.attributes || {};
+      const namedAttributes: Record<string, string> = {};
+      attributeTypes.forEach(at => {
+        if (attrs[at.id] !== undefined && attrs[at.id] !== null && String(attrs[at.id]).trim() !== '') {
+          namedAttributes[at.value] = String(attrs[at.id]);
+        }
+      });
+      const resolvedSchedule = resolveVarietyHarvestAndStorage(
+        plant.name,
+        v.name,
+        attrs,
+        plant.harvestPeriod
+      );
+      const plantings = getVarietyPlantings(attrs);
+      return {
+        ...v,
+        isTemporary: Boolean(attrs.isTemporary || attrs.status === 'temporary'),
+        spacingCm: parsePositiveSpacingCm(attrs.spacingCm ?? attrs.spacing),
+        heightCm: parsePositiveSpacingCm(attrs.heightCm),
+        harvestMonths: resolvedSchedule.harvestMonths,
+        harvestPeriodSummary: formatMonthRangeSummary(resolvedSchedule.harvestMonths),
+        storageMonths: resolvedSchedule.storageMonths,
+        storagePeriodSummary: formatMonthRangeSummary(resolvedSchedule.storageMonths),
+        plantings,
+        namedAttributes,
+        comment: attrs.comment ? String(attrs.comment) : undefined,
+        attributes: attrs,
+      };
+    }),
+  }));
+
   const data = {
     exportedAt: new Date().toISOString(),
-    version: '1.0',
-    totalPlants: plants.length,
-    totalVarieties: plants.reduce((acc, p) => acc + (p.varieties?.length || 0), 0),
+    version: '2.0',
+    totalPlants: enrichedPlants.length,
+    totalVarieties: enrichedPlants.reduce((acc, p) => acc + (p.varieties?.length || 0), 0),
     totalHealthIssues: healthIssues.length,
-    plants,
+    attributeTypes,
+    plants: enrichedPlants,
     healthIssues
   };
 

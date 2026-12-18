@@ -887,7 +887,7 @@ export function PlantCatalogExportModal({
       return generateHealthIssuesCSV(healthIssues, delimiter);
     }
     if (exportType === 'json') {
-      return generateCatalogJSON(targetPlants, exportScope === 'all' ? healthIssues : []);
+      return generateCatalogJSON(targetPlants, exportScope === 'all' ? healthIssues : [], attributeTypes);
     }
     return '';
   }, [exportType, targetPlants, healthIssues, attributeTypes, delimiter, exportScope]);
@@ -1003,10 +1003,10 @@ export function PlantCatalogExportModal({
               >
                 <div className="flex items-center gap-2">
                   <Layers className={`w-4 h-4 ${exportType === 'detailed_csv' ? 'text-emerald-600' : 'text-stone-500'}`} />
-                  <span className="text-sm font-semibold text-stone-900">Tableur CSV par Variété</span>
+                  <span className="text-sm font-semibold text-stone-900">Tableur CSV Complet par Variété</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-relaxed">
-                  1 ligne par variété avec colonnes d'attributs détaillés (couleur, époque, forme, etc.).
+                  1 ligne par variété avec tout le détail : quantité, dates, porte-greffes, emplacements, hauteurs, envergures, récolte/conservation et tous les attributs.
                 </p>
               </button>
 
@@ -1021,10 +1021,11 @@ export function PlantCatalogExportModal({
               >
                 <div className="flex items-center gap-2">
                   <FileJson className={`w-4 h-4 ${exportType === 'json' ? 'text-emerald-600' : 'text-stone-500'}`} />
-                  <span className="text-sm font-semibold text-stone-900">Format JSON Structuré</span>
+                  <span className="text-sm font-semibold text-stone-900">Sauvegarde Complète JSON</span>
+                  <span className="text-[10px] font-bold bg-sky-100 text-sky-800 px-1.5 py-0.2 rounded-full ml-auto">Archive</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-relaxed">
-                  Export complet universel avec toutes les métadonnées pour importation logicielle ou API.
+                  Sauvegarde intégrale du catalogue (plantes, variétés, exemplaires, attributs nommés, périodes, hauteurs, envergures et fiches santé).
                 </p>
               </button>
 
