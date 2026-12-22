@@ -17,6 +17,35 @@ import {
   DEFAULT_PLANT_CATEGORIES 
 } from '../utils/categories';
 
+const DEFAULT_MULTIPLICATION_METHODS = [
+  { value: 'Semis', label: 'Semis (Graine)' },
+  { value: 'Bouturage', label: 'Bouturage' },
+  { value: 'Marcottage', label: 'Marcottage' },
+  { value: 'Division', label: 'Division' },
+  { value: 'Achat', label: 'Achat de plant' },
+];
+
+const MONTHS_FR = [
+  'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
+  'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'
+];
+
+const normalizeFilterToken = (str: string): string =>
+  (str || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+const isHexColorToken = (str: string): boolean => /^#[0-9a-f]{3,8}$/i.test((str || '').trim());
+
+const getMultiplicationLabel = (value: string): string => {
+  const match = DEFAULT_MULTIPLICATION_METHODS.find(
+    m => normalizeFilterToken(m.value) === normalizeFilterToken(value)
+  );
+  return match ? match.label : value;
+};
+
 export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { setCurrentView: (v: string) => void, initialFilter?: string }) {
   const { seasons, currentSeasonId, setCurrentSeasonId, isItemInCurrentSeason } = useSeason();
   const [searchTerm, setSearchTerm] = useState(() => sessionStorage.getItem('seedlings_search') || '');
@@ -27,8 +56,12 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
   const [showStateDropdown, setShowStateDropdown] = useState(false);
   const [filterVegetable, setFilterVegetable] = useState(() => sessionStorage.getItem('seedlings_filter_vegetable') || 'all');
   const [filterCategory, setFilterCategory] = useState(() => sessionStorage.getItem('seedlings_filter_category') || 'all');
+  const [filterOrigin, setFilterOrigin] = useState(() => sessionStorage.getItem('seedlings_filter_origin') || 'all');
   const [viewMode, setViewMode] = useState<'grid' | 'list' | 'kanban'>(() => (sessionStorage.getItem('seedlings_view_mode') as any) || 'grid');
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const [showVarietyAttributes, setShowVarietyAttributes] = useState(false);
+  const [openAttrDropdownId, setOpenAttrDropdownId] = useState<string | null>(null);
+  const [attrDropdownSearch, setAttrDropdownSearch] = useState('');
   const [filterVariety, setFilterVariety] = useState('all');
   const [selectedAttributes, setSelectedAttributes] = useState<Record<string, string[]>>({});
   const [filterTasteRating, setFilterTasteRating] = useState<string>('all');
@@ -64,11 +97,12 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
     sessionStorage.setItem('seedlings_filter_states', JSON.stringify(filterStates));
     sessionStorage.setItem('seedlings_filter_vegetable', filterVegetable);
     sessionStorage.setItem('seedlings_filter_category', filterCategory);
+    sessionStorage.setItem('seedlings_filter_origin', filterOrigin);
     sessionStorage.setItem('seedlings_filter_archived', filterArchived);
     sessionStorage.setItem('seedlings_filter_success', filterSuccess);
     sessionStorage.setItem('seedlings_view_mode', viewMode);
     sessionStorage.setItem('seedlings_filter_month', filterMonth);
-  }, [searchTerm, filterStates, filterVegetable, filterArchived, filterSuccess, viewMode, filterMonth]);
+  }, [searchTerm, filterStates, filterVegetable, filterCategory, filterOrigin, filterArchived, filterSuccess, viewMode, filterMonth]);
 
   useEffect(() => {
     if (initialFilter && initialFilter !== 'active') {
@@ -196,9 +230,12 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
     setFilterStates([]);
     setFilterVegetable('all');
     setFilterCategory('all');
+    setFilterOrigin('all');
     setFilterVariety('all');
     setFilterTasteRating('all');
     setFilterMonth('all');
+    setOpenAttrDropdownId(null);
+    setAttrDropdownSearch('');
     
     setFilterArchived(['success', 'failure'].includes(initialFilter) ? 'archived' : 
                       ['active', 'archived', 'all'].includes(initialFilter) ? initialFilter : 'all');
@@ -208,8 +245,10 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
     setSelectedAttributes({});
     
     sessionStorage.removeItem('seedlings_search');
-    sessionStorage.removeItem('seedlings_filter_state');
+    sessionStorage.removeItem('seedlings_filter_states');
     sessionStorage.removeItem('seedlings_filter_vegetable');
+    sessionStorage.removeItem('seedlings_filter_category');
+    sessionStorage.removeItem('seedlings_filter_origin');
     sessionStorage.removeItem('seedlings_filter_month');
     sessionStorage.removeItem('seedlings_filter_year');
     sessionStorage.removeItem('seedlings_filter_archived');
@@ -284,6 +323,71 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
       .map(s => s.variety)
   )).sort();
 
+  // Multiplication methods (standard + any custom origin found on seedlings) with counts
+  const multiplicationMethodOptions = (() => {
+    const counts = new Map<string, number>();
+    const labels = new Map<string, string>();
+    const values = new Map<string, string>();
+
+    DEFAULT_MULTIPLICATION_METHODS.forEach(m => {
+      const key = normalizeFilterToken(m.value);
+      counts.set(key, 0);
+      labels.set(key, m.label);
+      values.set(key, m.value);
+    });
+
+    seedlings.forEach(s => {
+      const rawOrigin = (s.origin || 'Semis').trim() || 'Semis';
+      const key = normalizeFilterToken(rawOrigin);
+      counts.set(key, (counts.get(key) || 0) + 1);
+      if (!values.has(key)) {
+        values.set(key, rawOrigin);
+        labels.set(key, getMultiplicationLabel(rawOrigin));
+      }
+    });
+
+    return Array.from(values.entries()).map(([key, value]) => ({
+      value,
+      label: labels.get(key) || value,
+      count: counts.get(key) || 0,
+    }));
+  })();
+
+  // Clean, deduplicated options per variety attribute type (hiding raw hex codes)
+  const getAttrOptions = (attrTypeId: string): string[] => {
+    const configuredOptions = config
+      .filter(c => c.type === 'variety_option' && c.parentId === attrTypeId)
+      .map(c => String(c.value || '').trim());
+
+    const usedOptions = varietiesConfig
+      .map(v => v.attributes?.[attrTypeId])
+      .filter(Boolean)
+      .flatMap(attr => (typeof attr === 'string' ? attr.split(',') : [String(attr)]))
+      .map((s: string) => s.trim());
+
+    const seen = new Map<string, string>();
+    for (const raw of [...configuredOptions, ...usedOptions]) {
+      if (!raw || isHexColorToken(raw)) continue;
+      const key = normalizeFilterToken(raw);
+      if (!key) continue;
+      if (!seen.has(key)) {
+        seen.set(key, raw);
+      } else {
+        const existing = seen.get(key)!;
+        // Prefer accented / capitalized label over lowercase plain fallback
+        const existingScore = (existing[0] === existing[0].toUpperCase() ? 2 : 0) + (/[^\u0000-\u007f]/.test(existing) ? 1 : 0);
+        const rawScore = (raw[0] === raw[0].toUpperCase() ? 2 : 0) + (/[^\u0000-\u007f]/.test(raw) ? 1 : 0);
+        if (rawScore > existingScore) {
+          seen.set(key, raw);
+        }
+      }
+    }
+
+    return Array.from(seen.values()).sort((a, b) =>
+      a.localeCompare(b, 'fr', { numeric: true, sensitivity: 'base' })
+    );
+  };
+
   const getRemainingToTransplant = (s: Seedling) => {
     if (s.isArchived) return 0;
     if (s.quantityPlanted !== undefined && s.quantityTransplanted === undefined) return 0; // Planted directly
@@ -317,6 +421,10 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
     }
 
     const matchesVegetable = filterVegetable === 'all' || s.vegetable === filterVegetable;
+    const effectiveOrigin = (s.origin || 'Semis').trim() || 'Semis';
+    const matchesOrigin =
+      filterOrigin === 'all' ||
+      normalizeFilterToken(effectiveOrigin) === normalizeFilterToken(filterOrigin);
     
     // Category filtering
     const encEntry = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (s.vegetable || '').toLowerCase().trim());
@@ -334,7 +442,7 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
     
     const matchesVariety = filterVariety === 'all' || s.variety === filterVariety;
 
-    // Advanced attributes filtering
+    // Advanced attributes filtering (accent & case insensitive)
     const vegEnc = encyclopedia?.find(e => (e.name || '').toLowerCase().trim() === (s.vegetable || '').toLowerCase().trim());
     const vegConfig = vegetablesConfig?.find(v => v.value === s.vegetable);
     const variety = varietiesConfig?.find(v => v.value === s.variety && (v.parentId === vegConfig?.id || v.parentId === vegEnc?.id));
@@ -342,8 +450,10 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
     const matchesAttributes = Object.entries(selectedAttributes).every(([attrTypeId, selectedValues]) => {
       if (!selectedValues || selectedValues.length === 0) return true;
       const varietyAttrValue = variety?.attributes?.[attrTypeId] || '';
-      const varietyTags = typeof varietyAttrValue === 'string' ? varietyAttrValue.split(',').map((t: string) => t.trim().toLowerCase()) : [];
-      return selectedValues.some(sv => varietyTags.includes(sv.toLowerCase()));
+      const varietyTags = typeof varietyAttrValue === 'string'
+        ? varietyAttrValue.split(',').map((t: string) => normalizeFilterToken(t))
+        : [];
+      return selectedValues.some(sv => varietyTags.includes(normalizeFilterToken(sv)));
     });
 
     const matchesTaste = filterTasteRating === 'all' || 
@@ -365,7 +475,7 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
       return checkDate(y1) || checkDate(y2) || checkDate(y3);
     };
 
-    return matchesSearch && matchesState && matchesVegetable && matchesCategory && matchesArchived && matchesSuccess && matchesVariety && matchesAttributes && matchesTaste && matchesMonth();
+    return matchesSearch && matchesState && matchesVegetable && matchesOrigin && matchesCategory && matchesArchived && matchesSuccess && matchesVariety && matchesAttributes && matchesTaste && matchesMonth();
   }).map(s => [s.id, s])).values()).sort((a, b) => {
     const vegCompare = a.vegetable.localeCompare(b.vegetable, undefined, { numeric: true, sensitivity: 'base' });
     if (vegCompare !== 0) return vegCompare;
@@ -714,329 +824,653 @@ export function SeedlingsList({ setCurrentView, initialFilter = 'active' }: { se
         </div>
       </header>
 
-      <div className="bg-white p-2.5 rounded-xl shadow-sm border border-stone-200/60 space-y-2.5 print:hidden">
-        <div className="flex flex-col md:flex-row gap-2">
-          <div className="flex-1 relative">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-stone-400 w-3.5 h-3.5" />
-            <input 
-              type="text" 
-              placeholder="Rechercher un légume, une variété..." 
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              className="w-full pl-8 pr-2 py-1 text-xs rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition-all"
-            />
-          </div>
-            <div className="flex gap-2">
-            <select 
-              value={filterCategory} 
-              onChange={e => setFilterCategory(e.target.value)}
-              className="px-2 py-1 text-xs rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white font-medium text-stone-600"
-            >
-              <option value="all">Toutes les catégories</option>
-              {categories.map(c => (
-                <option key={c.id} value={c.value}>{c.value}</option>
-              ))}
-            </select>
-            <button
-              onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
-              className={`px-2 py-1 text-xs rounded-lg border transition-all flex items-center gap-1 font-medium ${
-                showAdvancedFilters || Object.values(selectedAttributes).some(v => v.length > 0) || filterVariety !== 'all' || filterVegetable !== 'all' || filterTasteRating !== 'all' || filterMonth !== 'all'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                  : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
-              }`}
-            >
-              <Filter className="w-3.5 h-3.5" />
-              Filtres
-              {showAdvancedFilters ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
-            <button
-              onClick={resetFilters}
-              className="px-2 py-1 text-xs rounded-lg border border-stone-200 bg-white text-stone-600 hover:bg-stone-50 transition-all flex items-center gap-1 font-medium"
-              title="Réinitialiser les filtres"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
-            <div className="relative">
-              <button
-                onClick={() => setShowStateDropdown(!showStateDropdown)}
-                className="px-2 py-1 text-xs rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white font-medium text-stone-600 flex items-center justify-between gap-1 w-32"
-              >
-                <span className="truncate">
-                  {filterStates.length === 0 ? 'Tous les états' : `${filterStates.length} état(s)`}
-                </span>
-                <ChevronDown className="w-3.5 h-3.5 opacity-50 flex-shrink-0" />
-              </button>
-              {showStateDropdown && (
-                <>
-                  <div className="fixed inset-0 z-40" onClick={() => setShowStateDropdown(false)} />
-                  <div className="absolute top-full left-0 mt-1 w-max min-w-full bg-white rounded-lg shadow-lg border border-stone-200 py-1 z-50">
-                    <div 
-                      className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
-                      onClick={() => {
-                        setFilterStates([]);
-                      }}
-                    >
-                      <input 
-                        type="checkbox" 
-                        checked={filterStates.length === 0} 
-                        readOnly
-                        className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500" 
-                      />
-                      <span className="text-xs font-medium text-stone-700">Tous les états</span>
-                    </div>
-                    {states.map(state => (
-                      <div 
-                        key={state.id}
-                        className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
-                        onClick={() => {
-                           if (filterStates.includes(state.value)) {
-                             setFilterStates(filterStates.filter(s => s !== state.value));
-                           } else {
-                             setFilterStates([...filterStates, state.value]);
-                           }
-                        }}
-                      >
-                        <input 
-                          type="checkbox" 
-                          checked={filterStates.includes(state.value)} 
-                          readOnly
-                          className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500" 
-                        />
-                        <span className="text-xs text-stone-700">{state.value}</span>
-                      </div>
-                    ))}
-                    <div 
-                        className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
-                        onClick={() => {
-                           const val = 'Vendu / Donné';
-                           if (filterStates.includes(val)) {
-                             setFilterStates(filterStates.filter(s => s !== val));
-                           } else {
-                             setFilterStates([...filterStates, val]);
-                             if (filterArchived === 'active') {
-                               setFilterArchived('all');
-                             }
-                           }
-                        }}
-                      >
-                        <input 
-                          type="checkbox" 
-                          checked={filterStates.includes('Vendu / Donné')} 
-                          readOnly
-                          className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500" 
-                        />
-                        <span className="text-xs text-stone-700">Vendu / Donné</span>
-                      </div>
-                    <div 
-                        className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
-                        onClick={() => {
-                           const val = 'Reste à repiquer';
-                           if (filterStates.includes(val)) {
-                             setFilterStates(filterStates.filter(s => s !== val));
-                           } else {
-                             setFilterStates([...filterStates, val]);
-                             if (filterArchived === 'archived') {
-                               setFilterArchived('all');
-                             }
-                           }
-                        }}
-                      >
-                        <input 
-                          type="checkbox" 
-                          checked={filterStates.includes('Reste à repiquer')} 
-                          readOnly
-                          className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500" 
-                        />
-                        <span className="text-xs text-amber-600 font-medium">Reste à repiquer</span>
-                      </div>
-                    <div 
-                        className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
-                        onClick={() => {
-                           const val = 'Reste à planter';
-                           if (filterStates.includes(val)) {
-                             setFilterStates(filterStates.filter(s => s !== val));
-                           } else {
-                             setFilterStates([...filterStates, val]);
-                             if (filterArchived === 'archived') {
-                               setFilterArchived('all');
-                             }
-                           }
-                        }}
-                      >
-                        <input 
-                          type="checkbox" 
-                          checked={filterStates.includes('Reste à planter')} 
-                          readOnly
-                          className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500" 
-                        />
-                        <span className="text-xs text-blue-600 font-medium">Reste à planter</span>
-                      </div>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+      {(() => {
+        const defaultArchived = ['success', 'failure'].includes(initialFilter)
+          ? 'archived'
+          : ['active', 'archived', 'all'].includes(initialFilter)
+            ? initialFilter
+            : 'active';
+        const defaultSuccess = initialFilter === 'success' ? 'true' : initialFilter === 'failure' ? 'false' : 'all';
 
-        {showAdvancedFilters && (
-          <div className="pt-3 border-t border-stone-100 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 animate-in fade-in slide-in-from-top-2 duration-200">
-            <div className="space-y-1">
-              <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">Mois</label>
-              <select 
-                value={filterMonth} 
-                onChange={e => setFilterMonth(e.target.value)}
-                className="w-full px-2 py-1 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs"
-              >
-                <option value="all">Tous les mois</option>
-                {['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'].map((m, i) => (
-                  <option key={i} value={i.toString()}>{m}</option>
-                ))}
-              </select>
-            </div>
+        const activeAttrCount = Object.values(selectedAttributes).reduce((acc, arr) => acc + (arr?.length || 0), 0);
+        const advancedActiveCount =
+          (filterMonth !== 'all' ? 1 : 0) +
+          (filterVegetable !== 'all' ? 1 : 0) +
+          (filterVariety !== 'all' ? 1 : 0) +
+          (filterTasteRating !== 'all' ? 1 : 0) +
+          (filterArchived !== defaultArchived ? 1 : 0) +
+          (filterSuccess !== defaultSuccess ? 1 : 0) +
+          activeAttrCount;
 
-            <div className="space-y-1">
-              <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">Légume</label>
-              <select 
-                value={filterVegetable} 
-                onChange={e => {
-                  setFilterVegetable(e.target.value);
-                  setFilterVariety('all');
-                  setSelectedAttributes({});
-                }}
-                className="w-full px-2 py-1 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs"
-              >
-                <option value="all">Tous les légumes</option>
-                {uniqueVegetables.map(v => (
-                  <option key={v} value={v}>{v}</option>
-                ))}
-              </select>
-            </div>
+        const hasAnyFilter =
+          Boolean(searchTerm.trim()) ||
+          filterStates.length > 0 ||
+          filterCategory !== 'all' ||
+          filterOrigin !== 'all' ||
+          advancedActiveCount > 0;
 
-            <div className="space-y-1">
-              <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">Variété</label>
-              <select 
-                value={filterVariety} 
-                onChange={e => setFilterVariety(e.target.value)}
-                className="w-full px-2 py-1 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs"
-              >
-                <option value="all">Toutes les variétés</option>
-                {uniqueVarieties.map(v => (
-                  <option key={v} value={v}>{v}</option>
-                ))}
-              </select>
-            </div>
+        const activeChips: Array<{ key: string; label: string; onRemove: () => void }> = [];
+        if (filterCategory !== 'all') {
+          activeChips.push({
+            key: 'cat',
+            label: `Catégorie : ${filterCategory}`,
+            onRemove: () => setFilterCategory('all'),
+          });
+        }
+        if (filterOrigin !== 'all') {
+          activeChips.push({
+            key: 'origin',
+            label: `Méthode : ${getMultiplicationLabel(filterOrigin)}`,
+            onRemove: () => setFilterOrigin('all'),
+          });
+        }
+        filterStates.forEach(st => {
+          activeChips.push({
+            key: `state-${st}`,
+            label: st,
+            onRemove: () => setFilterStates(prev => prev.filter(s => s !== st)),
+          });
+        });
+        if (filterMonth !== 'all') {
+          activeChips.push({
+            key: 'month',
+            label: `Mois : ${MONTHS_FR[Number(filterMonth)] || filterMonth}`,
+            onRemove: () => setFilterMonth('all'),
+          });
+        }
+        if (filterVegetable !== 'all') {
+          activeChips.push({
+            key: 'veg',
+            label: `Plante : ${filterVegetable}`,
+            onRemove: () => {
+              setFilterVegetable('all');
+              setFilterVariety('all');
+            },
+          });
+        }
+        if (filterVariety !== 'all') {
+          activeChips.push({
+            key: 'var',
+            label: `Variété : ${filterVariety}`,
+            onRemove: () => setFilterVariety('all'),
+          });
+        }
+        if (filterTasteRating !== 'all') {
+          activeChips.push({
+            key: 'taste',
+            label: `Note : ${filterTasteRating}/10`,
+            onRemove: () => setFilterTasteRating('all'),
+          });
+        }
+        if (filterArchived !== defaultArchived) {
+          activeChips.push({
+            key: 'archived',
+            label: filterArchived === 'active' ? 'En cours' : filterArchived === 'archived' ? 'Archivés' : 'Archives : Tous',
+            onRemove: () => setFilterArchived(defaultArchived),
+          });
+        }
+        if (filterSuccess !== defaultSuccess) {
+          activeChips.push({
+            key: 'success',
+            label: filterSuccess === 'true' ? 'Réussites' : filterSuccess === 'false' ? 'Échecs' : 'Résultats : Tous',
+            onRemove: () => setFilterSuccess(defaultSuccess),
+          });
+        }
+        Object.entries(selectedAttributes).forEach(([attrId, vals]) => {
+          if (!vals || vals.length === 0) return;
+          const typeLabel = attrTypes.find(t => t.id === attrId)?.value || 'Attribut';
+          vals.forEach(val => {
+            activeChips.push({
+              key: `attr-${attrId}-${val}`,
+              label: `${typeLabel} : ${val}`,
+              onRemove: () =>
+                setSelectedAttributes(prev => ({
+                  ...prev,
+                  [attrId]: (prev[attrId] || []).filter(v => v !== val),
+                })),
+            });
+          });
+        });
 
-            {attrTypes.map(attrType => {
-              // Get all options defined in config for this attribute type
-              const configuredOptions = config
-                .filter(c => c.type === 'variety_option' && c.parentId === attrType.id)
-                .map(c => c.value);
+        const attrSectionOpen = showVarietyAttributes || activeAttrCount > 0 || filterTasteRating !== 'all';
 
-              // Also include any custom ones currently used by varieties
-              const usedOptions = varietiesConfig
-                  .map(v => v.attributes?.[attrType.id])
-                  .filter(Boolean)
-                  .flatMap(attr => attr.split(',').map((s: string) => s.trim()));
+        return (
+          <div className="bg-white p-2.5 sm:p-3 rounded-xl shadow-sm border border-stone-200/70 space-y-2.5 print:hidden">
+            {/* Primary single-row toolbar */}
+            <div className="flex flex-col lg:flex-row gap-2">
+              <div className="flex-1 relative min-w-0">
+                <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-stone-400 w-3.5 h-3.5 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Rechercher un légume, une variété..."
+                  value={searchTerm}
+                  onChange={e => setSearchTerm(e.target.value)}
+                  className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition-all"
+                />
+                {searchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchTerm('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600 cursor-pointer"
+                    aria-label="Effacer la recherche"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
 
-              const options = Array.from(new Set([...configuredOptions, ...usedOptions])).sort();
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={filterOrigin}
+                  onChange={e => setFilterOrigin(e.target.value)}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg border outline-none focus:ring-2 focus:ring-emerald-500 font-medium cursor-pointer transition-colors ${
+                    filterOrigin !== 'all'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-stone-200 text-stone-700 hover:border-stone-300'
+                  }`}
+                  title="Filtrer par méthode de multiplication"
+                >
+                  <option value="all">Toutes les méthodes</option>
+                  {multiplicationMethodOptions.map(opt => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}{opt.count > 0 ? ` (${opt.count})` : ''}
+                    </option>
+                  ))}
+                </select>
 
-              return (
-                <div key={attrType.id} className="space-y-1">
-                  <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">{attrType.value}</label>
-                  <div className="flex flex-wrap gap-1 min-h-[32px] p-1 rounded-lg border border-stone-200 bg-stone-50/50">
-                    {options.length > 0 ? options.map(opt => {
-                      const isSelected = selectedAttributes[attrType.id]?.includes(opt);
-                      return (
-                        <button
-                          key={opt}
-                          onClick={() => {
-                            setSelectedAttributes(prev => {
-                              const current = prev[attrType.id] || [];
-                              const next = current.includes(opt)
-                                ? current.filter(c => c !== opt)
-                                : [...current, opt];
-                              return { ...prev, [attrType.id]: next };
-                            });
-                          }}
-                          className={`px-2 py-0.5 rounded text-xs font-medium transition-colors ${
-                            isSelected 
-                              ? 'bg-emerald-600 text-white' 
-                              : 'bg-white text-stone-600 border border-stone-200 hover:border-emerald-300'
-                          }`}
+                <select
+                  value={filterCategory}
+                  onChange={e => setFilterCategory(e.target.value)}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg border outline-none focus:ring-2 focus:ring-emerald-500 font-medium cursor-pointer transition-colors ${
+                    filterCategory !== 'all'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-stone-200 text-stone-700 hover:border-stone-300'
+                  }`}
+                >
+                  <option value="all">Toutes les catégories</option>
+                  {categories.map(c => (
+                    <option key={c.id} value={c.value}>{c.value}</option>
+                  ))}
+                </select>
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenAttrDropdownId(null);
+                      setShowStateDropdown(!showStateDropdown);
+                    }}
+                    className={`px-2.5 py-1.5 text-xs rounded-lg border focus:ring-2 focus:ring-emerald-500 outline-none font-medium flex items-center justify-between gap-1.5 min-w-[128px] cursor-pointer transition-colors ${
+                      filterStates.length > 0
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-white border-stone-200 text-stone-700 hover:border-stone-300'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {filterStates.length === 0 ? 'Tous les états' : `${filterStates.length} état(s)`}
+                    </span>
+                    <ChevronDown className="w-3.5 h-3.5 opacity-60 flex-shrink-0" />
+                  </button>
+                  {showStateDropdown && (
+                    <>
+                      <div className="fixed inset-0 z-40" onClick={() => setShowStateDropdown(false)} />
+                      <div className="absolute top-full right-0 mt-1 w-52 bg-white rounded-xl shadow-lg border border-stone-200 py-1.5 z-50">
+                        <div
+                          className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
+                          onClick={() => setFilterStates([])}
                         >
-                          {opt}
-                        </button>
-                      );
-                    }) : (
-                      <span className="text-xs text-stone-400 italic flex items-center px-1">Aucune option (voir Config)</span>
-                    )}
+                          <input
+                            type="checkbox"
+                            checked={filterStates.length === 0}
+                            readOnly
+                            className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500"
+                          />
+                          <span className="text-xs font-medium text-stone-700">Tous les états</span>
+                        </div>
+                        <div className="my-1 border-t border-stone-100" />
+                        {states.map(state => (
+                          <div
+                            key={state.id}
+                            className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
+                            onClick={() => {
+                              setFilterStates(prev =>
+                                prev.includes(state.value)
+                                  ? prev.filter(s => s !== state.value)
+                                  : [...prev, state.value]
+                              );
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={filterStates.includes(state.value)}
+                              readOnly
+                              className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500"
+                            />
+                            <span className="text-xs text-stone-700">{state.value}</span>
+                          </div>
+                        ))}
+                        <div
+                          className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
+                          onClick={() => {
+                            const val = 'Vendu / Donné';
+                            if (filterStates.includes(val)) {
+                              setFilterStates(filterStates.filter(s => s !== val));
+                            } else {
+                              setFilterStates([...filterStates, val]);
+                              if (filterArchived === 'active') setFilterArchived('all');
+                            }
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={filterStates.includes('Vendu / Donné')}
+                            readOnly
+                            className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500"
+                          />
+                          <span className="text-xs text-stone-700">Vendu / Donné</span>
+                        </div>
+                        <div className="my-1 border-t border-stone-100" />
+                        <div
+                          className="px-3 py-1.5 hover:bg-amber-50/70 cursor-pointer flex items-center gap-2"
+                          onClick={() => {
+                            const val = 'Reste à repiquer';
+                            if (filterStates.includes(val)) {
+                              setFilterStates(filterStates.filter(s => s !== val));
+                            } else {
+                              setFilterStates([...filterStates, val]);
+                              if (filterArchived === 'archived') setFilterArchived('all');
+                            }
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={filterStates.includes('Reste à repiquer')}
+                            readOnly
+                            className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500"
+                          />
+                          <span className="text-xs text-amber-700 font-medium">Reste à repiquer</span>
+                        </div>
+                        <div
+                          className="px-3 py-1.5 hover:bg-blue-50/70 cursor-pointer flex items-center gap-2"
+                          onClick={() => {
+                            const val = 'Reste à planter';
+                            if (filterStates.includes(val)) {
+                              setFilterStates(filterStates.filter(s => s !== val));
+                            } else {
+                              setFilterStates([...filterStates, val]);
+                              if (filterArchived === 'archived') setFilterArchived('all');
+                            }
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={filterStates.includes('Reste à planter')}
+                            readOnly
+                            className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500"
+                          />
+                          <span className="text-xs text-blue-700 font-medium">Reste à planter</span>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenAttrDropdownId(null);
+                    setShowAdvancedFilters(!showAdvancedFilters);
+                  }}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg border transition-all flex items-center gap-1.5 font-medium cursor-pointer ${
+                    showAdvancedFilters || advancedActiveCount > 0
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
+                  }`}
+                >
+                  <Filter className="w-3.5 h-3.5" />
+                  <span>Filtres</span>
+                  {advancedActiveCount > 0 && (
+                    <span className="px-1.5 py-0 rounded-md bg-emerald-600 text-white text-[10px] font-bold leading-4">
+                      {advancedActiveCount}
+                    </span>
+                  )}
+                  {showAdvancedFilters ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className={`p-1.5 text-xs rounded-lg border transition-all cursor-pointer ${
+                    hasAnyFilter
+                      ? 'border-stone-300 bg-stone-50 text-stone-700 hover:bg-red-50 hover:border-red-200 hover:text-red-600'
+                      : 'border-stone-200 bg-white text-stone-400 hover:text-stone-600 hover:bg-stone-50'
+                  }`}
+                  title="Réinitialiser tous les filtres"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Active filters summary strip */}
+            {activeChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-stone-100">
+                <span className="text-[11px] font-medium text-stone-400 mr-0.5">Actifs :</span>
+                {activeChips.map(chip => (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    onClick={chip.onRemove}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-medium hover:bg-emerald-100 transition-colors cursor-pointer"
+                  >
+                    <span>{chip.label}</span>
+                    <X className="w-3 h-3 text-emerald-600" />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="text-[11px] font-medium text-stone-400 hover:text-red-600 ml-1 cursor-pointer"
+                >
+                  Tout effacer
+                </button>
+              </div>
+            )}
+
+            {/* Reorganized collapsible filter panel */}
+            {showAdvancedFilters && (
+              <div className="pt-3 border-t border-stone-100 space-y-3 animate-in fade-in slide-in-from-top-1 duration-150">
+                {/* Section 1: Culture & suivi */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider">
+                      Culture & suivi
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-stone-600">Mois</label>
+                      <select
+                        value={filterMonth}
+                        onChange={e => setFilterMonth(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs text-stone-700"
+                      >
+                        <option value="all">Tous les mois</option>
+                        {MONTHS_FR.map((m, i) => (
+                          <option key={i} value={i.toString()}>{m}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-stone-600">Plante / Légume</label>
+                      <select
+                        value={filterVegetable}
+                        onChange={e => {
+                          setFilterVegetable(e.target.value);
+                          setFilterVariety('all');
+                          setSelectedAttributes({});
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs text-stone-700"
+                      >
+                        <option value="all">Toutes les plantes</option>
+                        {uniqueVegetables.map(v => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-stone-600">Variété</label>
+                      <select
+                        value={filterVariety}
+                        onChange={e => setFilterVariety(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs text-stone-700"
+                      >
+                        <option value="all">Toutes les variétés</option>
+                        {uniqueVarieties.map(v => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-stone-600">Archivage</label>
+                      <select
+                        value={filterArchived}
+                        onChange={e => setFilterArchived(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs text-stone-700"
+                      >
+                        <option value="active">En cours</option>
+                        <option value="archived">Archivés</option>
+                        <option value="all">Tous</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-stone-600">Résultats</label>
+                      <select
+                        value={filterSuccess}
+                        onChange={e => setFilterSuccess(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs text-stone-700"
+                      >
+                        <option value="all">Tous</option>
+                        <option value="true">Réussites</option>
+                        <option value="false">Échecs</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
-              );
-            })}
 
-            <div className="space-y-1">
-              <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">Note gustative</label>
-              <select 
-                value={filterTasteRating} 
-                onChange={e => setFilterTasteRating(e.target.value)}
-                className="w-full px-2 py-1 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs"
-              >
-                <option value="all">Toutes les notes</option>
-                {[10,9,8,7,6,5,4,3,2,1].map(n => (
-                  <option key={n} value={n.toString()}>{n} / 10</option>
-                ))}
-              </select>
-            </div>
+                {/* Section 2: Caractéristiques variétales (collapsible, compact multi-select dropdowns) */}
+                <div className="pt-2.5 border-t border-stone-100 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenAttrDropdownId(null);
+                      setShowVarietyAttributes(prev => !prev);
+                    }}
+                    className="w-full flex items-center justify-between text-left py-1 px-2 -mx-2 rounded-lg hover:bg-stone-50 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider">
+                        Caractéristiques des variétés
+                      </span>
+                      <span className="text-[11px] text-stone-400">
+                        ({attrTypes.length + 1} critères)
+                      </span>
+                      {(activeAttrCount > 0 || filterTasteRating !== 'all') && (
+                        <span className="px-1.5 py-0 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
+                          {activeAttrCount + (filterTasteRating !== 'all' ? 1 : 0)} actif(s)
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-medium text-stone-500 flex items-center gap-1">
+                      {attrSectionOpen ? 'Masquer' : 'Afficher'}
+                      {attrSectionOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    </span>
+                  </button>
 
-            <div className="space-y-1">
-              <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">Archivage</label>
-              <select 
-                value={filterArchived} 
-                onChange={e => setFilterArchived(e.target.value)}
-                className="w-full px-2 py-1 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs"
-              >
-                <option value="active">En cours</option>
-                <option value="archived">Archivés</option>
-                <option value="all">Tous</option>
-              </select>
-            </div>
+                  {attrSectionOpen && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 pt-1">
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium text-stone-600">Note gustative</label>
+                        <select
+                          value={filterTasteRating}
+                          onChange={e => setFilterTasteRating(e.target.value)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border focus:ring-2 focus:ring-emerald-500 outline-none text-xs ${
+                            filterTasteRating !== 'all'
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800 font-medium'
+                              : 'bg-white border-stone-200 text-stone-700'
+                          }`}
+                        >
+                          <option value="all">Toutes les notes</option>
+                          {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map(n => (
+                            <option key={n} value={n.toString()}>{n} / 10</option>
+                          ))}
+                        </select>
+                      </div>
 
-            <div className="space-y-1">
-              <label className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">Résultats</label>
-              <select 
-                value={filterSuccess} 
-                onChange={e => setFilterSuccess(e.target.value)}
-                className="w-full px-2 py-1 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-xs"
-              >
-                <option value="all">Tous</option>
-                <option value="true">Réussites</option>
-                <option value="false">Échecs</option>
-              </select>
-            </div>
+                      {attrTypes.map(attrType => {
+                        const options = getAttrOptions(attrType.id);
+                        const selectedList = selectedAttributes[attrType.id] || [];
+                        const isOpen = openAttrDropdownId === attrType.id;
+                        const filteredOptions = attrDropdownSearch.trim()
+                          ? options.filter(opt =>
+                              normalizeFilterToken(opt).includes(normalizeFilterToken(attrDropdownSearch))
+                            )
+                          : options;
 
-            <div className="lg:col-span-4 flex justify-end pt-1">
-              <button
-                onClick={() => {
-                  setFilterVegetable('all');
-                  setFilterVariety('all');
-                  setSelectedAttributes({});
-                  setFilterTasteRating('all');
-                  setFilterStates([]);
-                  setFilterArchived('active');
-                  setFilterSuccess('all');
-                  setFilterMonth('all');
-                  setSearchTerm('');
-                }}
-                className="text-xs font-medium text-stone-400 hover:text-red-500 flex items-center gap-1 transition-colors"
-              >
-                <X className="w-3 h-3" />
-                Réinitialiser tous les filtres
-              </button>
-            </div>
+                        return (
+                          <div key={attrType.id} className="space-y-1 relative">
+                            <label className="text-[11px] font-medium text-stone-600 truncate block">
+                              {attrType.value}
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowStateDropdown(false);
+                                setAttrDropdownSearch('');
+                                setOpenAttrDropdownId(isOpen ? null : attrType.id);
+                              }}
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                selectedList.length > 0
+                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800 font-medium'
+                                  : 'bg-white border-stone-200 text-stone-600 hover:border-stone-300'
+                              }`}
+                            >
+                              <span className="truncate">
+                                {selectedList.length === 0
+                                  ? 'Tous'
+                                  : selectedList.length === 1
+                                    ? selectedList[0]
+                                    : `${selectedList.length} sélectionné(s)`}
+                              </span>
+                              <ChevronDown className={`w-3.5 h-3.5 flex-shrink-0 transition-transform ${isOpen ? 'rotate-180' : 'opacity-60'}`} />
+                            </button>
+
+                            {isOpen && (
+                              <>
+                                <div
+                                  className="fixed inset-0 z-40"
+                                  onClick={() => {
+                                    setOpenAttrDropdownId(null);
+                                    setAttrDropdownSearch('');
+                                  }}
+                                />
+                                <div className="absolute top-full left-0 mt-1 w-full min-w-[210px] bg-white rounded-xl shadow-lg border border-stone-200 z-50 overflow-hidden">
+                                  {options.length > 8 && (
+                                    <div className="p-1.5 border-b border-stone-100">
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={attrDropdownSearch}
+                                        onChange={e => setAttrDropdownSearch(e.target.value)}
+                                        placeholder="Filtrer les options..."
+                                        className="w-full px-2 py-1 text-xs rounded-md border border-stone-200 focus:ring-1 focus:ring-emerald-500 outline-none"
+                                      />
+                                    </div>
+                                  )}
+                                  <div className="max-h-56 overflow-y-auto py-1">
+                                    {selectedList.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setSelectedAttributes(prev => ({
+                                            ...prev,
+                                            [attrType.id]: [],
+                                          }))
+                                        }
+                                        className="w-full px-3 py-1 text-left text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 border-b border-stone-100 cursor-pointer"
+                                      >
+                                        Tout désélectionner
+                                      </button>
+                                    )}
+                                    {filteredOptions.length > 0 ? (
+                                      filteredOptions.map(opt => {
+                                        const isSelected = selectedList.some(
+                                          s => normalizeFilterToken(s) === normalizeFilterToken(opt)
+                                        );
+                                        return (
+                                          <div
+                                            key={opt}
+                                            onClick={() => {
+                                              setSelectedAttributes(prev => {
+                                                const current = prev[attrType.id] || [];
+                                                const exists = current.some(
+                                                  c => normalizeFilterToken(c) === normalizeFilterToken(opt)
+                                                );
+                                                const next = exists
+                                                  ? current.filter(
+                                                      c => normalizeFilterToken(c) !== normalizeFilterToken(opt)
+                                                    )
+                                                  : [...current, opt];
+                                                return { ...prev, [attrType.id]: next };
+                                              });
+                                            }}
+                                            className="px-3 py-1.5 hover:bg-stone-50 cursor-pointer flex items-center gap-2"
+                                          >
+                                            <input
+                                              type="checkbox"
+                                              checked={isSelected}
+                                              readOnly
+                                              className="w-3.5 h-3.5 text-emerald-600 rounded border-stone-300 focus:ring-emerald-500"
+                                            />
+                                            <span className={`text-xs truncate ${isSelected ? 'font-semibold text-emerald-800' : 'text-stone-700'}`}>
+                                              {opt}
+                                            </span>
+                                          </div>
+                                        );
+                                      })
+                                    ) : (
+                                      <div className="px-3 py-2 text-xs text-stone-400 italic">
+                                        {options.length === 0 ? 'Aucune option (voir Config)' : 'Aucun résultat'}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Panel footer */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-100">
+                  <span className="text-[11px] text-stone-500">
+                    <strong className="text-stone-800">{filtered.length}</strong> semis affiché(s)
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {hasAnyFilter && (
+                      <button
+                        type="button"
+                        onClick={resetFilters}
+                        className="text-xs font-medium text-stone-500 hover:text-red-600 flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        Réinitialiser tous les filtres
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenAttrDropdownId(null);
+                        setShowAdvancedFilters(false);
+                      }}
+                      className="px-2.5 py-1 text-xs font-medium rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 transition-colors cursor-pointer"
+                    >
+                      Fermer
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
 
       {seasonTransferNotice && (
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900 print:hidden">
