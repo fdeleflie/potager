@@ -1403,6 +1403,115 @@ export const syncPriorityCollections = async (): Promise<{
 };
 
 /**
+ * Force la synchronisation de toutes les collections métier (prioritaires + plan, catalogue, santé, dépenses)
+ * depuis Firestore en contournant le cache local de 24 h. Exclut `backups` (souvent volumineux avec photos).
+ */
+export const syncAllCollections = async (): Promise<{
+  success: boolean;
+  syncedCount: number;
+  collections: string[];
+  time: string;
+  error?: string;
+}> => {
+  const targetUid = await getTargetUid();
+  const timeStr = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  if (!targetUid) {
+    return {
+      success: false,
+      syncedCount: 0,
+      collections: [],
+      time: timeStr,
+      error: 'Utilisateur non connecté',
+    };
+  }
+  if (!isNavigatorOnline()) {
+    return {
+      success: false,
+      syncedCount: 0,
+      collections: [],
+      time: timeStr,
+      error: 'Hors ligne (cache local actif)',
+    };
+  }
+
+  const allCollections = [
+    ...PRIORITY_COLLECTIONS,
+    ...SECONDARY_COLLECTIONS.filter((c) => c !== 'backups'),
+  ];
+  let totalDocs = 0;
+  const syncedCollections: string[] = [];
+
+  try {
+    for (const collName of allCollections) {
+      const cacheKey = `${targetUid}_${collName}`;
+      const q = query(collection(dbFirebase, `users/${targetUid}/${collName}`));
+      const querySnapshot = await withTimeout(getDocs(q), 15000, `syncAll ${collName}`);
+      const isFromCache = querySnapshot.metadata?.fromCache === true;
+      const currentData = deduplicateById(globalCache.get(cacheKey)?.data || []);
+
+      if (querySnapshot.docs.length === 0 && currentData.length > 0 && (getPendingCloudSync() || isFromCache)) {
+        syncedInSession.set(cacheKey, Date.now());
+        continue;
+      }
+
+      const items = deduplicateById(
+        querySnapshot.docs.map((docSnapshot) => ({
+          ...docSnapshot.data(),
+          id: docSnapshot.id,
+        }))
+      );
+
+      if (!isFromCache && querySnapshot.docs.length > 0) {
+        trackFirebaseRead(querySnapshot.docs.length);
+      }
+      totalDocs += querySnapshot.docs.length;
+      syncedCollections.push(collName);
+
+      syncedInSession.set(cacheKey, Date.now());
+      globalCache.set(cacheKey, { data: items, error: null, source: isFromCache ? 'idb' : 'server' });
+      await setCollectionInIdb(cacheKey, items);
+      if (!isFromCache) {
+        try {
+          localStorage.setItem(`potager_sync_time_${cacheKey}`, Date.now().toString());
+        } catch {}
+      }
+      updateCallbacks.get(cacheKey)?.forEach((cb) => cb());
+    }
+
+    sessionStorage.removeItem('firebase_quota_exceeded_today');
+    localStorage.setItem('firebase_last_priority_sync', timeStr);
+    window.dispatchEvent(
+      new CustomEvent('firebase_priority_synced', {
+        detail: { totalDocs, time: timeStr, collections: syncedCollections },
+      })
+    );
+
+    return {
+      success: true,
+      syncedCount: totalDocs,
+      collections: syncedCollections,
+      time: timeStr,
+    };
+  } catch (err: any) {
+    console.error('Error in syncAllCollections:', err);
+    if (isQuotaError(err)) {
+      const today = new Date().toISOString().split('T')[0];
+      sessionStorage.setItem('firebase_quota_exceeded_today', today);
+      window.dispatchEvent(
+        new CustomEvent('firebase_quota_warning', { detail: { collection: 'all_sync' } })
+      );
+    }
+    return {
+      success: false,
+      syncedCount: totalDocs,
+      collections: syncedCollections,
+      time: timeStr,
+      error: err.message || 'Erreur réseau ou quota',
+    };
+  }
+};
+
+/**
  * Réinitialise l'avertissement de dépassement de quota
  */
 export const resetQuotaExceededWarning = () => {

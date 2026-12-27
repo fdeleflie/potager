@@ -9,6 +9,7 @@ import {
 import {
   getFirebaseQuotaStats,
   syncPriorityCollections,
+  syncAllCollections,
   testFirebaseConnection,
   getTargetUid,
   QuotaStats
@@ -559,7 +560,7 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
     if (isSyncing) return;
     setIsSyncing(true);
     try {
-      const res = await syncPriorityCollections();
+      const res = await syncAllCollections();
       if (res.success) {
         setLastSyncTime(res.time);
       }
@@ -628,10 +629,10 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
                     ? 'bg-amber-50 text-amber-800 border-amber-200'
                     : 'bg-emerald-50 text-emerald-800 border-emerald-200'
               }`}
-              title="Synchronisation prioritaire Journal & Calendrier perpétuel"
+              title="Actualiser toutes les données depuis Firestore (plan, catalogue, semis, journal, tâches...)"
             >
               <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin text-emerald-600' : 'text-stone-500'}`} />
-              <span>{isSyncing ? 'Synchro...' : quotaStats.isQuotaExceeded ? 'Cache' : 'En ligne'}</span>
+              <span>{isSyncing ? 'Synchro...' : quotaStats.isQuotaExceeded ? 'Cache' : 'Synchro'}</span>
             </button>
             <span className="text-base font-serif font-medium text-stone-900 pr-2">Mon Potager</span>
           </div>
@@ -662,17 +663,17 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
                     ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
                     : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
               }`}
-              title="Cliquer pour forcer la synchronisation prioritaire (Journal & Calendrier perpétuel)"
+              title="Forcer l’actualisation complète depuis Firestore (plan, catalogue, santé, dépenses, semis, arbres, journal, tâches et calendrier perpétuel)"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-emerald-600' : 'text-emerald-700'}`} />
               <span>
                 {isSyncing
-                  ? 'Synchronisation prioritaire...'
+                  ? 'Synchronisation complète...'
                   : quotaStats.isQuotaExceeded
                     ? 'Mode Cache Local Actif'
                     : lastSyncTime
-                      ? `Synchronisé à ${lastSyncTime}`
-                      : 'Synchro Journal & Perpétuel'}
+                      ? `Tout synchronisé à ${lastSyncTime}`
+                      : 'Tout synchroniser'}
               </span>
             </button>
           </div>

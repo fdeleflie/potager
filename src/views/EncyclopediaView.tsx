@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { ConfirmModal } from '../components/Modals';
 import { NumericInput } from '../components/NumericInput';
-import { DuplicateDetectorModal } from '../components/PlantCatalogModals';
+import { DuplicateDetectorModal, ExactDuplicateReviewModal } from '../components/PlantCatalogModals';
 import { DeletePlantModal } from '../components/PlantCatalogModals';
 import { PlantCatalogExportModal } from '../components/PlantCatalogModals';
 import { PlantCatalogPrintModal } from '../components/PlantCatalogPrintModal';
@@ -84,6 +84,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
   // Fuzzy Duplicate / Near-Spelling Detector Modal state
   const [isDuplicateModalOpen, setIsDuplicateModalOpen] = useState(false);
   const [duplicateModalPlantFilter, setDuplicateModalPlantFilter] = useState<string | undefined>(undefined);
+
+  // Exact Duplicate Review & Selective Cleanup Modal state
+  const [isExactDuplicateModalOpen, setIsExactDuplicateModalOpen] = useState(false);
+  const [exactDuplicateModalPlantFilter, setExactDuplicateModalPlantFilter] = useState<string | undefined>(undefined);
 
   // Smart Plant Deletion / Reassignment modal state
   const [plantToDelete, setPlantToDelete] = useState<any | null>(null);
@@ -342,6 +346,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
   }, [unifiedPlants, config]);
 
   const toggleCategory = (cat: string) => {
+    setSearchTerm('');
     setSelectedCategories(prev => {
       if (prev.some(c => areCategoriesEqual(c, cat))) {
         return prev.filter(c => !areCategoriesEqual(c, cat));
@@ -2599,7 +2604,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
             type="button"
             onClick={() => setIsExportModalOpen(true)}
             className="px-2.5 py-1.5 bg-white hover:bg-emerald-50 text-stone-700 hover:text-emerald-900 border border-stone-200 hover:border-emerald-300 rounded-xl text-[11px] font-semibold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
-            title="Exporter / sauvegarder tout le catalogue des plantes et variétés (CSV détaillé ou JSON complet)"
+            title="Exporter / sauvegarder tout le catalogue des plantes et variétés (Excel .xlsx, CSV ou JSON)"
           >
             <Download className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span className="hidden sm:inline">Exporter</span>
@@ -2679,17 +2684,11 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
               type="button"
               disabled={isCleaningAll}
               onClick={() => {
-                setConfirmState({
-                  isOpen: true,
-                  title: "Nettoyer tous les doublons du catalogue",
-                  message: `Voulez-vous supprimer les ${totalGlobalDuplicates} doublon(s) identifié(s) (${totalPlantDuplicates} plante(s) et ${totalVarietyDuplicates} variété(s)) ?\nChaque plante ou variété sera conservée en un exemplaire unique et propre avec toutes ses données.`,
-                  isDanger: true,
-                  confirmText: isCleaningAll ? "Nettoyage..." : `Nettoyer ${totalGlobalDuplicates} doublons`,
-                  onConfirm: handleCleanAllDuplicates
-                });
+                setExactDuplicateModalPlantFilter(undefined);
+                setIsExactDuplicateModalOpen(true);
               }}
               className="px-2 py-1.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-xl text-[11px] font-semibold transition-all flex items-center gap-1 shadow-sm disabled:opacity-50 cursor-pointer whitespace-nowrap"
-              title="Supprimer immédiatement tous les doublons de plantes et de variétés du catalogue"
+              title="Vérifier, comparer et choisir les doublons de plantes et variétés à nettoyer"
             >
               <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isCleaningAll ? 'animate-spin' : ''}`} />
               <span>{isCleaningAll ? 'Nettoyage...' : `Nettoyer (${totalGlobalDuplicates})`}</span>
@@ -2732,8 +2731,18 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                 placeholder={activeTab === "vegetables" ? "Rechercher une plante..." : "Rechercher un ravageur/maladie..."}
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-10 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                className="w-full pl-10 pr-8 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
               />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-stone-400 hover:text-stone-600 rounded-full hover:bg-stone-200/70 transition-colors cursor-pointer"
+                  title="Effacer la recherche"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
             
             {activeTab === "vegetables" && (
@@ -2772,7 +2781,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                     {selectedCategories.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setSelectedCategories([])}
+                        onClick={() => {
+                          setSelectedCategories([]);
+                          setSearchTerm('');
+                        }}
                         className="p-2 text-stone-400 hover:text-red-500 hover:bg-red-50 rounded-xl border border-stone-200 transition-colors shrink-0 cursor-pointer"
                         title="Réinitialiser toutes les catégories (afficher tout)"
                       >
@@ -2789,7 +2801,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                         <div className="flex items-center gap-2 text-xs">
                           <button
                             type="button"
-                            onClick={() => setSelectedCategories([...availableCategories])}
+                            onClick={() => {
+                              setSelectedCategories([...availableCategories]);
+                              setSearchTerm('');
+                            }}
                             className="text-emerald-700 hover:underline font-medium cursor-pointer"
                           >
                             Tout cocher
@@ -2797,7 +2812,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                           <span className="text-stone-300">|</span>
                           <button
                             type="button"
-                            onClick={() => setSelectedCategories([])}
+                            onClick={() => {
+                              setSelectedCategories([]);
+                              setSearchTerm('');
+                            }}
                             className="text-stone-500 hover:underline cursor-pointer"
                           >
                             Tout décocher
@@ -2853,7 +2871,10 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setSelectedCategories([])}
+                    onClick={() => {
+                      setSelectedCategories([]);
+                      setSearchTerm('');
+                    }}
                     className={`px-2 py-0.5 rounded-lg shrink-0 transition-all font-medium cursor-pointer ${
                       selectedCategories.length === 0
                         ? 'bg-stone-800 text-white shadow-2xs font-semibold'
@@ -2939,19 +2960,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                   type="button"
                   disabled={isCleaningAll}
                   onClick={() => {
-                    setConfirmState({
-                      isOpen: true,
-                      title: "Nettoyer tous les doublons du catalogue",
-                      message: `Voulez-vous supprimer les ${totalGlobalDuplicates} doublon(s) identifié(s) (${totalPlantDuplicates} plante(s) et ${totalVarietyDuplicates} variété(s)) ?\nChaque élément sera conservé en un exemplaire unique avec toutes ses données.`,
-                      isDanger: true,
-                      confirmText: isCleaningAll ? "Nettoyage..." : `Nettoyer ${totalGlobalDuplicates} doublons`,
-                      onConfirm: handleCleanAllDuplicates
-                    });
+                    setExactDuplicateModalPlantFilter(undefined);
+                    setIsExactDuplicateModalOpen(true);
                   }}
                   className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-700 active:scale-[0.98] text-white rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isCleaningAll ? 'animate-spin' : ''}`} />
-                  <span>{isCleaningAll ? 'Nettoyage en cours...' : `Nettoyer tous les doublons (${totalGlobalDuplicates})`}</span>
+                  <span>{isCleaningAll ? 'Nettoyage en cours...' : `Vérifier & nettoyer (${totalGlobalDuplicates})`}</span>
                 </button>
               </div>
             )}
@@ -4439,11 +4454,14 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
                             <button
                               type="button"
                               disabled={isCleaningPlantVarieties}
-                              onClick={handleCleanPlantDuplicateVarieties}
+                              onClick={() => {
+                                setExactDuplicateModalPlantFilter(selectedVeg.name);
+                                setIsExactDuplicateModalOpen(true);
+                              }}
                               className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-lg font-semibold transition-all text-xs shrink-0 shadow-sm flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                             >
                               <RefreshCw className={`w-3.5 h-3.5 ${isCleaningPlantVarieties ? 'animate-spin' : ''}`} />
-                              <span>{isCleaningPlantVarieties ? 'Nettoyage...' : `Nettoyer les doublons (${currentPlantDuplicateVarietyIds.length})`}</span>
+                              <span>{isCleaningPlantVarieties ? 'Nettoyage...' : `Vérifier & nettoyer (${currentPlantDuplicateVarietyIds.length})`}</span>
                             </button>
                           </div>
                         )}
@@ -6175,6 +6193,20 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
         trees={trees}
         seedlings={seedlings}
         initialPlantFilter={duplicateModalPlantFilter}
+        onSuccessToast={(msg) => {
+          setSuccessToast(msg);
+          setTimeout(() => setSuccessToast(null), 6000);
+        }}
+      />
+
+      <ExactDuplicateReviewModal
+        isOpen={isExactDuplicateModalOpen}
+        onClose={() => setIsExactDuplicateModalOpen(false)}
+        config={config}
+        encyclopedia={encyclopedia}
+        trees={trees}
+        seedlings={seedlings}
+        initialPlantFilter={exactDuplicateModalPlantFilter}
         onSuccessToast={(msg) => {
           setSuccessToast(msg);
           setTimeout(() => setSuccessToast(null), 6000);

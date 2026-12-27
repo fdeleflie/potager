@@ -3,6 +3,7 @@
  * Grounded in the orchard planning specifications and visual charts.
  */
 
+import * as XLSX from 'xlsx';
 import { normalizeSpeciesName, normalizeVarietyKey, areVarietiesEquivalent, isTechnicalId, getVarietyPlantings, parsePositiveSpacingCm } from './varietyUtils';
 import { getCanonicalCategory } from './categories';
 
@@ -2071,15 +2072,19 @@ function buildCsv(rows: string[][], delimiter: string = ';'): string {
   return '\uFEFF' + csvContent;
 }
 
-export function downloadFile(content: string, filename: string, mimeType: string = 'text/csv;charset=utf-8;') {
-  const blob = new Blob([content], { type: mimeType });
-
+function downloadBlob(
+  blob: Blob,
+  filename: string,
+  description: string,
+  mimeType: string,
+  extension: string
+) {
   if ('showSaveFilePicker' in window) {
     (window as any).showSaveFilePicker({
       suggestedName: filename,
       types: [{
-        description: filename.endsWith('.json') ? 'Fichier JSON' : 'Fichier CSV',
-        accept: { [mimeType]: [filename.endsWith('.json') ? '.json' : '.csv'] },
+        description,
+        accept: { [mimeType]: [extension] },
       }],
     }).then(async (handle: any) => {
       const writable = await handle.createWritable();
@@ -2095,6 +2100,18 @@ export function downloadFile(content: string, filename: string, mimeType: string
   fallbackDownload(blob, filename);
 }
 
+export function downloadFile(content: string, filename: string, mimeType: string = 'text/csv;charset=utf-8;') {
+  const blob = new Blob([content], { type: mimeType });
+  const isJson = filename.endsWith('.json');
+  downloadBlob(
+    blob,
+    filename,
+    isJson ? 'Fichier JSON' : 'Fichier CSV',
+    mimeType.split(';')[0] || (isJson ? 'application/json' : 'text/csv'),
+    isJson ? '.json' : '.csv'
+  );
+}
+
 function fallbackDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -2106,10 +2123,58 @@ function fallbackDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-export function generatePlantsSummaryCSV(
-  plants: ExportPlantItem[],
-  delimiter: string = ';'
-): string {
+function parseNumericIfPlain(val: unknown): number | string {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number') return Number.isFinite(val) ? val : '';
+  const str = String(val).trim();
+  if (!str) return '';
+  // Match simple positive/negative integers or decimals (dot or comma) without units/extra text
+  if (/^-?\d+([.,]\d+)?$/.test(str)) {
+    const parsed = Number(str.replace(',', '.'));
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return str;
+}
+
+function buildStyledWorksheet(rows: (string | number)[][]): XLSX.WorkSheet {
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+
+  if (rows.length > 0 && rows[0].length > 0) {
+    const colCount = rows[0].length;
+    const colWidths = Array.from({ length: colCount }, (_, colIdx) => {
+      let maxLen = 10;
+      const sampleLimit = Math.min(rows.length, 300);
+      for (let r = 0; r < sampleLimit; r++) {
+        const cell = rows[r]?.[colIdx];
+        if (cell === null || cell === undefined) continue;
+        const lines = String(cell).split(/\r?\n/);
+        for (const line of lines) {
+          if (line.length > maxLen) maxLen = line.length;
+        }
+      }
+      return { wch: Math.min(Math.max(maxLen + 3, 12), 52) };
+    });
+    ws['!cols'] = colWidths;
+
+    ws['!autofilter'] = {
+      ref: XLSX.utils.encode_range({
+        s: { r: 0, c: 0 },
+        e: { r: Math.max(rows.length - 1, 0), c: colCount - 1 },
+      }),
+    };
+  }
+
+  return ws;
+}
+
+function downloadWorkbook(wb: XLSX.WorkBook, filename: string) {
+  const xlsxMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const blob = new Blob([buffer], { type: xlsxMime });
+  downloadBlob(blob, filename, 'Classeur Excel (.xlsx)', xlsxMime, '.xlsx');
+}
+
+export function buildPlantsSummaryRows(plants: ExportPlantItem[]): (string | number)[][] {
   const headers = [
     'Nom de la plante',
     'Catégories',
@@ -2130,7 +2195,7 @@ export function generatePlantsSummaryCSV(
     'Arbres au verger (nb)'
   ];
 
-  const rows: string[][] = [headers];
+  const rows: (string | number)[][] = [headers];
 
   plants.forEach(plant => {
     const varietyNames = (plant.varieties || []).map(v => v.name).join(', ');
@@ -2142,32 +2207,52 @@ export function generatePlantsSummaryCSV(
     rows.push([
       plant.name || '',
       categoriesLabel,
-      String(varietyCount),
+      varietyCount,
       varietyNames,
-      plant.totalCount !== undefined ? String(plant.totalCount) : '',
+      plant.totalCount !== undefined ? plant.totalCount : '',
       plant.sowingPeriod || '',
       plant.plantingPeriod || '',
       plant.harvestPeriod || '',
       plant.exposure || '',
       plant.waterNeeds || '',
-      plant.spacing || '',
-      plant.heightCm ? String(plant.heightCm) : '',
-      plant.pricePerKg ? String(plant.pricePerKg) : '',
+      parseNumericIfPlain(plant.spacing),
+      plant.heightCm ? plant.heightCm : '',
+      plant.pricePerKg ? plant.pricePerKg : '',
       (plant.goodCompanions || []).join(', '),
       (plant.badCompanions || []).join(', '),
       plant.tips || '',
-      String(plant.orchardTreeCount || 0)
+      plant.orchardTreeCount || 0
     ]);
   });
 
+  return rows;
+}
+
+export function generatePlantsSummaryCSV(
+  plants: ExportPlantItem[],
+  delimiter: string = ';'
+): string {
+  const rows = buildPlantsSummaryRows(plants).map(row =>
+    row.map(cell => (cell === null || cell === undefined ? '' : String(cell)))
+  );
   return buildCsv(rows, delimiter);
 }
 
-export function generatePlantVarietiesDetailedCSV(
+export function downloadPlantsSummaryXLSX(
   plants: ExportPlantItem[],
-  attributeTypes: Array<{ id: string; value: string }> = [],
-  delimiter: string = ';'
-): string {
+  filename: string
+): void {
+  const rows = buildPlantsSummaryRows(plants);
+  const wb = XLSX.utils.book_new();
+  const ws = buildStyledWorksheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Synthèse Plantes');
+  downloadWorkbook(wb, filename);
+}
+
+export function buildPlantVarietiesDetailedRows(
+  plants: ExportPlantItem[],
+  attributeTypes: Array<{ id: string; value: string }> = []
+): (string | number)[][] {
   const dynamicAttrHeaders = attributeTypes.map(at => at.value);
 
   const headers = [
@@ -2198,7 +2283,7 @@ export function generatePlantVarietiesDetailedCSV(
     'Conseils de culture'
   ];
 
-  const rows: string[][] = [headers];
+  const rows: (string | number)[][] = [headers];
 
   plants.forEach(plant => {
     const varieties = plant.varieties || [];
@@ -2218,7 +2303,7 @@ export function generatePlantVarietiesDetailedCSV(
         plant.name || '',
         categoriesLabel,
         '(Toutes / Sans variété spécifique)',
-        plant.totalCount !== undefined ? String(plant.totalCount) : '',
+        plant.totalCount !== undefined ? plant.totalCount : '',
         '',
         '',
         '',
@@ -2234,9 +2319,9 @@ export function generatePlantVarietiesDetailedCSV(
         plant.harvestPeriod || '',
         plant.exposure || '',
         plant.waterNeeds || '',
-        plant.spacing || '',
-        plant.heightCm ? String(plant.heightCm) : '',
-        plant.pricePerKg ? String(plant.pricePerKg) : '',
+        parseNumericIfPlain(plant.spacing),
+        plant.heightCm ? plant.heightCm : '',
+        plant.pricePerKg ? plant.pricePerKg : '',
         (plant.goodCompanions || []).join(', '),
         (plant.badCompanions || []).join(', '),
         plant.tips || ''
@@ -2279,25 +2364,25 @@ export function generatePlantVarietiesDetailedCSV(
 
         const varietySpacing = parsePositiveSpacingCm(v.attributes?.spacingCm ?? v.attributes?.spacing);
         const slotSpacings = plantingsList.filter(p => p.spacingCm);
-        const spacingCell = slotSpacings.length > 0
+        const spacingCell: string | number = slotSpacings.length > 0
           ? (hasMulti
               ? slotSpacings.map(p => `#${p.num}: ${p.spacingCm}`).join(' | ')
-              : String(slotSpacings[0].spacingCm))
-          : (varietySpacing ? String(varietySpacing) : '');
+              : (slotSpacings[0].spacingCm ?? ''))
+          : (varietySpacing ? varietySpacing : '');
 
         const varietyHeight = parsePositiveSpacingCm(v.attributes?.heightCm);
         const slotHeights = plantingsList.filter(p => p.heightCm);
-        const heightCell = slotHeights.length > 0
+        const heightCell: string | number = slotHeights.length > 0
           ? (hasMulti
               ? slotHeights.map(p => `#${p.num}: ${p.heightCm}`).join(' | ')
-              : String(slotHeights[0].heightCm))
-          : (varietyHeight ? String(varietyHeight) : '');
+              : (slotHeights[0].heightCm ?? ''))
+          : (varietyHeight ? varietyHeight : '');
 
         rows.push([
           plant.name || '',
           categoriesLabel,
           v.name || '',
-          v.quantity !== undefined ? String(v.quantity) : '1',
+          v.quantity !== undefined ? v.quantity : 1,
           isTemporary ? 'En projet (temporaire)' : 'Confirmée',
           dateCell,
           locationCell,
@@ -2313,9 +2398,9 @@ export function generatePlantVarietiesDetailedCSV(
           plant.harvestPeriod || '',
           plant.exposure || '',
           plant.waterNeeds || '',
-          plant.spacing || '',
-          plant.heightCm ? String(plant.heightCm) : '',
-          plant.pricePerKg ? String(plant.pricePerKg) : '',
+          parseNumericIfPlain(plant.spacing),
+          plant.heightCm ? plant.heightCm : '',
+          plant.pricePerKg ? plant.pricePerKg : '',
           (plant.goodCompanions || []).join(', '),
           (plant.badCompanions || []).join(', '),
           plant.tips || ''
@@ -2324,7 +2409,30 @@ export function generatePlantVarietiesDetailedCSV(
     }
   });
 
+  return rows;
+}
+
+export function generatePlantVarietiesDetailedCSV(
+  plants: ExportPlantItem[],
+  attributeTypes: Array<{ id: string; value: string }> = [],
+  delimiter: string = ';'
+): string {
+  const rows = buildPlantVarietiesDetailedRows(plants, attributeTypes).map(row =>
+    row.map(cell => (cell === null || cell === undefined ? '' : String(cell)))
+  );
   return buildCsv(rows, delimiter);
+}
+
+export function downloadPlantVarietiesDetailedXLSX(
+  plants: ExportPlantItem[],
+  attributeTypes: Array<{ id: string; value: string }> = [],
+  filename: string
+): void {
+  const rows = buildPlantVarietiesDetailedRows(plants, attributeTypes);
+  const wb = XLSX.utils.book_new();
+  const ws = buildStyledWorksheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Détail Variétés');
+  downloadWorkbook(wb, filename);
 }
 
 export function generateHealthIssuesCSV(

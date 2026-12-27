@@ -9,7 +9,7 @@ export interface SnapPoint {
   id: string;
   x: number;
   y: number;
-  kind: 'tree' | 'structure' | 'corner';
+  kind: 'tree' | 'structure' | 'corner' | 'endpoint';
   label: string;
 }
 
@@ -195,6 +195,216 @@ export function getRotatedRectCorners(
   ];
 }
 
+const LINEAR_LABEL_REGEX = /(clôture|cloture|barrière|barriere|portail|grillage|piquet|palissade|mur|muret|parpaing|brique|soutènement|soutenement|haie|allée|allee|bordure)/i;
+
+export function isLinearStructure(s: any): boolean {
+  if (!s) return false;
+  if (s.type === 'landmark' || s.type === 'shade_tree' || s.isCircular) return false;
+  if (Array.isArray(s.shapePoints) && s.shapePoints.length >= 3) return false;
+  const pos = s.positions?.[0];
+  if (!pos || pos.x === undefined || pos.y === undefined) return false;
+  const w = Math.max(1, Number(s.width) || 0);
+  const h = Math.max(1, Number(s.height) || 0);
+  if (s.type === 'fence') return true;
+  const label = String(s.name || '');
+  if (LINEAR_LABEL_REGEX.test(label) && Math.max(w, h) >= Math.min(w, h) * 1.8) return true;
+  return Math.max(w, h) >= Math.min(w, h) * 3;
+}
+
+export interface LinearStructureEndpoints {
+  start: { x: number; y: number };
+  end: { x: number; y: number };
+  thickness: number;
+  length: number;
+  isHorizontalLocal: boolean;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export function getLinearStructureEndpoints(s: any): LinearStructureEndpoints | null {
+  if (!isLinearStructure(s)) return null;
+  const pos = s.positions?.[0];
+  if (!pos || pos.x === undefined || pos.y === undefined) return null;
+  const cx = Number(pos.x);
+  const cy = Number(pos.y);
+  const w = Number(s.width) || 200;
+  const h = Number(s.height) || 15;
+  const rotation = Number(s.rotation) || 0;
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const isHorizontalLocal = w >= h;
+  const length = isHorizontalLocal ? w : h;
+  const thickness = isHorizontalLocal ? h : w;
+  const halfSpan = length / 2;
+
+  const start = isHorizontalLocal
+    ? { x: round2(cx - halfSpan * cos), y: round2(cy - halfSpan * sin) }
+    : { x: round2(cx + halfSpan * sin), y: round2(cy - halfSpan * cos) };
+  const end = isHorizontalLocal
+    ? { x: round2(cx + halfSpan * cos), y: round2(cy + halfSpan * sin) }
+    : { x: round2(cx - halfSpan * sin), y: round2(cy + halfSpan * cos) };
+
+  return { start, end, thickness, length, isHorizontalLocal };
+}
+
+export function computeLinearSegmentGeometry(
+  p1: { x: number; y: number },
+  p2: { x: number; y: number }
+): { cx: number; cy: number; width: number; rotation: number } {
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const length = Math.round(Math.hypot(dx, dy) * 10) / 10;
+  const cx = Math.round(((p1.x + p2.x) / 2) * 10) / 10;
+  const cy = Math.round(((p1.y + p2.y) / 2) * 10) / 10;
+  const rotation = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI) * 100) / 100;
+  return { cx, cy, width: Math.max(5, length), rotation };
+}
+
+export interface LinearJointNeighborUpdate {
+  id: string;
+  movedEnd: 'start' | 'end';
+  newStart: { x: number; y: number };
+  newEnd: { x: number; y: number };
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  rotation: number;
+}
+
+export function computeConnectedNeighborUpdatesForSegmentMove(
+  structures: any[],
+  movedId: string,
+  oldStart: { x: number; y: number },
+  oldEnd: { x: number; y: number },
+  newStart: { x: number; y: number },
+  newEnd: { x: number; y: number },
+  toleranceCm: number = 22
+): LinearJointNeighborUpdate[] {
+  const updates: LinearJointNeighborUpdate[] = [];
+  for (const s of structures || []) {
+    if (!s || s.id === movedId) continue;
+    const ep = getLinearStructureEndpoints(s);
+    if (!ep) continue;
+
+    const dStartToOldStart = Math.hypot(ep.start.x - oldStart.x, ep.start.y - oldStart.y);
+    const dStartToOldEnd = Math.hypot(ep.start.x - oldEnd.x, ep.start.y - oldEnd.y);
+    const dEndToOldStart = Math.hypot(ep.end.x - oldStart.x, ep.end.y - oldStart.y);
+    const dEndToOldEnd = Math.hypot(ep.end.x - oldEnd.x, ep.end.y - oldEnd.y);
+
+    const bestDist = Math.min(dStartToOldStart, dStartToOldEnd, dEndToOldStart, dEndToOldEnd);
+    if (bestDist > toleranceCm) continue;
+
+    let updatedStart = ep.start;
+    let updatedEnd = ep.end;
+    let movedEnd: 'start' | 'end' = 'start';
+
+    if (bestDist === dStartToOldStart) {
+      updatedStart = newStart;
+      movedEnd = 'start';
+    } else if (bestDist === dStartToOldEnd) {
+      updatedStart = newEnd;
+      movedEnd = 'start';
+    } else if (bestDist === dEndToOldStart) {
+      updatedEnd = newStart;
+      movedEnd = 'end';
+    } else {
+      updatedEnd = newEnd;
+      movedEnd = 'end';
+    }
+
+    if (Math.hypot(updatedEnd.x - updatedStart.x, updatedEnd.y - updatedStart.y) < 5) continue;
+    const geom = computeLinearSegmentGeometry(updatedStart, updatedEnd);
+    updates.push({
+      id: s.id,
+      movedEnd,
+      newStart: updatedStart,
+      newEnd: updatedEnd,
+      cx: geom.cx,
+      cy: geom.cy,
+      width: geom.width,
+      height: ep.thickness,
+      rotation: geom.rotation,
+    });
+  }
+  return updates;
+}
+
+export function computeConnectedNeighborUpdatesForJointMove(
+  structures: any[],
+  oldJointPoint: { x: number; y: number },
+  newJointPoint: { x: number; y: number },
+  toleranceCm: number = 22
+): LinearJointNeighborUpdate[] {
+  const updates: LinearJointNeighborUpdate[] = [];
+  for (const s of structures || []) {
+    const ep = getLinearStructureEndpoints(s);
+    if (!ep) continue;
+
+    const dStart = Math.hypot(ep.start.x - oldJointPoint.x, ep.start.y - oldJointPoint.y);
+    const dEnd = Math.hypot(ep.end.x - oldJointPoint.x, ep.end.y - oldJointPoint.y);
+    if (Math.min(dStart, dEnd) > toleranceCm) continue;
+
+    const movedEnd: 'start' | 'end' = dStart <= dEnd ? 'start' : 'end';
+    const updatedStart = movedEnd === 'start' ? newJointPoint : ep.start;
+    const updatedEnd = movedEnd === 'end' ? newJointPoint : ep.end;
+    if (Math.hypot(updatedEnd.x - updatedStart.x, updatedEnd.y - updatedStart.y) < 5) continue;
+
+    const geom = computeLinearSegmentGeometry(updatedStart, updatedEnd);
+    updates.push({
+      id: s.id,
+      movedEnd,
+      newStart: updatedStart,
+      newEnd: updatedEnd,
+      cx: geom.cx,
+      cy: geom.cy,
+      width: geom.width,
+      height: ep.thickness,
+      rotation: geom.rotation,
+    });
+  }
+  return updates;
+}
+
+export function getLinearStructureConnectedEnds(
+  structures: any[],
+  target: any,
+  toleranceCm: number = 12
+): { startConnected: boolean; endConnected: boolean } {
+  const ep = getLinearStructureEndpoints(target);
+  if (!ep) return { startConnected: false, endConnected: false };
+
+  let startConnected = false;
+  let endConnected = false;
+
+  for (const s of structures || []) {
+    if (!s || s.id === target.id) continue;
+    const other = getLinearStructureEndpoints(s);
+    if (!other) continue;
+
+    if (
+      !startConnected &&
+      (Math.hypot(ep.start.x - other.start.x, ep.start.y - other.start.y) <= toleranceCm ||
+        Math.hypot(ep.start.x - other.end.x, ep.start.y - other.end.y) <= toleranceCm)
+    ) {
+      startConnected = true;
+    }
+    if (
+      !endConnected &&
+      (Math.hypot(ep.end.x - other.start.x, ep.end.y - other.start.y) <= toleranceCm ||
+        Math.hypot(ep.end.x - other.end.x, ep.end.y - other.end.y) <= toleranceCm)
+    ) {
+      endConnected = true;
+    }
+    if (startConnected && endConnected) break;
+  }
+
+  return { startConnected, endConnected };
+}
+
 export function getOrchardSnapPoints(trees: any[], structures: any[]): SnapPoint[] {
   const points: SnapPoint[] = [];
 
@@ -239,11 +449,31 @@ export function getOrchardSnapPoints(trees: any[], structures: any[]): SnapPoint
             id: `${s.id}-poly-${idx}`,
             x: Math.round(cx + px * cos - py * sin),
             y: Math.round(cy + px * sin + py * cos),
-            kind: 'corner',
+            kind: 'endpoint',
             label: `${name} (sommet ${idx + 1})`,
           });
         });
       } else {
+        const linearEp = getLinearStructureEndpoints(s);
+        if (linearEp) {
+          points.push(
+            {
+              id: `${s.id}-end-1`,
+              x: linearEp.start.x,
+              y: linearEp.start.y,
+              kind: 'endpoint',
+              label: `${name} (extrémité 1)`,
+            },
+            {
+              id: `${s.id}-end-2`,
+              x: linearEp.end.x,
+              y: linearEp.end.y,
+              kind: 'endpoint',
+              label: `${name} (extrémité 2)`,
+            }
+          );
+        }
+
         const corners = getRotatedRectCorners(cx, cy, w, h, rotation);
         corners.forEach((c, idx) => {
           points.push({
@@ -254,36 +484,6 @@ export function getOrchardSnapPoints(trees: any[], structures: any[]): SnapPoint
             label: `${name} (${c.suffix})`,
           });
         });
-
-        if (s.type === 'fence' || Math.max(w, h) >= Math.min(w, h) * 3) {
-          const rad = (rotation * Math.PI) / 180;
-          const cos = Math.cos(rad);
-          const sin = Math.sin(rad);
-          const isHorizontalLocal = w >= h;
-          const halfSpan = (isHorizontalLocal ? w : h) / 2;
-          const end1 = isHorizontalLocal
-            ? { x: Math.round(cx - halfSpan * cos), y: Math.round(cy - halfSpan * sin) }
-            : { x: Math.round(cx + halfSpan * sin), y: Math.round(cy - halfSpan * cos) };
-          const end2 = isHorizontalLocal
-            ? { x: Math.round(cx + halfSpan * cos), y: Math.round(cy + halfSpan * sin) }
-            : { x: Math.round(cx - halfSpan * sin), y: Math.round(cy + halfSpan * cos) };
-          points.push(
-            {
-              id: `${s.id}-end-1`,
-              x: end1.x,
-              y: end1.y,
-              kind: 'corner',
-              label: `${name} (extrémité 1)`,
-            },
-            {
-              id: `${s.id}-end-2`,
-              x: end2.x,
-              y: end2.y,
-              kind: 'corner',
-              label: `${name} (extrémité 2)`,
-            }
-          );
-        }
       }
     }
   });
@@ -296,21 +496,31 @@ export function findNearestSnapPoint(
   cmY: number,
   snapPoints: SnapPoint[],
   maxDistCm: number,
-  excludeId?: string
+  excludeId?: string,
+  options?: { preferEndpoints?: boolean }
 ): SnapPoint | null {
-  let best: SnapPoint | null = null;
-  let bestDist = maxDistCm;
+  const preferEndpoints = options?.preferEndpoints ?? false;
+  let bestEndpoint: SnapPoint | null = null;
+  let bestEndpointDist = maxDistCm;
+  let bestOther: SnapPoint | null = null;
+  let bestOtherDist = maxDistCm;
 
   for (const pt of snapPoints) {
     if (excludeId && (pt.id === excludeId || pt.id.startsWith(`${excludeId}-`))) continue;
     const d = Math.hypot(pt.x - cmX, pt.y - cmY);
-    if (d <= bestDist) {
-      bestDist = d;
-      best = pt;
+    if (d > maxDistCm) continue;
+    if (preferEndpoints && pt.kind === 'endpoint') {
+      if (d <= bestEndpointDist) {
+        bestEndpointDist = d;
+        bestEndpoint = pt;
+      }
+    } else if (d <= bestOtherDist) {
+      bestOtherDist = d;
+      bestOther = pt;
     }
   }
 
-  return best;
+  return bestEndpoint || bestOther;
 }
 
 export function computeAlignmentAndSnap(

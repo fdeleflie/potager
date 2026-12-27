@@ -1,8 +1,20 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AlertTriangle, CheckCircle2, Sparkles, X, RefreshCw, Layers, Check, ArrowRight, Info, Filter, Trash2, TreePine, HelpCircle, SlidersHorizontal, ShieldAlert, Sprout, Download, Copy, FileSpreadsheet, FileJson, Eye, Stethoscope, Leaf } from 'lucide-react';
 import { SimilarVarietyGroup, detectSimilarVarieties, VarietyVariantItem } from '../utils/varietyUtils';
 import { fb } from '../hooks/useFirebaseData';
-import { ExportPlantItem, ExportHealthItem, generatePlantsSummaryCSV, generatePlantVarietiesDetailedCSV, generateHealthIssuesCSV, generateCatalogJSON, downloadFile } from '../utils/harvestStorageData';
+import {
+  ExportPlantItem,
+  ExportHealthItem,
+  buildPlantsSummaryRows,
+  buildPlantVarietiesDetailedRows,
+  generatePlantsSummaryCSV,
+  generatePlantVarietiesDetailedCSV,
+  generateHealthIssuesCSV,
+  generateCatalogJSON,
+  downloadPlantsSummaryXLSX,
+  downloadPlantVarietiesDetailedXLSX,
+  downloadFile
+} from '../utils/harvestStorageData';
 
 interface DuplicateDetectorModalProps {
   isOpen: boolean;
@@ -844,7 +856,7 @@ export interface PlantCatalogExportModalProps {
   searchTerm?: string;
 }
 
-type ExportType = 'summary_csv' | 'detailed_csv' | 'json' | 'health_csv';
+type ExportType = 'summary_xlsx' | 'detailed_xlsx' | 'summary_csv' | 'detailed_csv' | 'json' | 'health_csv';
 type ExportScope = 'all' | 'filtered' | 'selected';
 
 export function PlantCatalogExportModal({
@@ -858,11 +870,14 @@ export function PlantCatalogExportModal({
   activeFilterCategory,
   searchTerm
 }: PlantCatalogExportModalProps) {
-  const [exportType, setExportType] = useState<ExportType>('summary_csv');
+  const [exportType, setExportType] = useState<ExportType>('summary_xlsx');
   const [exportScope, setExportScope] = useState<ExportScope>('all');
   const [delimiter, setDelimiter] = useState<';' | ','>(';');
   const [copied, setCopied] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
+
+  const isExcelExport = exportType === 'summary_xlsx' || exportType === 'detailed_xlsx';
+  const isCsvExport = exportType === 'summary_csv' || exportType === 'detailed_csv' || exportType === 'health_csv';
 
   // Determine target plants based on scope
   const targetPlants = useMemo(() => {
@@ -875,8 +890,29 @@ export function PlantCatalogExportModal({
     return plants;
   }, [exportScope, selectedPlant, filteredPlants, plants]);
 
-  // Generate exported content according to selections
+  // Tabular rows for Excel export preview
+  const excelRows = useMemo(() => {
+    if (exportType === 'summary_xlsx') {
+      return buildPlantsSummaryRows(targetPlants);
+    }
+    if (exportType === 'detailed_xlsx') {
+      return buildPlantVarietiesDetailedRows(targetPlants, attributeTypes);
+    }
+    return [];
+  }, [exportType, targetPlants, attributeTypes]);
+
+  // Generate exported content according to selections (used for CSV/JSON download & clipboard copy)
   const generatedContent = useMemo(() => {
+    if (exportType === 'summary_xlsx') {
+      return excelRows
+        .map(row => row.map(cell => String(cell ?? '').replace(/\t|\r?\n/g, ' ')).join('\t'))
+        .join('\n');
+    }
+    if (exportType === 'detailed_xlsx') {
+      return excelRows
+        .map(row => row.map(cell => String(cell ?? '').replace(/\t|\r?\n/g, ' ')).join('\t'))
+        .join('\n');
+    }
     if (exportType === 'summary_csv') {
       return generatePlantsSummaryCSV(targetPlants, delimiter);
     }
@@ -890,7 +926,7 @@ export function PlantCatalogExportModal({
       return generateCatalogJSON(targetPlants, exportScope === 'all' ? healthIssues : [], attributeTypes);
     }
     return '';
-  }, [exportType, targetPlants, healthIssues, attributeTypes, delimiter, exportScope]);
+  }, [exportType, excelRows, targetPlants, healthIssues, attributeTypes, delimiter, exportScope]);
 
   if (!isOpen) return null;
 
@@ -903,6 +939,12 @@ export function PlantCatalogExportModal({
       ? `_${catStr.toLowerCase().replace(/[^a-z0-9]/g, '_')}` 
       : '';
     
+    if (exportType === 'summary_xlsx') {
+      return `catalogue_plantes_synthese${categorySuffix}_${dateStr}.xlsx`;
+    }
+    if (exportType === 'detailed_xlsx') {
+      return `catalogue_varietes_detaille${categorySuffix}_${dateStr}.xlsx`;
+    }
     if (exportType === 'summary_csv') {
       return `catalogue_plantes_synthese${categorySuffix}_${dateStr}.csv`;
     }
@@ -920,6 +962,14 @@ export function PlantCatalogExportModal({
 
   const handleDownload = () => {
     const filename = getSuggestedFilename();
+    if (exportType === 'summary_xlsx') {
+      downloadPlantsSummaryXLSX(targetPlants, filename);
+      return;
+    }
+    if (exportType === 'detailed_xlsx') {
+      downloadPlantVarietiesDetailedXLSX(targetPlants, attributeTypes, filename);
+      return;
+    }
     const mimeType = exportType === 'json' 
       ? 'application/json;charset=utf-8;' 
       : 'text/csv;charset=utf-8;';
@@ -951,7 +1001,7 @@ export function PlantCatalogExportModal({
                 Exporter le Catalogue des Plantes
               </h3>
               <p className="text-xs text-stone-500">
-                Transférez vos données vers Excel, Google Sheets, Notion ou un autre outil
+                Transférez vos données vers Excel (.xlsx), CSV, Google Sheets ou JSON
               </p>
             </div>
           </div>
@@ -975,6 +1025,43 @@ export function PlantCatalogExportModal({
               
               <button
                 type="button"
+                onClick={() => setExportType('summary_xlsx')}
+                className={`p-3.5 text-left rounded-xl border transition-all flex flex-col gap-1.5 cursor-pointer ${
+                  exportType === 'summary_xlsx'
+                    ? 'border-emerald-500 bg-emerald-50/60 ring-2 ring-emerald-500/20 shadow-xs'
+                    : 'border-stone-200 hover:border-stone-300 bg-white hover:bg-stone-50/50'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <FileSpreadsheet className={`w-4 h-4 shrink-0 ${exportType === 'summary_xlsx' ? 'text-emerald-700' : 'text-emerald-600'}`} />
+                  <span className="text-sm font-semibold text-stone-900">Excel Synthétique (.xlsx)</span>
+                  <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded-full ml-auto shrink-0">Recommandé</span>
+                </div>
+                <p className="text-xs text-stone-500 leading-relaxed">
+                  Classeur Excel prêt à l'emploi (filtres auto, colonnes ajustées) : 1 ligne par plante avec ses variétés regroupées, calendrier et conseils.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setExportType('detailed_xlsx')}
+                className={`p-3.5 text-left rounded-xl border transition-all flex flex-col gap-1.5 cursor-pointer ${
+                  exportType === 'detailed_xlsx'
+                    ? 'border-emerald-500 bg-emerald-50/60 ring-2 ring-emerald-500/20 shadow-xs'
+                    : 'border-stone-200 hover:border-stone-300 bg-white hover:bg-stone-50/50'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <Layers className={`w-4 h-4 shrink-0 ${exportType === 'detailed_xlsx' ? 'text-emerald-700' : 'text-emerald-600'}`} />
+                  <span className="text-sm font-semibold text-stone-900">Excel Complet par Variété (.xlsx)</span>
+                </div>
+                <p className="text-xs text-stone-500 leading-relaxed">
+                  Classeur Excel détaillé : 1 ligne par variété avec quantité, dates, porte-greffes, emplacements, hauteurs, envergures et tous les attributs.
+                </p>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setExportType('summary_csv')}
                 className={`p-3.5 text-left rounded-xl border transition-all flex flex-col gap-1.5 cursor-pointer ${
                   exportType === 'summary_csv'
@@ -983,12 +1070,11 @@ export function PlantCatalogExportModal({
                 }`}
               >
                 <div className="flex items-center gap-2">
-                  <FileSpreadsheet className={`w-4 h-4 ${exportType === 'summary_csv' ? 'text-emerald-600' : 'text-stone-500'}`} />
+                  <FileSpreadsheet className={`w-4 h-4 shrink-0 ${exportType === 'summary_csv' ? 'text-emerald-600' : 'text-stone-500'}`} />
                   <span className="text-sm font-semibold text-stone-900">Tableur CSV Synthétique</span>
-                  <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded-full ml-auto">Recommandé</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-relaxed">
-                  1 ligne par plante avec ses variétés regroupées, calendrier, besoins, compagnonnage et conseils.
+                  1 ligne par plante au format texte universel (CSV) pour Google Sheets, Notion ou import externe.
                 </p>
               </button>
 
@@ -1002,11 +1088,11 @@ export function PlantCatalogExportModal({
                 }`}
               >
                 <div className="flex items-center gap-2">
-                  <Layers className={`w-4 h-4 ${exportType === 'detailed_csv' ? 'text-emerald-600' : 'text-stone-500'}`} />
+                  <Layers className={`w-4 h-4 shrink-0 ${exportType === 'detailed_csv' ? 'text-emerald-600' : 'text-stone-500'}`} />
                   <span className="text-sm font-semibold text-stone-900">Tableur CSV Complet par Variété</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-relaxed">
-                  1 ligne par variété avec tout le détail : quantité, dates, porte-greffes, emplacements, hauteurs, envergures, récolte/conservation et tous les attributs.
+                  1 ligne par variété au format CSV avec tout le détail et les attributs dynamiques.
                 </p>
               </button>
 
@@ -1020,9 +1106,9 @@ export function PlantCatalogExportModal({
                 }`}
               >
                 <div className="flex items-center gap-2">
-                  <FileJson className={`w-4 h-4 ${exportType === 'json' ? 'text-emerald-600' : 'text-stone-500'}`} />
+                  <FileJson className={`w-4 h-4 shrink-0 ${exportType === 'json' ? 'text-emerald-600' : 'text-stone-500'}`} />
                   <span className="text-sm font-semibold text-stone-900">Sauvegarde Complète JSON</span>
-                  <span className="text-[10px] font-bold bg-sky-100 text-sky-800 px-1.5 py-0.2 rounded-full ml-auto">Archive</span>
+                  <span className="text-[10px] font-bold bg-sky-100 text-sky-800 px-1.5 py-0.5 rounded-full ml-auto shrink-0">Archive</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-relaxed">
                   Sauvegarde intégrale du catalogue (plantes, variétés, exemplaires, attributs nommés, périodes, hauteurs, envergures et fiches santé).
@@ -1039,7 +1125,7 @@ export function PlantCatalogExportModal({
                 }`}
               >
                 <div className="flex items-center gap-2">
-                  <Stethoscope className={`w-4 h-4 ${exportType === 'health_csv' ? 'text-rose-600' : 'text-stone-500'}`} />
+                  <Stethoscope className={`w-4 h-4 shrink-0 ${exportType === 'health_csv' ? 'text-rose-600' : 'text-stone-500'}`} />
                   <span className="text-sm font-semibold text-stone-900">Santé & Ravageurs (CSV)</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-relaxed">
@@ -1119,7 +1205,7 @@ export function PlantCatalogExportModal({
           )}
 
           {/* CSV Delimiter (only for CSV exports) */}
-          {exportType !== 'json' && (
+          {isCsvExport && (
             <div className="space-y-2">
               <label className="block text-xs font-bold text-stone-500 uppercase tracking-wider">
                 3. Séparateur CSV
@@ -1168,14 +1254,50 @@ export function PlantCatalogExportModal({
             </button>
           </div>
 
-          {/* Code preview */}
+          {/* Preview */}
           {showPreview && (
             <div className="space-y-1.5 animate-in fade-in duration-200">
-              <label className="text-[11px] font-bold text-stone-500 uppercase tracking-wider">Aperçu brut (extrait)</label>
-              <pre className="p-3 bg-stone-900 text-stone-100 rounded-xl text-[11px] font-mono overflow-x-auto max-h-48 custom-scrollbar whitespace-pre">
-                {generatedContent.split('\n').slice(0, 15).join('\n')}
-                {generatedContent.split('\n').length > 15 ? '\n... (suite dans le fichier téléchargé)' : ''}
-              </pre>
+              <label className="text-[11px] font-bold text-stone-500 uppercase tracking-wider">
+                {isExcelExport
+                  ? `Aperçu Excel (${Math.max(excelRows.length - 1, 0)} lignes — extrait)`
+                  : 'Aperçu brut (extrait)'}
+              </label>
+              {isExcelExport && excelRows.length > 0 ? (
+                <div className="border border-stone-200 rounded-xl overflow-auto max-h-56 custom-scrollbar bg-white">
+                  <table className="w-full text-[11px] text-left border-collapse whitespace-nowrap">
+                    <thead className="bg-emerald-50 text-emerald-900 sticky top-0">
+                      <tr>
+                        {excelRows[0].map((header, idx) => (
+                          <th key={idx} className="px-2.5 py-1.5 font-semibold border-b border-r border-emerald-200/70 last:border-r-0">
+                            {header}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100 text-stone-700">
+                      {excelRows.slice(1, 13).map((row, rIdx) => (
+                        <tr key={rIdx} className="hover:bg-stone-50">
+                          {row.map((cell, cIdx) => (
+                            <td key={cIdx} className="px-2.5 py-1 border-r border-stone-100 last:border-r-0 max-w-[200px] truncate" title={String(cell ?? '')}>
+                              {String(cell ?? '')}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {excelRows.length > 13 && (
+                    <div className="px-3 py-1.5 text-[10px] text-stone-500 bg-stone-50 border-t border-stone-100">
+                      ... et {excelRows.length - 13} autre(s) ligne(s) dans le classeur .xlsx téléchargé
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <pre className="p-3 bg-stone-900 text-stone-100 rounded-xl text-[11px] font-mono overflow-x-auto max-h-48 custom-scrollbar whitespace-pre">
+                  {generatedContent.split('\n').slice(0, 15).join('\n')}
+                  {generatedContent.split('\n').length > 15 ? '\n... (suite dans le fichier téléchargé)' : ''}
+                </pre>
+              )}
             </div>
           )}
 
@@ -1215,11 +1337,742 @@ export function PlantCatalogExportModal({
               className="flex-1 sm:flex-none px-5 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-semibold rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              <span>Télécharger le fichier</span>
+              <span>
+                {isExcelExport
+                  ? 'Télécharger (.xlsx)'
+                  : exportType === 'json'
+                    ? 'Télécharger (.json)'
+                    : 'Télécharger (.csv)'}
+              </span>
             </button>
           </div>
         </div>
 
+      </div>
+    </div>
+  );
+}
+
+export type ExactDuplicateKind = 'encyclopedia_plant' | 'config_vegetable' | 'config_variety';
+
+export interface ExactDuplicateEntryDetail {
+  label: string;
+  value: string;
+  highlight?: boolean;
+}
+
+export interface ExactDuplicateEntry {
+  id: string;
+  name: string;
+  subtitle?: string;
+  categories?: string[];
+  color?: string;
+  score: number;
+  linkedVarietiesCount?: number;
+  linkedItemsCount?: number;
+  tipsPreview?: string;
+  details: ExactDuplicateEntryDetail[];
+}
+
+export interface ExactDuplicateGroup {
+  key: string;
+  kind: ExactDuplicateKind;
+  title: string;
+  plantName?: string;
+  recommendedKeepId: string;
+  entries: ExactDuplicateEntry[];
+}
+
+export interface ExactDuplicateReviewModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  config: any[] | undefined;
+  encyclopedia: any[] | undefined;
+  trees: any[] | undefined;
+  seedlings: any[] | undefined;
+  initialPlantFilter?: string;
+  onSuccessToast?: (msg: string) => void;
+}
+
+function formatShortId(id: string): string {
+  if (!id) return '';
+  if (id.length <= 12) return id;
+  return `${id.slice(0, 6)}…${id.slice(-4)}`;
+}
+
+function formatCategoriesList(raw: any): string[] {
+  if (Array.isArray(raw?.categories) && raw.categories.length > 0) {
+    return raw.categories.filter(Boolean).map(String);
+  }
+  if (raw?.category) return [String(raw.category)];
+  return [];
+}
+
+function getKindMeta(kind: ExactDuplicateKind) {
+  if (kind === 'encyclopedia_plant') {
+    return {
+      label: 'Plante (Encyclopédie)',
+      badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    };
+  }
+  if (kind === 'config_vegetable') {
+    return {
+      label: 'Plante (Catalogue)',
+      badgeClass: 'bg-sky-100 text-sky-800 border-sky-200',
+    };
+  }
+  return {
+    label: 'Variété',
+    badgeClass: 'bg-amber-100 text-amber-900 border-amber-200',
+  };
+}
+
+export function ExactDuplicateReviewModal({
+  isOpen,
+  onClose,
+  config,
+  encyclopedia,
+  trees,
+  seedlings,
+  initialPlantFilter,
+  onSuccessToast,
+}: ExactDuplicateReviewModalProps) {
+  const [selectedGroupKeys, setSelectedGroupKeys] = useState<Set<string>>(new Set());
+  const [keepIdByGroup, setKeepIdByGroup] = useState<Record<string, string>>({});
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  const groups: ExactDuplicateGroup[] = useMemo(() => {
+    if (!isOpen) return [];
+    const result: ExactDuplicateGroup[] = [];
+    const normalizedPlantFilter = initialPlantFilter?.trim().toLowerCase() || '';
+
+    const configList = config || [];
+    const encycList = encyclopedia || [];
+    const treeList = trees || [];
+    const seedlingList = seedlings || [];
+
+    const varietiesByParentId = new Map<string, any[]>();
+    configList.filter((c: any) => c.type === 'variety').forEach((v: any) => {
+      if (!v.parentId) return;
+      if (!varietiesByParentId.has(v.parentId)) varietiesByParentId.set(v.parentId, []);
+      varietiesByParentId.get(v.parentId)!.push(v);
+    });
+
+    const parentIdToPlantName = new Map<string, string>();
+    encycList.forEach((e: any) => {
+      if (e.id && e.name) parentIdToPlantName.set(e.id, String(e.name).trim());
+    });
+    configList.filter((c: any) => c.type === 'vegetable').forEach((c: any) => {
+      if (c.id && c.value) parentIdToPlantName.set(c.id, String(c.value).trim());
+    });
+
+    // 1. Duplicate plant entries in encyclopedia (skip when filtering for a single plant's varieties)
+    if (!normalizedPlantFilter) {
+      const encycGroups = new Map<string, any[]>();
+      encycList.forEach((e: any) => {
+        const k = (e.name || '').trim().toLowerCase();
+        if (!k) return;
+        if (!encycGroups.has(k)) encycGroups.set(k, []);
+        encycGroups.get(k)!.push(e);
+      });
+
+      encycGroups.forEach((entries, k) => {
+        if (entries.length < 2) return;
+        const mapped: ExactDuplicateEntry[] = entries.map((e: any) => {
+          const linkedVars = varietiesByParentId.get(e.id)?.length || 0;
+          const tipsStr = e.tips ? String(e.tips).trim() : '';
+          const goodCount = Array.isArray(e.goodCompanions) ? e.goodCompanions.filter(Boolean).length : 0;
+          const badCount = Array.isArray(e.badCompanions) ? e.badCompanions.filter(Boolean).length : 0;
+          const score =
+            linkedVars * 20 +
+            tipsStr.length +
+            (e.plantingPeriod ? 15 : 0) +
+            (e.harvestPeriod ? 15 : 0) +
+            (e.sowingPeriod ? 12 : 0) +
+            (e.exposure ? 6 : 0) +
+            (e.waterNeeds ? 6 : 0) +
+            (e.spacing ? 8 : 0) +
+            (e.heightCm ? 8 : 0) +
+            (e.pricePerKg ? 6 : 0) +
+            (goodCount + badCount) * 3;
+
+          const details: ExactDuplicateEntryDetail[] = [];
+          if (linkedVars > 0) details.push({ label: 'Variétés rattachées', value: String(linkedVars), highlight: true });
+          if (e.sowingPeriod) details.push({ label: 'Semis', value: String(e.sowingPeriod) });
+          if (e.plantingPeriod) details.push({ label: 'Plantation', value: String(e.plantingPeriod) });
+          if (e.harvestPeriod) details.push({ label: 'Récolte', value: String(e.harvestPeriod) });
+          if (e.exposure) details.push({ label: 'Exposition', value: String(e.exposure) });
+          if (e.waterNeeds) details.push({ label: 'Eau', value: String(e.waterNeeds) });
+          if (e.spacing) details.push({ label: 'Espacement', value: `${e.spacing} cm` });
+          if (e.heightCm) details.push({ label: 'Hauteur', value: `${e.heightCm} cm` });
+          if (e.pricePerKg) details.push({ label: 'Prix', value: `${e.pricePerKg} €/kg` });
+          if (goodCount > 0 || badCount > 0) {
+            details.push({ label: 'Compagnons', value: `${goodCount} bon(s) / ${badCount} mauvais` });
+          }
+
+          return {
+            id: e.id,
+            name: e.name || '(Sans nom)',
+            categories: formatCategoriesList(e),
+            color: e.color,
+            score,
+            linkedVarietiesCount: linkedVars,
+            tipsPreview: tipsStr ? (tipsStr.length > 140 ? `${tipsStr.slice(0, 140)}…` : tipsStr) : undefined,
+            details,
+          };
+        });
+
+        mapped.sort((a, b) => b.score - a.score);
+        result.push({
+          key: `encyc:${k}`,
+          kind: 'encyclopedia_plant',
+          title: mapped[0].name,
+          recommendedKeepId: mapped[0].id,
+          entries: mapped,
+        });
+      });
+
+      // 2. Duplicate vegetable entries in config
+      const cfgVegGroups = new Map<string, any[]>();
+      configList.filter((c: any) => c.type === 'vegetable').forEach((c: any) => {
+        const k = (c.value || '').trim().toLowerCase();
+        if (!k) return;
+        if (!cfgVegGroups.has(k)) cfgVegGroups.set(k, []);
+        cfgVegGroups.get(k)!.push(c);
+      });
+
+      cfgVegGroups.forEach((entries, k) => {
+        if (entries.length < 2) return;
+        const mapped: ExactDuplicateEntry[] = entries.map((c: any) => {
+          const linkedVars = varietiesByParentId.get(c.id)?.length || 0;
+          const score =
+            linkedVars * 25 +
+            (c.category || (c.categories?.length || 0) > 0 ? 10 : 0) +
+            (c.color ? 5 : 0) +
+            (c.icon ? 5 : 0) +
+            (c.plantingPeriod ? 10 : 0) +
+            (c.harvestPeriod ? 10 : 0) +
+            (c.sowingPeriod ? 8 : 0) +
+            (c.spacing ? 6 : 0) +
+            (c.heightCm ? 6 : 0) +
+            (c.tips ? String(c.tips).length : 0);
+
+          const details: ExactDuplicateEntryDetail[] = [];
+          details.push({ label: 'Variétés rattachées', value: String(linkedVars), highlight: linkedVars > 0 });
+          if (c.sowingPeriod) details.push({ label: 'Semis', value: String(c.sowingPeriod) });
+          if (c.plantingPeriod) details.push({ label: 'Plantation', value: String(c.plantingPeriod) });
+          if (c.harvestPeriod) details.push({ label: 'Récolte', value: String(c.harvestPeriod) });
+          if (c.spacing) details.push({ label: 'Espacement', value: `${c.spacing} cm` });
+          if (c.heightCm) details.push({ label: 'Hauteur', value: `${c.heightCm} cm` });
+          if (c.icon) details.push({ label: 'Icône', value: String(c.icon) });
+
+          return {
+            id: c.id,
+            name: c.value || '(Sans nom)',
+            categories: formatCategoriesList(c),
+            color: c.color,
+            score,
+            linkedVarietiesCount: linkedVars,
+            tipsPreview: c.tips ? String(c.tips).slice(0, 120) : undefined,
+            details,
+          };
+        });
+
+        mapped.sort((a, b) => b.score - a.score);
+        result.push({
+          key: `cfgveg:${k}`,
+          kind: 'config_vegetable',
+          title: mapped[0].name,
+          recommendedKeepId: mapped[0].id,
+          entries: mapped,
+        });
+      });
+    }
+
+    // 3. Duplicate variety entries in config
+    const varGroups = new Map<string, any[]>();
+    configList.filter((c: any) => c.type === 'variety').forEach((v: any) => {
+      const varName = (v.value || '').trim().toLowerCase();
+      if (!varName) return;
+      const plantDisplay = parentIdToPlantName.get(v.parentId) || '';
+      const plantKey = plantDisplay ? plantDisplay.toLowerCase() : (v.parentId || 'orphan');
+      if (normalizedPlantFilter && plantKey !== normalizedPlantFilter) return;
+
+      const key = `${plantKey}___${varName}`;
+      if (!varGroups.has(key)) varGroups.set(key, []);
+      varGroups.get(key)!.push(v);
+    });
+
+    varGroups.forEach((entries, key) => {
+      if (entries.length < 2) return;
+      const plantLabel = parentIdToPlantName.get(entries[0].parentId) || 'Plante inconnue';
+      const mapped: ExactDuplicateEntry[] = entries.map((v: any) => {
+        const attrs = v.attributes && typeof v.attributes === 'object' ? v.attributes : {};
+        const nonEmptyAttrKeys = Object.keys(attrs).filter(
+          (ak) => attrs[ak] !== undefined && attrs[ak] !== null && String(attrs[ak]).trim() !== ''
+        );
+        const linkedTrees = treeList.filter(
+          (t: any) =>
+            t.varietyConfigId === v.id ||
+            (t.variety && String(t.variety).trim().toLowerCase() === String(v.value || '').trim().toLowerCase() &&
+              (t.species && String(t.species).trim().toLowerCase() === plantLabel.toLowerCase()))
+        ).length;
+        const linkedSeedlings = seedlingList.filter(
+          (s: any) =>
+            s.varietyConfigId === v.id ||
+            (s.variety && String(s.variety).trim().toLowerCase() === String(v.value || '').trim().toLowerCase() &&
+              (s.vegetable && String(s.vegetable).trim().toLowerCase() === plantLabel.toLowerCase()))
+        ).length;
+
+        const score =
+          nonEmptyAttrKeys.length * 10 +
+          (attrs.comment ? 8 : 0) +
+          (attrs.quantity ? Number(attrs.quantity) : 0) +
+          linkedTrees * 5 +
+          linkedSeedlings * 5;
+
+        const details: ExactDuplicateEntryDetail[] = [];
+        if (attrs.quantity !== undefined && attrs.quantity !== '') {
+          details.push({ label: 'Quantité', value: String(attrs.quantity), highlight: true });
+        }
+        if (attrs.isTemporary || attrs.status === 'temporary') {
+          details.push({ label: 'Statut', value: 'En projet (temporaire)' });
+        }
+        if (attrs.datePlanted) details.push({ label: 'Date plantation', value: String(attrs.datePlanted) });
+        if (attrs.location) details.push({ label: 'Emplacement', value: String(attrs.location) });
+        if (attrs.rootstock) details.push({ label: 'Porte-greffe', value: String(attrs.rootstock) });
+        if (attrs.heightCm) details.push({ label: 'Hauteur', value: `${attrs.heightCm} cm` });
+        if (attrs.spacingCm || attrs.spacing) details.push({ label: 'Envergure', value: `${attrs.spacingCm || attrs.spacing} cm` });
+        if (attrs.harvestMonths && Array.isArray(attrs.harvestMonths) && attrs.harvestMonths.length > 0) {
+          details.push({ label: 'Récolte', value: `${attrs.harvestMonths.length} mois renseigné(s)` });
+        }
+        details.push({ label: 'Attributs remplis', value: String(nonEmptyAttrKeys.length), highlight: nonEmptyAttrKeys.length > 0 });
+        if (linkedTrees > 0 || linkedSeedlings > 0) {
+          details.push({ label: 'Liens verger / semis', value: `${linkedTrees} arbre(s), ${linkedSeedlings} semis` });
+        }
+
+        const commentStr = attrs.comment ? String(attrs.comment).trim() : '';
+
+        return {
+          id: v.id,
+          name: v.value || '(Sans nom)',
+          subtitle: plantLabel,
+          score,
+          linkedItemsCount: linkedTrees + linkedSeedlings,
+          tipsPreview: commentStr ? (commentStr.length > 140 ? `${commentStr.slice(0, 140)}…` : commentStr) : undefined,
+          details,
+        };
+      });
+
+      mapped.sort((a, b) => b.score - a.score);
+      result.push({
+        key: `var:${key}`,
+        kind: 'config_variety',
+        title: `${plantLabel} — ${mapped[0].name}`,
+        plantName: plantLabel,
+        recommendedKeepId: mapped[0].id,
+        entries: mapped,
+      });
+    });
+
+    return result;
+  }, [isOpen, config, encyclopedia, trees, seedlings, initialPlantFilter]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setSelectedGroupKeys(new Set(groups.map((g) => g.key)));
+    const defaults: Record<string, string> = {};
+    groups.forEach((g) => {
+      defaults[g.key] = g.recommendedKeepId;
+    });
+    setKeepIdByGroup(defaults);
+  }, [isOpen, groups]);
+
+  if (!isOpen) return null;
+
+  const toggleGroupSelection = (groupKey: string) => {
+    setSelectedGroupKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  };
+
+  const selectAllGroups = () => setSelectedGroupKeys(new Set(groups.map((g) => g.key)));
+  const deselectAllGroups = () => setSelectedGroupKeys(new Set());
+
+  const selectedGroups = groups.filter((g) => selectedGroupKeys.has(g.key));
+  const selectedEncycDeleteCount = selectedGroups
+    .filter((g) => g.kind === 'encyclopedia_plant')
+    .reduce((acc, g) => acc + Math.max(g.entries.length - 1, 0), 0);
+  const selectedConfigVegDeleteCount = selectedGroups
+    .filter((g) => g.kind === 'config_vegetable')
+    .reduce((acc, g) => acc + Math.max(g.entries.length - 1, 0), 0);
+  const selectedVarietyDeleteCount = selectedGroups
+    .filter((g) => g.kind === 'config_variety')
+    .reduce((acc, g) => acc + Math.max(g.entries.length - 1, 0), 0);
+  const totalSelectedToDelete =
+    selectedEncycDeleteCount + selectedConfigVegDeleteCount + selectedVarietyDeleteCount;
+
+  const handleConfirm = async () => {
+    if (totalSelectedToDelete === 0 || isProcessing) return;
+    setIsProcessing(true);
+    try {
+      const encycIdsToDelete: string[] = [];
+      const configIdsToDelete: string[] = [];
+      let reassignedVarietiesCount = 0;
+
+      const allVarieties = (config || []).filter((c: any) => c.type === 'variety');
+
+      for (const group of selectedGroups) {
+        const keepId =
+          keepIdByGroup[group.key] && group.entries.some((e) => e.id === keepIdByGroup[group.key])
+            ? keepIdByGroup[group.key]
+            : group.recommendedKeepId;
+        const toDelete = group.entries.filter((e) => e.id !== keepId);
+
+        if (group.kind === 'encyclopedia_plant' || group.kind === 'config_vegetable') {
+          for (const delEntry of toDelete) {
+            const linkedChildren = allVarieties.filter((v: any) => v.parentId === delEntry.id);
+            for (const childVar of linkedChildren) {
+              await fb.update('config', childVar.id, { parentId: keepId });
+              reassignedVarietiesCount++;
+            }
+          }
+        }
+
+        if (group.kind === 'encyclopedia_plant') {
+          encycIdsToDelete.push(...toDelete.map((e) => e.id));
+        } else {
+          configIdsToDelete.push(...toDelete.map((e) => e.id));
+        }
+      }
+
+      if (encycIdsToDelete.length > 0) {
+        await fb.batchDelete('encyclopedia', encycIdsToDelete);
+      }
+      if (configIdsToDelete.length > 0) {
+        await fb.batchDelete('config', configIdsToDelete);
+      }
+
+      const plantDeleted = selectedEncycDeleteCount + selectedConfigVegDeleteCount;
+      const summaryParts: string[] = [];
+      if (plantDeleted > 0) summaryParts.push(`${plantDeleted} plante(s)`);
+      if (selectedVarietyDeleteCount > 0) summaryParts.push(`${selectedVarietyDeleteCount} variété(s)`);
+      const reassignNote =
+        reassignedVarietiesCount > 0
+          ? ` ${reassignedVarietiesCount} variété(s) rattachée(s) transférée(s) vers l'exemplaire conservé.`
+          : '';
+
+      if (onSuccessToast) {
+        onSuccessToast(
+          `Nettoyage terminé : ${totalSelectedToDelete} doublon(s) supprimé(s) (${summaryParts.join(', ')}).${reassignNote}`
+        );
+      }
+      onClose();
+    } catch (err) {
+      console.error('Error cleaning selected duplicates:', err);
+      alert('Une erreur est survenue lors du nettoyage des doublons.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs animate-in fade-in duration-200">
+      <div className="bg-white rounded-2xl shadow-2xl border border-stone-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
+        {/* Header */}
+        <div className="p-5 border-b border-stone-100 flex items-center justify-between bg-amber-50/70">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 bg-amber-100 text-amber-700 rounded-xl shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="font-serif text-lg font-medium text-stone-900 truncate">
+                Vérifier et nettoyer les doublons
+              </h3>
+              <p className="text-xs text-stone-600 mt-0.5">
+                {initialPlantFilter
+                  ? `Doublons de variétés pour « ${initialPlantFilter} » — choisissez l'exemplaire à conserver.`
+                  : 'Comparez chaque doublon, choisissez l’exemplaire à conserver et cochez uniquement ce que vous souhaitez supprimer.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isProcessing}
+            className="p-1.5 text-stone-400 hover:text-stone-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Controls Bar */}
+        {groups.length > 0 && (
+          <div className="px-5 py-3 border-b border-stone-100 bg-stone-50/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-stone-700 font-medium">
+              <span>
+                <strong>{groups.length}</strong> groupe(s) de doublons détecté(s)
+              </span>
+              <span className="text-stone-300">•</span>
+              <span className="text-stone-600">
+                <strong>{selectedGroups.length}</strong> coché(s)
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={selectAllGroups}
+                className="px-2.5 py-1 bg-white hover:bg-stone-100 text-stone-700 border border-stone-200 rounded-lg font-medium transition-colors cursor-pointer"
+              >
+                Tout cocher
+              </button>
+              <button
+                type="button"
+                onClick={deselectAllGroups}
+                className="px-2.5 py-1 bg-white hover:bg-stone-100 text-stone-700 border border-stone-200 rounded-lg font-medium transition-colors cursor-pointer"
+              >
+                Tout décocher
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Body */}
+        <div className="p-5 overflow-y-auto space-y-5 flex-1 custom-scrollbar">
+          {groups.length === 0 ? (
+            <div className="py-12 text-center space-y-2">
+              <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
+              <p className="text-sm font-semibold text-stone-800">Aucun doublon exact détecté</p>
+              <p className="text-xs text-stone-500">Votre catalogue est propre.</p>
+            </div>
+          ) : (
+            groups.map((group) => {
+              const isGroupChecked = selectedGroupKeys.has(group.key);
+              const keepId = keepIdByGroup[group.key] || group.recommendedKeepId;
+              const kindMeta = getKindMeta(group.kind);
+              const reassignedCount =
+                group.kind === 'encyclopedia_plant' || group.kind === 'config_vegetable'
+                  ? group.entries
+                      .filter((e) => e.id !== keepId)
+                      .reduce((acc, e) => acc + (e.linkedVarietiesCount || 0), 0)
+                  : 0;
+
+              return (
+                <div
+                  key={group.key}
+                  className={`rounded-2xl border transition-all overflow-hidden ${
+                    isGroupChecked
+                      ? 'border-amber-200 bg-white shadow-xs'
+                      : 'border-stone-200 bg-stone-50/70 opacity-75'
+                  }`}
+                >
+                  {/* Group Header */}
+                  <div className="px-4 py-3 bg-stone-50/90 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isGroupChecked}
+                        onChange={() => toggleGroupSelection(group.key)}
+                        className="w-4 h-4 rounded border-stone-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                      />
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-bold rounded-full border shrink-0 ${kindMeta.badgeClass}`}
+                      >
+                        {kindMeta.label}
+                      </span>
+                      <span className="text-sm font-semibold text-stone-900 truncate">
+                        {group.title}
+                      </span>
+                      <span className="text-[11px] text-stone-500 shrink-0">
+                        ({group.entries.length} exemplaires)
+                      </span>
+                    </label>
+                    <span className="text-[11px] font-medium text-stone-500">
+                      {isGroupChecked
+                        ? `${group.entries.length - 1} doublon(s) à supprimer`
+                        : 'Ignoré — aucune suppression'}
+                    </span>
+                  </div>
+
+                  {/* Entries Comparison Grid */}
+                  <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {group.entries.map((entry) => {
+                      const isKept = entry.id === keepId;
+                      const isRecommended = entry.id === group.recommendedKeepId;
+
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          onClick={() =>
+                            setKeepIdByGroup((prev) => ({
+                              ...prev,
+                              [group.key]: entry.id,
+                            }))
+                          }
+                          className={`p-3.5 text-left rounded-xl border-2 transition-all flex flex-col gap-2.5 cursor-pointer ${
+                            isKept
+                              ? 'border-emerald-500 bg-emerald-50/40 ring-2 ring-emerald-500/15'
+                              : isGroupChecked
+                                ? 'border-rose-200 bg-rose-50/25 hover:border-rose-300'
+                                : 'border-stone-200 bg-white hover:border-stone-300'
+                          }`}
+                        >
+                          {/* Entry Top Row */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                  isKept ? 'border-emerald-600 bg-emerald-600' : 'border-stone-300 bg-white'
+                                }`}
+                              >
+                                {isKept && <Check className="w-2.5 h-2.5 text-white stroke-[3]" />}
+                              </span>
+                              {entry.color && (
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/10"
+                                  style={{ backgroundColor: entry.color }}
+                                />
+                              )}
+                              <span className="text-sm font-semibold text-stone-900 truncate">
+                                {entry.name}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                              {isRecommended && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-100 text-emerald-800 rounded-md">
+                                  Recommandé
+                                </span>
+                              )}
+                              {isKept ? (
+                                <span className="px-2 py-0.5 text-[10px] font-bold bg-emerald-600 text-white rounded-full">
+                                  À conserver
+                                </span>
+                              ) : isGroupChecked ? (
+                                <span className="px-2 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-700 rounded-full">
+                                  Sera supprimé
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 text-[10px] font-medium bg-stone-200 text-stone-600 rounded-full">
+                                  Conservé
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Subtitle / ID / Categories */}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500">
+                            <span className="font-mono text-[10px] bg-stone-100 text-stone-600 px-1.5 py-0.5 rounded">
+                              ID : {formatShortId(entry.id)}
+                            </span>
+                            {entry.categories && entry.categories.length > 0 && (
+                              <span className="px-1.5 py-0.5 bg-white border border-stone-200 text-stone-700 rounded text-[10px] font-medium">
+                                {entry.categories.join(', ')}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Details */}
+                          {entry.details.length > 0 ? (
+                            <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] pt-1 border-t border-stone-200/60">
+                              {entry.details.map((d, idx) => (
+                                <div key={idx} className="truncate" title={`${d.label} : ${d.value}`}>
+                                  <span className="text-stone-400">{d.label} : </span>
+                                  <span className={d.highlight ? 'font-semibold text-stone-900' : 'text-stone-700'}>
+                                    {d.value}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] italic text-stone-400 pt-1 border-t border-stone-200/60">
+                              Fiche vide (aucun détail supplémentaire renseigné)
+                            </p>
+                          )}
+
+                          {/* Tips / Comment Preview */}
+                          {entry.tipsPreview && (
+                            <p className="text-[11px] text-stone-600 bg-white/80 border border-stone-200/70 rounded-lg px-2.5 py-1.5 leading-snug line-clamp-2">
+                              {entry.tipsPreview}
+                            </p>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Safe reassignment notice */}
+                  {isGroupChecked && reassignedCount > 0 && (
+                    <div className="px-4 py-2 bg-sky-50/80 border-t border-sky-100 text-[11px] text-sky-800 flex items-center gap-2">
+                      <Info className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                      <span>
+                        <strong>{reassignedCount}</strong> variété(s) rattachée(s) à l'exemplaire supprimé seront automatiquement transférées vers l'exemplaire conservé.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="p-4 bg-stone-50 border-t border-stone-100 flex flex-col sm:flex-row items-center justify-between gap-3">
+          <p className="text-xs text-stone-600">
+            {totalSelectedToDelete > 0 ? (
+              <>
+                Sélection : <strong className="text-rose-700">{totalSelectedToDelete} doublon(s)</strong> à supprimer
+                {(selectedEncycDeleteCount + selectedConfigVegDeleteCount) > 0 &&
+                  ` (${selectedEncycDeleteCount + selectedConfigVegDeleteCount} plante(s)`}
+                {(selectedEncycDeleteCount + selectedConfigVegDeleteCount) > 0 && selectedVarietyDeleteCount > 0 &&
+                  `, ${selectedVarietyDeleteCount} variété(s))`}
+                {(selectedEncycDeleteCount + selectedConfigVegDeleteCount) > 0 && selectedVarietyDeleteCount === 0 &&
+                  `)`}
+                {(selectedEncycDeleteCount + selectedConfigVegDeleteCount) === 0 && selectedVarietyDeleteCount > 0 &&
+                  ` (${selectedVarietyDeleteCount} variété(s))`}
+              </>
+            ) : (
+              'Aucun doublon sélectionné pour suppression.'
+            )}
+          </p>
+
+          <div className="flex gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={isProcessing}
+              className="flex-1 sm:flex-none px-4 py-2 bg-white hover:bg-stone-100 text-stone-700 border border-stone-200 text-xs font-medium rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Annuler
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirm}
+              disabled={totalSelectedToDelete === 0 || isProcessing}
+              className="flex-1 sm:flex-none px-5 py-2 bg-red-600 hover:bg-red-700 active:scale-95 text-white text-xs font-semibold rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {isProcessing ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Suppression...</span>
+                </>
+              ) : (
+                <>
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>
+                    {totalSelectedToDelete > 0
+                      ? `Supprimer ${totalSelectedToDelete} doublon(s)`
+                      : 'Rien à supprimer'}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

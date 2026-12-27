@@ -47,17 +47,24 @@ import {
   SurveyConstraint,
   TerrainGeometry,
   TreeFullSurvey,
+  LinearJointNeighborUpdate,
   computeAlignmentAndSnap,
+  computeConnectedNeighborUpdatesForJointMove,
+  computeConnectedNeighborUpdatesForSegmentMove,
   computeDeportedCoteLabels,
+  computeLinearSegmentGeometry,
   computeProximityAnalysis,
   computeTreeFullSurvey,
   findNearestSnapPoint,
   formatMetersLabel,
+  getLinearStructureConnectedEnds,
+  getLinearStructureEndpoints,
   getNearestPointOnStructureEdge,
   getOrchardSnapPoints,
   getRotatedHalfExtents,
   getTerrainBoundsAt,
   getTreeRadiusCm,
+  isLinearStructure,
   isPointInLocalPolygon,
   normalizePolygonToStructureBox,
   resolveTreeSpacingCm,
@@ -547,6 +554,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [isAddingStructure, setIsAddingStructure] = useState(false);
   const [structurePlacementMode, setStructurePlacementMode] = useState<'point' | 'twoPoints' | 'circle' | 'polygon' | 'uShape' | 'lShape'>('point');
   const [structureLineStart, setStructureLineStart] = useState<{ x: number; y: number } | null>(null);
+  const [chainLinearDraw, setChainLinearDraw] = useState<boolean>(true);
+  const [chainedSegmentsCount, setChainedSegmentsCount] = useState<number>(0);
+  const [draggingLinearJoint, setDraggingLinearJoint] = useState<{
+    oldJoint: { x: number; y: number };
+    currentJoint: { x: number; y: number };
+    sourceStructureId: string;
+    attachedStructureIds: string[];
+  } | null>(null);
+  const [liveLinearNeighborUpdates, setLiveLinearNeighborUpdates] = useState<LinearJointNeighborUpdate[]>([]);
   const [polygonDraftPoints, setPolygonDraftPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [polygonOrthoSnap, setPolygonOrthoSnap] = useState<boolean>(true);
   const [uShapeArmCm, setUShapeArmCm] = useState<number>(350);
@@ -2631,8 +2647,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         rawCmX,
         rawCmY,
         snapPoints,
-        Math.max(16, 20 / Math.max(0.1, zoom)),
-        redrawingStructureId || undefined
+        Math.max(20, 26 / Math.max(0.1, zoom)),
+        redrawingStructureId || undefined,
+        { preferEndpoints: true }
       );
       const ptX = snapTarget
         ? snapTarget.x
@@ -2647,17 +2664,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
       if (!structureLineStart) {
         setStructureLineStart({ x: ptX, y: ptY });
+        setChainedSegmentsCount(0);
         return;
       }
 
       const dx = ptX - structureLineStart.x;
       const dy = ptY - structureLineStart.y;
-      const len = Math.round(Math.hypot(dx, dy));
-      if (len < 5) return;
+      if (Math.hypot(dx, dy) < 5) return;
 
-      const cx = Math.round((structureLineStart.x + ptX) / 2);
-      const cy = Math.round((structureLineStart.y + ptY) / 2);
-      const angleDeg = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI) * 10) / 10;
+      const geom = computeLinearSegmentGeometry(structureLineStart, { x: ptX, y: ptY });
 
       isSavingStructureRef.current = true;
       try {
@@ -2665,12 +2680,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           const targetId = redrawingStructureId;
           setRedrawingStructureId(null);
           setStructureLineStart(null);
+          setChainedSegmentsCount(0);
           setActiveSnapTarget(null);
           setMousePos(null);
           await fb.update('structures', targetId, {
-            positions: [{ x: cx, y: cy }],
-            width: len,
-            rotation: angleDeg,
+            positions: [{ x: geom.cx, y: geom.cy }],
+            width: geom.width,
+            rotation: geom.rotation,
           });
           return;
         }
@@ -2701,19 +2717,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   ? "Zone d'exclusion"
                   : 'Élément fixe'),
           type: newStructure.type,
-          positions: [{ x: cx, y: cy }],
-          width: len,
+          positions: [{ x: geom.cx, y: geom.cy }],
+          width: geom.width,
           height: Math.max(5, Number(newStructure.height) || 15),
           ...(customHeightCm ? { heightCm: customHeightCm } : {}),
           ...shadowOpts,
-          rotation: angleDeg,
+          rotation: geom.rotation,
           color: newStructure.color,
           icon: newStructure.icon,
         } as any;
-        setIsAddingStructure(false);
-        setStructureLineStart(null);
-        setActiveSnapTarget(null);
-        setMousePos(null);
+
+        if (chainLinearDraw) {
+          // Resume seamlessly from the exact endpoint of the previous segment
+          setStructureLineStart({ x: ptX, y: ptY });
+          setChainedSegmentsCount((prev) => prev + 1);
+          setActiveSnapTarget(null);
+        } else {
+          setIsAddingStructure(false);
+          setStructureLineStart(null);
+          setChainedSegmentsCount(0);
+          setActiveSnapTarget(null);
+          setMousePos(null);
+        }
         await fb.add('structures', payload);
       } finally {
         isSavingStructureRef.current = false;
@@ -3029,13 +3054,20 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           setRedrawingPolygonStructureId(null);
           setPolygonDraftPoints([]);
           setActiveSnapTarget(null);
+        } else if (draggingLinearJoint) {
+          setDraggingLinearJoint(null);
+          setLiveLinearNeighborUpdates([]);
+          setActiveSnapTarget(null);
+          setActiveAlignGuides([]);
         } else if (redrawingStructureId) {
           setRedrawingStructureId(null);
           setStructureLineStart(null);
+          setChainedSegmentsCount(0);
           setActiveSnapTarget(null);
         } else if (isAddingStructure) {
           setIsAddingStructure(false);
           setStructureLineStart(null);
+          setChainedSegmentsCount(0);
           setPolygonDraftPoints([]);
           setActiveSnapTarget(null);
         } else if (isMovingTree || isCopyingTree) {
@@ -3722,6 +3754,64 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
 
+    if (draggingLinearJoint) {
+      const rawCmX = mouseX / zoom;
+      const rawCmY = mouseY / zoom;
+      const attachedSet = new Set(draggingLinearJoint.attachedStructureIds);
+      const filteredSnapPoints = e.altKey
+        ? []
+        : snapPoints.filter((pt) => {
+            const baseId = pt.id.split('-end-')[0].split('-corner-')[0].split('-center')[0].split('-poly-')[0];
+            return !attachedSet.has(baseId) && !attachedSet.has(pt.id);
+          });
+      const snapTarget = findNearestSnapPoint(
+        rawCmX,
+        rawCmY,
+        filteredSnapPoints,
+        Math.max(20, 26 / Math.max(0.1, zoom)),
+        undefined,
+        { preferEndpoints: true }
+      );
+      let nextPt: { x: number; y: number };
+      if (snapTarget) {
+        nextPt = { x: snapTarget.x, y: snapTarget.y };
+        setActiveSnapTarget(snapTarget);
+        setActiveAlignGuides([]);
+      } else {
+        const aligned = computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          !e.altKey,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain.filter((s) => !attachedSet.has(s.id))
+        );
+        nextPt = { x: aligned.x, y: aligned.y };
+        setActiveSnapTarget(null);
+        setActiveAlignGuides(aligned.guides);
+      }
+
+      const updates = e.altKey
+        ? computeConnectedNeighborUpdatesForJointMove(
+            structuresInCurrentTerrain.filter((s) => s.id === draggingLinearJoint.sourceStructureId),
+            draggingLinearJoint.oldJoint,
+            nextPt,
+            24
+          )
+        : computeConnectedNeighborUpdatesForJointMove(
+            structuresInCurrentTerrain,
+            draggingLinearJoint.oldJoint,
+            nextPt,
+            22
+          );
+      setLiveLinearNeighborUpdates(updates);
+      setDraggingLinearJoint((prev) => (prev ? { ...prev, currentJoint: nextPt } : null));
+      setMousePos({ x: nextPt.x * zoom, y: nextPt.y * zoom });
+      return;
+    }
+
     if (draggingStructureId && dragStartMousePos) {
       const dist = Math.sqrt(Math.pow(mouseX - dragStartMousePos.x, 2) + Math.pow(mouseY - dragStartMousePos.y, 2));
       if (!isActuallyDragging && dist > 5) {
@@ -3731,14 +3821,49 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       if (isActuallyDragging || dist > 5) {
         const rawCmX = (mouseX - dragOffset.x) / zoom;
         const rawCmY = (mouseY - dragOffset.y) / zoom;
-        const cmX = snapToGrid ? Math.round(rawCmX / snapStep) * snapStep : Math.round(rawCmX);
-        const cmY = snapToGrid ? Math.round(rawCmY / snapStep) * snapStep : Math.round(rawCmY);
+        const draggedStruct = structuresInCurrentTerrain.find((s) => s.id === draggingStructureId);
+        const aligned = computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          !e.altKey,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain,
+          draggingStructureId
+        );
         setActiveSnapTarget(null);
-        setActiveAlignGuides([]);
+        setActiveAlignGuides(aligned.guides);
         setMousePos({
-          x: cmX * zoom,
-          y: cmY * zoom
+          x: aligned.x * zoom,
+          y: aligned.y * zoom
         });
+
+        if (draggedStruct && !e.altKey && isLinearStructure(draggedStruct)) {
+          const oldEp = getLinearStructureEndpoints(draggedStruct);
+          const origPos = draggedStruct.positions?.[0];
+          if (oldEp && origPos) {
+            const dx = aligned.x - Number(origPos.x);
+            const dy = aligned.y - Number(origPos.y);
+            const newStart = { x: oldEp.start.x + dx, y: oldEp.start.y + dy };
+            const newEnd = { x: oldEp.end.x + dx, y: oldEp.end.y + dy };
+            const updates = computeConnectedNeighborUpdatesForSegmentMove(
+              structuresInCurrentTerrain,
+              draggedStruct.id,
+              oldEp.start,
+              oldEp.end,
+              newStart,
+              newEnd,
+              22
+            );
+            setLiveLinearNeighborUpdates(updates);
+          } else {
+            setLiveLinearNeighborUpdates([]);
+          }
+        } else {
+          setLiveLinearNeighborUpdates([]);
+        }
       }
       return;
     }
@@ -3840,8 +3965,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           rawCmX,
           rawCmY,
           snapPoints,
-          Math.max(16, 20 / Math.max(0.1, zoom)),
-          redrawingStructureId || undefined
+          Math.max(20, 26 / Math.max(0.1, zoom)),
+          redrawingStructureId || undefined,
+          { preferEndpoints: true }
         );
         setActiveSnapTarget(snapTarget);
         setActiveAlignGuides([]);
@@ -3923,22 +4049,83 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       return;
     }
 
+    if (draggingLinearJoint) {
+      const updatesToPersist = [...liveLinearNeighborUpdates];
+      setDraggingLinearJoint(null);
+      setLiveLinearNeighborUpdates([]);
+      setActiveSnapTarget(null);
+      setActiveAlignGuides([]);
+      setMousePos(null);
+      if (updatesToPersist.length > 0) {
+        await Promise.all(
+          updatesToPersist.map((u) =>
+            fb.update('structures', u.id, {
+              positions: [{ x: u.cx, y: u.cy }],
+              width: u.width,
+              height: u.height,
+              rotation: u.rotation,
+            })
+          )
+        );
+      }
+      return;
+    }
+
     if (draggingStructureId && containerRef.current) {
       if (isActuallyDragging) {
         const rect = containerRef.current.getBoundingClientRect();
-        let cmX = Math.round((e.clientX - rect.left - dragOffset.x) / zoom);
-        let cmY = Math.round((e.clientY - rect.top - dragOffset.y) / zoom);
-        
-        if (snapToGrid) {
-          cmX = Math.round(cmX / snapStep) * snapStep;
-          cmY = Math.round(cmY / snapStep) * snapStep;
+        const rawCmX = (e.clientX - rect.left - dragOffset.x) / zoom;
+        const rawCmY = (e.clientY - rect.top - dragOffset.y) / zoom;
+        const aligned = computeAlignmentAndSnap(
+          rawCmX,
+          rawCmY,
+          snapStep,
+          snapToGrid,
+          !e.altKey,
+          zoom,
+          placedTrees,
+          structuresInCurrentTerrain,
+          draggingStructureId
+        );
+        const cmX = aligned.x;
+        const cmY = aligned.y;
+        const draggedStruct = structuresInCurrentTerrain.find((s) => s.id === draggingStructureId);
+        let neighborUpdates: LinearJointNeighborUpdate[] = [];
+
+        if (draggedStruct && !e.altKey && isLinearStructure(draggedStruct)) {
+          const oldEp = getLinearStructureEndpoints(draggedStruct);
+          const origPos = draggedStruct.positions?.[0];
+          if (oldEp && origPos) {
+            const dx = cmX - Number(origPos.x);
+            const dy = cmY - Number(origPos.y);
+            neighborUpdates = computeConnectedNeighborUpdatesForSegmentMove(
+              structuresInCurrentTerrain,
+              draggedStruct.id,
+              oldEp.start,
+              oldEp.end,
+              { x: oldEp.start.x + dx, y: oldEp.start.y + dy },
+              { x: oldEp.end.x + dx, y: oldEp.end.y + dy },
+              22
+            );
+          }
         }
 
-        await fb.update("structures", draggingStructureId, {
-          positions: [{ x: cmX, y: cmY }]
-        });
+        await Promise.all([
+          fb.update("structures", draggingStructureId, {
+            positions: [{ x: cmX, y: cmY }]
+          }),
+          ...neighborUpdates.map((u) =>
+            fb.update("structures", u.id, {
+              positions: [{ x: u.cx, y: u.cy }],
+              width: u.width,
+              height: u.height,
+              rotation: u.rotation,
+            })
+          ),
+        ]);
       }
       setDraggingStructureId(null);
+      setLiveLinearNeighborUpdates([]);
       setIsActuallyDragging(false);
       setDragStartMousePos(null);
       setMousePos(null);
@@ -3968,6 +4155,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     setActiveSnapTarget(null);
     setActiveAlignGuides([]);
     setDraggingStructureId(null);
+    setDraggingLinearJoint(null);
+    setLiveLinearNeighborUpdates([]);
     setDraggingTreeId(null);
     setDraggingSimTreeId(null);
     simTreeDragOffsetRef.current = null;
@@ -7041,8 +7230,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           : 'Cliquez sur le 1er point vert (ou « Terminer et créer ») pour fermer votre forme.'
                         : newStructure.type !== 'landmark' && structurePlacementMode === 'twoPoints'
                           ? structureLineStart
-                            ? 'Cliquez maintenant sur le point d’arrivée sur le plan.'
-                            : 'Cliquez sur le point de départ, puis sur le point d’arrivée pour tracer en diagonale (aimanté aux repères et à la grille).'
+                            ? chainedSegmentsCount > 0
+                              ? `Segment ${chainedSegmentsCount + 1} en cours depuis le point d’arrêt exact : cliquez le point suivant (Échap ou « Terminer » pour arrêter).`
+                              : 'Cliquez maintenant sur le point d’arrivée sur le plan (aimanté aux extrémités des clôtures et murs).'
+                            : 'Cliquez sur le point de départ, puis sur le point d’arrivée : vous pouvez enchaîner les segments exactement bout à bout.'
                           : isCustomShapePreset
                             ? 'Ajustez les dimensions, l’épaisseur des ailes et l’angle ci-dessus, puis cliquez sur le plan pour poser la forme en un seul tenant.'
                             : isShadeTreeType
@@ -7051,15 +7242,46 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 ? 'Cliquez sur le plan pour réserver cet emplacement circulaire (ex. envergure d’un futur arbre).'
                                 : 'Cliquez sur le plan pour placer l’élément.'}
                     </p>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {structurePlacementMode === 'twoPoints' && !redrawingStructureId && (
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-stone-200 text-stone-700 text-xs font-medium cursor-pointer hover:bg-stone-50 select-none">
+                          <input
+                            type="checkbox"
+                            checked={chainLinearDraw}
+                            onChange={(e) => setChainLinearDraw(e.target.checked)}
+                            className="w-3.5 h-3.5 rounded border-stone-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                          />
+                          <span>Continuer en chaîne</span>
+                        </label>
+                      )}
                       {structurePlacementMode === 'twoPoints' && structureLineStart && (
-                        <button
-                          type="button"
-                          onClick={() => setStructureLineStart(null)}
-                          className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 text-xs font-medium hover:bg-emerald-100 cursor-pointer"
-                        >
-                          Annuler le 1er point
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setStructureLineStart(null);
+                              setChainedSegmentsCount(0);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 text-xs font-medium hover:bg-emerald-100 cursor-pointer"
+                          >
+                            Annuler le 1er point
+                          </button>
+                          {chainedSegmentsCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsAddingStructure(false);
+                                setStructureLineStart(null);
+                                setChainedSegmentsCount(0);
+                                setActiveSnapTarget(null);
+                                setMousePos(null);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                            >
+                              Terminer ({chainedSegmentsCount})
+                            </button>
+                          )}
+                        </>
                       )}
                       {(structurePlacementMode === 'point' || isCircularExclusionMode) && (
                         <button
@@ -10061,23 +10283,37 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 {/* Render structures */}
                 {structuresInCurrentTerrain.map(structure => {
                   return structure.positions.map((p, idx) => {
-                    const widthCm = structure.width || 200;
-                    const heightCm = structure.height || 200;
+                    const liveNeighborOverride = liveLinearNeighborUpdates.find((u) => u.id === structure.id);
+                    const widthCm = liveNeighborOverride ? liveNeighborOverride.width : (structure.width || 200);
+                    const heightCm = liveNeighborOverride ? liveNeighborOverride.height : (structure.height || 200);
                     const width = widthCm * zoom;
                     const height = heightCm * zoom;
                     const isLandmark = structure.type === 'landmark';
                     const hasPolygonShape =
                       !isLandmark && Array.isArray(structure.shapePoints) && structure.shapePoints.length >= 3;
-                    const rotation = isLandmark ? 0 : (Number(structure.rotation) || 0);
+                    const rotation = isLandmark
+                      ? 0
+                      : liveNeighborOverride
+                        ? liveNeighborOverride.rotation
+                        : (Number(structure.rotation) || 0);
                     const isThin = !isLandmark && !hasPolygonShape && height < 22;
                     const hitWidth = isLandmark || hasPolygonShape ? width : Math.max(18, width);
                     const hitHeight = isLandmark || hasPolygonShape ? height : Math.max(18, height);
                     const visualHeight = isLandmark ? height : Math.max(5, height);
                     const isDragging = draggingStructureId === structure.id;
+                    const isLiveJointMoved = Boolean(liveNeighborOverride);
                     const Icon = (isLandmark && structure.icon && ICON_MAP[structure.icon as keyof typeof ICON_MAP]) ? ICON_MAP[structure.icon as keyof typeof ICON_MAP] : null;
 
-                    const centerX = isDragging && mousePos ? mousePos.x : p.x * zoom;
-                    const centerY = isDragging && mousePos ? mousePos.y : p.y * zoom;
+                    const centerX = liveNeighborOverride
+                      ? liveNeighborOverride.cx * zoom
+                      : isDragging && mousePos
+                        ? mousePos.x
+                        : p.x * zoom;
+                    const centerY = liveNeighborOverride
+                      ? liveNeighborOverride.cy * zoom
+                      : isDragging && mousePos
+                        ? mousePos.y
+                        : p.y * zoom;
                     const left = centerX - hitWidth / 2;
                     const top = centerY - hitHeight / 2;
 
@@ -10330,15 +10566,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           );
                         })() : (() => {
                           const visualMeta = getStructureVisualMeta(structure, isThin);
+                          const isLin = isThin && isLinearStructure(structure);
+                          const connectedEnds = isLin
+                            ? getLinearStructureConnectedEnds(structuresInCurrentTerrain, structure, 14)
+                            : { startConnected: false, endConnected: false };
+                          const leftPadPx = connectedEnds.startConnected ? Math.max(2, visualHeight * 0.5) : 0;
+                          const rightPadPx = connectedEnds.endConnected ? Math.max(2, visualHeight * 0.5) : 0;
+                          const visualWidthPx = width + leftPadPx + rightPadPx;
+                          const shiftXPx = (rightPadPx - leftPadPx) / 2;
                           return (
                             <div
-                              className={`relative flex items-center justify-center overflow-hidden transition-shadow group-hover:ring-2 group-hover:ring-emerald-400 ${isDragging ? 'ring-2 ring-emerald-500' : ''}`}
+                              className={`relative flex items-center justify-center overflow-hidden transition-shadow group-hover:ring-2 group-hover:ring-emerald-400 ${isDragging || isLiveJointMoved ? 'ring-2 ring-emerald-500' : ''}`}
                               style={{
-                                width,
+                                width: visualWidthPx,
                                 height: visualHeight,
+                                transform: shiftXPx ? `translateX(${shiftXPx}px)` : undefined,
                                 ...visualMeta.style,
                                 border: `${isThin ? 1.5 : 2}px ${visualMeta.borderStyle} ${visualMeta.borderColor}`,
-                                borderRadius: visualMeta.borderRadius,
+                                borderRadius:
+                                  connectedEnds.startConnected || connectedEnds.endConnected
+                                    ? '1px'
+                                    : visualMeta.borderRadius,
                               }}
                             >
                               {isThin ? (
@@ -11257,9 +11505,93 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       )}
 
                       {/* Active Snapped Ruler, Diagonal or Polygon Structure Tool */}
+                      {/* Draggable Endpoint / Corner Joint Handles for Linear Structures (fences, walls, hedges) */}
+                      {!isPlanLocked &&
+                        !isMeasuring &&
+                        !isAddingStructure &&
+                        !redrawingStructureId &&
+                        !redrawingPolygonStructureId &&
+                        !draggingStructureId &&
+                        !draggingTreeId &&
+                        (() => {
+                          const activeLinearId =
+                            draggingLinearJoint?.sourceStructureId ||
+                            (hoveredPlanItem?.kind === 'structure' ? hoveredPlanItem.structureId : null) ||
+                            editingStructureId;
+                          if (!activeLinearId) return null;
+                          const targetStruct = structuresInCurrentTerrain.find((s) => s.id === activeLinearId);
+                          if (!targetStruct || !isLinearStructure(targetStruct)) return null;
+                          const liveOverride = liveLinearNeighborUpdates.find((u) => u.id === targetStruct.id);
+                          const ep = liveOverride
+                            ? { start: liveOverride.newStart, end: liveOverride.newEnd }
+                            : getLinearStructureEndpoints(targetStruct);
+                          if (!ep) return null;
+
+                          return (
+                            <>
+                              {(['start', 'end'] as const).map((endKey) => {
+                                const pt = ep[endKey];
+                                const isActiveHandle = draggingLinearJoint !== null;
+                                return (
+                                  <button
+                                    key={`${targetStruct.id}-joint-${endKey}`}
+                                    type="button"
+                                    onMouseEnter={() => {
+                                      if (!draggingLinearJoint && !draggingStructureId && !draggingTreeId) {
+                                        setHoveredPlanItem({ kind: 'structure', structureId: targetStruct.id, posIndex: 0 });
+                                      }
+                                    }}
+                                    onMouseLeave={() => {
+                                      if (!draggingLinearJoint) {
+                                        setHoveredPlanItem((prev) =>
+                                          prev?.kind === 'structure' && prev.structureId === targetStruct.id ? null : prev
+                                        );
+                                      }
+                                    }}
+                                    onMouseDown={(e) => {
+                                      if (e.button !== 0 || isHandActive || isPlanLocked) return;
+                                      e.stopPropagation();
+                                      e.preventDefault();
+                                      const attachedIds = structuresInCurrentTerrain
+                                        .filter((s) => {
+                                          const sep = getLinearStructureEndpoints(s);
+                                          if (!sep) return false;
+                                          return (
+                                            Math.hypot(sep.start.x - pt.x, sep.start.y - pt.y) <= 22 ||
+                                            Math.hypot(sep.end.x - pt.x, sep.end.y - pt.y) <= 22
+                                          );
+                                        })
+                                        .map((s) => s.id);
+                                      setDraggingLinearJoint({
+                                        oldJoint: { x: pt.x, y: pt.y },
+                                        currentJoint: { x: pt.x, y: pt.y },
+                                        sourceStructureId: targetStruct.id,
+                                        attachedStructureIds: attachedIds,
+                                      });
+                                      setHoveredPlanItem(null);
+                                    }}
+                                    className={`pointer-events-auto absolute w-4 h-4 rounded-full border-2 shadow-md transition-transform cursor-grab active:cursor-grabbing z-40 ${
+                                      isActiveHandle
+                                        ? 'bg-emerald-500 border-white scale-125'
+                                        : 'bg-white border-emerald-600 hover:scale-125 hover:bg-emerald-50'
+                                    }`}
+                                    style={{
+                                      left: pt.x * zoom,
+                                      top: pt.y * zoom,
+                                      transform: 'translate(-50%, -50%)',
+                                    }}
+                                    title="Déplacer cette extrémité / jonction en gardant la continuité (Alt pour détacher)"
+                                  />
+                                );
+                              })}
+                            </>
+                          );
+                        })()}
+
                       {(isMeasuring ||
                         Boolean(repositioningMeasure) ||
                         Boolean(draggingMeasureEndpoint) ||
+                        Boolean(draggingLinearJoint) ||
                         Boolean(redrawingStructureId) ||
                         Boolean(redrawingPolygonStructureId) ||
                         (isAddingStructure &&
