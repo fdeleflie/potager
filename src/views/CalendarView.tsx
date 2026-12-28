@@ -30,6 +30,7 @@ interface CalendarEvent {
   colorClass: string;
   date: string;
   isForecast?: boolean;
+  seedlingId?: string;
 }
 
 export function CalendarView({ 
@@ -156,6 +157,7 @@ export function CalendarView({
       if (s.dateSown) {
         addEvent(s.dateSown, {
           id: s.id,
+          seedlingId: s.id,
           type: 'sown',
           title: `Semis: ${s.vegetable} (${s.variety || ''})`,
           colorClass: 'bg-amber-100 text-amber-800 border-amber-200',
@@ -165,6 +167,7 @@ export function CalendarView({
       if (s.dateTransplanted) {
         addEvent(s.dateTransplanted, {
           id: s.id,
+          seedlingId: s.id,
           type: 'transplanted',
           title: `Repiquage: ${s.vegetable} (${s.variety || ''})`,
           colorClass: 'bg-blue-100 text-blue-800 border-blue-200',
@@ -174,6 +177,7 @@ export function CalendarView({
       if (s.datePlanted) {
         addEvent(s.datePlanted, {
           id: s.id,
+          seedlingId: s.id,
           type: 'planted',
           title: `Plantation: ${s.vegetable} (${s.variety || ''})`,
           colorClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
@@ -186,6 +190,7 @@ export function CalendarView({
           if (h.date) {
             addEvent(h.date, {
               id: `${s.id}-${h.id}`,
+              seedlingId: s.id,
               type: 'harvest',
               title: `Récolte: ${s.vegetable} (${h.quantity} ${h.unit})`,
               colorClass: 'bg-orange-100 text-orange-800 border-orange-200',
@@ -205,6 +210,7 @@ export function CalendarView({
               const dateStr = forecastTransplant.toISOString().split('T')[0];
               addEvent(dateStr, {
                 id: `forecast-transplant-${s.id}`,
+                seedlingId: s.id,
                 type: 'forecast',
                 title: `Prévision repiquage: ${s.vegetable}`,
                 colorClass: 'bg-stone-100 text-stone-600 border-stone-200 border-dashed',
@@ -220,6 +226,7 @@ export function CalendarView({
               const dateStr = forecastPlant.toISOString().split('T')[0];
               addEvent(dateStr, {
                 id: `forecast-plant-${s.id}`,
+                seedlingId: s.id,
                 type: 'forecast',
                 title: `Prévision plantation: ${s.vegetable}`,
                 colorClass: 'bg-stone-100 text-stone-600 border-stone-200 border-dashed',
@@ -309,7 +316,9 @@ export function CalendarView({
                 else if (ev.type === 'perpetual') {
                   setPerpetualInitialMonth('all');
                   setMainTab('perpetual');
-                } else setCurrentView(`seedling-detail-${ev.id}`);
+                } else {
+                  setCurrentView(`seedling-detail-${ev.seedlingId || ev.id}`);
+                }
               }}
               className={`text-[9px] sm:text-[10px] leading-tight p-1 rounded border cursor-pointer hover:opacity-85 truncate ${ev.colorClass}`}
               title={ev.title}

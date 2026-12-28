@@ -47,8 +47,6 @@ import {
 } from '../backupService';
 import { getAllIdbCollectionsForUid } from '../services/localCacheDb';
 
-const PROJECT_BACKUP_URL = '/assets/aistudio/potager_backup_2026-11-15_full_58d55c02.json';
-const PROJECT_BACKUP_LABEL = 'potager_backup_2026-11-15_full_58d55c02.json';
 
 const BACKUP_COLLECTIONS = [
   { key: 'config', label: 'Configuration & Variétés' },
@@ -204,8 +202,6 @@ export function Backup() {
   const reloadAfterAlertRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [projectBackupAvailable, setProjectBackupAvailable] = useState(false);
-  const [isLoadingProjectBackup, setIsLoadingProjectBackup] = useState(false);
   const [importPreview, setImportPreview] = useState<ParsedImportPreview | null>(null);
   const [importMergeMode, setImportMergeMode] = useState<boolean>(false);
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>('two-step');
@@ -283,12 +279,6 @@ export function Backup() {
   };
 
   useEffect(() => {
-    fetch(PROJECT_BACKUP_URL, { method: 'HEAD' })
-      .then((res) => {
-        if (res.ok) setProjectBackupAvailable(true);
-      })
-      .catch(() => {});
-
     void refreshLocalStatus();
 
     const handleStatusChange = () => {
@@ -465,23 +455,6 @@ export function Backup() {
     }
   };
 
-  const handleLoadProjectBackup = async () => {
-    setIsLoadingProjectBackup(true);
-    try {
-      const res = await fetch(PROJECT_BACKUP_URL);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const rawText = await res.text();
-      preparePreviewFromText(rawText, PROJECT_BACKUP_LABEL, rawText.length);
-    } catch (err: any) {
-      setAlertState({
-        isOpen: true,
-        title: 'Erreur',
-        message: `Impossible de charger la sauvegarde du projet : ${err?.message || 'Erreur'}`
-      });
-    } finally {
-      setIsLoadingProjectBackup(false);
-    }
-  };
 
   const handleCancelImport = () => {
     importAbortRef.current?.abort();
@@ -1531,26 +1504,6 @@ export function Backup() {
           </p>
 
           <div className="pt-1 space-y-2.5">
-            {projectBackupAvailable && (
-              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-900">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Sauvegarde complète du 15/11/2026 disponible (21,68 Mo)</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={importing || isLoadingProjectBackup}
-                  onClick={() => void handleLoadProjectBackup()}
-                  className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-2 rounded-lg text-xs font-medium shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  {isLoadingProjectBackup
-                    ? 'Chargement du fichier...'
-                    : 'Restaurer la sauvegarde du 15/11/2026'}
-                </button>
-              </div>
-            )}
-
             <label
               htmlFor="import-file"
               className={`w-full ${

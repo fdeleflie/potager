@@ -1,5 +1,5 @@
 import { useFirebaseData, fb } from '../hooks/useFirebaseData';
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { db, Note, NoteUpdate, Seedling, HarvestEvent } from '../db';
 import { v4 as uuidv4 } from 'uuid';
 import { ArrowLeft, Edit, Archive, Trash2, Plus, Camera, CheckCircle2, XCircle, Printer, Split, ShoppingBag, BookOpen, History } from 'lucide-react';
@@ -28,6 +28,15 @@ export function SeedlingDetail({ setCurrentView, seedlingId, onBack }: { setCurr
   const [showVarietyModal, setShowVarietyModal] = useState(false);
   const [filterDate, setFilterDate] = useState<'all' | 'year' | 'month' | 'day'>('all');
   const [followUpNoteId, setFollowUpNoteId] = useState<string | null>(null);
+  const [waitExpired, setWaitExpired] = useState(false);
+
+  useEffect(() => {
+    setWaitExpired(false);
+    if (!seedling && (!rawSeedlings || rawSeedlings.length === 0)) {
+      const timer = setTimeout(() => setWaitExpired(true), 1500);
+      return () => clearTimeout(timer);
+    }
+  }, [seedlingId, seedling, rawSeedlings]);
 
   const [confirmState, setConfirmState] = useState<{
     isOpen: boolean;
@@ -112,8 +121,27 @@ export function SeedlingDetail({ setCurrentView, seedlingId, onBack }: { setCurr
     );
   }
 
-  if (!rawSeedlings || (rawSeedlings.length > 0 && !seedling)) return <div className="p-8 text-center text-stone-500 italic">Chargement...</div>;
-  if (rawSeedlings.length > 0 && !seedling) return <div className="p-8 text-center text-stone-500 italic">Semis non trouvé.</div>;
+  if (!seedling) {
+    if ((!rawSeedlings || rawSeedlings.length === 0) && !waitExpired) {
+      return <div className="p-8 text-center text-stone-500 italic">Chargement...</div>;
+    }
+    return (
+      <div className="max-w-md mx-auto mt-12 p-8 bg-white rounded-2xl border border-stone-200 shadow-sm text-center space-y-4">
+        <p className="text-stone-800 font-semibold">Semis introuvable</p>
+        <p className="text-sm text-stone-500">
+          Ce semis n’existe plus ou le lien utilisé n’est pas valide.
+        </p>
+        <button
+          type="button"
+          onClick={() => (onBack ? onBack() : setCurrentView('seedlings'))}
+          className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium rounded-xl transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>{onBack ? 'Retour' : 'Retour à mes semis'}</span>
+        </button>
+      </div>
+    );
+  }
 
   const handleAddHarvest = async (data: { date: string, quantity: number, unit: string, notes: string }) => {
     const newHarvest: HarvestEvent = {

@@ -6,94 +6,99 @@ service cloud.firestore {
     }
 
     function isSignedIn() { return request.auth != null; }
-    function isAllowed(userId) { 
-      return isSignedIn() && (
-        request.auth.uid == userId || 
-        request.auth.token.email == 'kdeleflie@gmail.com' ||
-        request.auth.token.email == 'fdeleflie@gmail.com'
-      ); 
+    function isVerifiedEmail(email) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == email;
     }
-    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
-    function incoming() { return request.resource.data; }
-    function existing() { return resource.data; }
+    function isAuthorizedMember() {
+      return isVerifiedEmail('fdeleflie@gmail.com')
+        || isVerifiedEmail('kdeleflie@gmail.com');
+    }
+    function isAllowed(userId) {
+      return isSignedIn() && (
+        request.auth.uid == userId ||
+        isAuthorizedMember()
+      );
+    }
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidSharePayload() {
+      return request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid is string
+        && request.resource.data.uid == request.auth.uid;
+    }
 
     match /public_shares/{shareId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow get: if isAuthorizedMember() && isValidId(shareId);
+      allow list: if false;
+      allow create, update: if shareId == 'fdeleflie'
+        && isVerifiedEmail('fdeleflie@gmail.com')
+        && isValidSharePayload();
+      allow delete: if false;
     }
 
     match /users/{userId} {
       match /seasons/{seasonId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(seasonId);
-        allow update: if isAllowed(userId) && isValidId(seasonId);
-        allow delete: if isAllowed(userId) && isValidId(seasonId);
+        allow get: if isAllowed(userId) && isValidId(seasonId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(seasonId);
       }
       match /seedlings/{seedlingId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(seedlingId);
-        allow update: if isAllowed(userId) && isValidId(seedlingId);
-        allow delete: if isAllowed(userId) && isValidId(seedlingId);
+        allow get: if isAllowed(userId) && isValidId(seedlingId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(seedlingId);
       }
       match /journal/{journalId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(journalId);
-        allow update: if isAllowed(userId) && isValidId(journalId);
-        allow delete: if isAllowed(userId) && isValidId(journalId);
+        allow get: if isAllowed(userId) && isValidId(journalId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(journalId);
       }
       match /config/{configId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(configId);
-        allow update: if isAllowed(userId) && isValidId(configId);
-        allow delete: if isAllowed(userId) && isValidId(configId);
+        allow get: if isAllowed(userId) && isValidId(configId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(configId);
       }
       match /trees/{treeId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(treeId);
-        allow update: if isAllowed(userId) && isValidId(treeId);
-        allow delete: if isAllowed(userId) && isValidId(treeId);
+        allow get: if isAllowed(userId) && isValidId(treeId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(treeId);
       }
       match /structures/{structureId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(structureId);
-        allow update: if isAllowed(userId) && isValidId(structureId);
-        allow delete: if isAllowed(userId) && isValidId(structureId);
+        allow get: if isAllowed(userId) && isValidId(structureId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(structureId);
       }
       match /tasks/{taskId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(taskId);
-        allow update: if isAllowed(userId) && isValidId(taskId);
-        allow delete: if isAllowed(userId) && isValidId(taskId);
+        allow get: if isAllowed(userId) && isValidId(taskId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(taskId);
       }
       match /encyclopedia/{encyclopediaId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(encyclopediaId);
-        allow update: if isAllowed(userId) && isValidId(encyclopediaId);
-        allow delete: if isAllowed(userId) && isValidId(encyclopediaId);
+        allow get: if isAllowed(userId) && isValidId(encyclopediaId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(encyclopediaId);
       }
       match /healthIssues/{healthId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(healthId);
-        allow update: if isAllowed(userId) && isValidId(healthId);
-        allow delete: if isAllowed(userId) && isValidId(healthId);
+        allow get: if isAllowed(userId) && isValidId(healthId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(healthId);
       }
       match /expenses/{expenseId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(expenseId);
-        allow update: if isAllowed(userId) && isValidId(expenseId);
-        allow delete: if isAllowed(userId) && isValidId(expenseId);
+        allow get: if isAllowed(userId) && isValidId(expenseId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(expenseId);
       }
       match /backups/{backupId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(backupId);
-        allow update: if isAllowed(userId) && isValidId(backupId);
-        allow delete: if isAllowed(userId) && isValidId(backupId);
+        allow get: if isAllowed(userId) && isValidId(backupId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(backupId);
       }
       match /perpetualTasks/{taskId} {
-        allow read: if isAllowed(userId);
-        allow create: if isAllowed(userId) && isValidId(taskId);
-        allow update: if isAllowed(userId) && isValidId(taskId);
-        allow delete: if isAllowed(userId) && isValidId(taskId);
+        allow get: if isAllowed(userId) && isValidId(taskId);
+        allow list: if isAllowed(userId);
+        allow create, update, delete: if isAllowed(userId) && isValidId(taskId);
       }
     }
   }

@@ -16828,6 +16828,45 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 mb-0.5 flex-wrap">
                               <h2 className="text-xl font-medium text-stone-900 break-words">{selectedTreeDetails.species}</h2>
+                              {(() => {
+                                const speciesKey = (selectedTreeDetails.species || '').toLowerCase().trim();
+                                const sameSpeciesCount = placedTrees.filter(
+                                  (t: any) => (t.species || '').toLowerCase().trim() === speciesKey
+                                ).length;
+                                if (sameSpeciesCount === 0) return null;
+                                const isActiveFilter =
+                                  legendHighlightFilter?.kind === 'species' &&
+                                  legendHighlightFilter.species.toLowerCase().trim() === speciesKey;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLegendHighlightFilter(
+                                        isActiveFilter
+                                          ? null
+                                          : { kind: 'species', species: selectedTreeDetails.species }
+                                      )
+                                    }
+                                    className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                                      isActiveFilter
+                                        ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                    }`}
+                                    title={
+                                      isActiveFilter
+                                        ? 'Réafficher tous les arbres sur le plan'
+                                        : `Mettre en évidence tous les ${selectedTreeDetails.species} sur le plan`
+                                    }
+                                  >
+                                    <Layers className="w-2.5 h-2.5" />
+                                    <span>
+                                      {isActiveFilter
+                                        ? `Filtré (${sameSpeciesCount}) · Tout voir`
+                                        : `Voir les ${sameSpeciesCount} sur le plan`}
+                                    </span>
+                                  </button>
+                                );
+                              })()}
                               {selectedTreeDetails.isLocked && (
                                 <span className="px-2 py-0.5 bg-amber-50 text-amber-600 text-[10px] font-bold uppercase tracking-wider rounded-full border border-amber-100 flex items-center gap-1 shrink-0">
                                   <Lock className="w-2.5 h-2.5" />
