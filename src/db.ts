@@ -100,6 +100,7 @@ export interface Tree {
   expectedYield?: number;
   expectedYieldUnit?: string;
   harvestMonths?: number[];
+  harvestPrecision?: 'month' | 'quinzaine';
   encyclopediaId?: string;
   varietyId?: string;
   sureCotes?: SureCoteRecord[];

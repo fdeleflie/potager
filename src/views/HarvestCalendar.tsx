@@ -37,6 +37,27 @@ const MONTH_ABBR = [
   'Juil', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc'
 ];
 
+/**
+ * Expand whole-month integers (e.g. [8, 9, 10] from catalog / autofill / reference)
+ * to both quinzaines ([8, 8.5, 9, 9.5, 10, 10.5]).
+ * Preserves exact entries when already using .5 values or explicitly edited at quinzaine precision.
+ */
+function expandWholeMonthsToQuinzaines(
+  months: number[] | undefined,
+  isQuinzainePrecision = false
+): number[] {
+  if (!Array.isArray(months) || months.length === 0) return [];
+  const valid = months.filter(
+    (m) => typeof m === 'number' && Number.isFinite(m) && m >= 1 && m <= 12.5
+  );
+  if (valid.length === 0) return [];
+  const hasHalfStep = valid.some((m) => !Number.isInteger(m));
+  if (isQuinzainePrecision || hasHalfStep) {
+    return Array.from(new Set(valid)).sort((a, b) => a - b);
+  }
+  return Array.from(new Set(valid.flatMap((m) => [m, m + 0.5]))).sort((a, b) => a - b);
+}
+
 // Helper to format quinzaine list into human-friendly French text
 export function formatHarvestPeriodSummary(months: number[] = []): string {
   if (!months || months.length === 0) return 'Non définie';
@@ -343,8 +364,11 @@ export function HarvestCalendar() {
         // Verify this is genuinely an orchard fruit species
         if (!isFruitSpecies(species, category)) return;
 
-        const customMonths = c.attributes?.harvestMonths ? (c.attributes.harvestMonths as number[]) : [];
-        const encMonths = ((encByNorm?.harvestMonths || resolved.harvestMonths) || []).flatMap(m => Number.isInteger(m) ? [m, m + 0.5] : [m]);
+        const customMonths = expandWholeMonthsToQuinzaines(
+          c.attributes?.harvestMonths as number[] | undefined,
+          c.attributes?.harvestPrecision === 'quinzaine'
+        );
+        const encMonths = expandWholeMonthsToQuinzaines(encByNorm?.harvestMonths || resolved.harvestMonths);
 
         const existingGroup = findGroup(species, variety);
         if (!existingGroup) {
@@ -411,8 +435,11 @@ export function HarvestCalendar() {
       const encEntry = encyclopedia?.find(e => normalizeSpeciesName(e.name) === normalizeSpeciesName(rawSpecies));
       const species = encEntry?.name || rawSpecies;
 
-      const treeHarvestMonths = tree.harvestMonths || [];
-      const encMonths = (encEntry?.harvestMonths || []).flatMap(m => Number.isInteger(m) ? [m, m + 0.5] : [m]);
+      const treeHarvestMonths = expandWholeMonthsToQuinzaines(
+        tree.harvestMonths,
+        tree.harvestPrecision === 'quinzaine'
+      );
+      const encMonths = expandWholeMonthsToQuinzaines(encEntry?.harvestMonths);
 
       let group = findGroup(species, rawVariety);
 
@@ -586,6 +613,7 @@ export function HarvestCalendar() {
       for (const t of varietyGroup.trees) {
         await fb.update('trees', t.id, { 
           harvestMonths: updatedMonths,
+          harvestPrecision: 'quinzaine',
           species: varietyGroup.species, // Harmonize species name (e.g. Pomme -> Pommier)
           variety: varietyGroup.variety // Harmonize variant spellings (e.g. golden, golden delicous -> Golden Delicious)
         });
@@ -596,7 +624,11 @@ export function HarvestCalendar() {
     if (varietyGroup.varietyConfigId) {
       const existing = config?.find(c => c.id === varietyGroup.varietyConfigId);
       await fb.update('config', varietyGroup.varietyConfigId, {
-        attributes: { ...(existing?.attributes || {}), harvestMonths: updatedMonths }
+        attributes: {
+          ...(existing?.attributes || {}),
+          harvestMonths: updatedMonths,
+          harvestPrecision: 'quinzaine'
+        }
       });
     } else {
       // Find parent enc or config vegetable to link variety
@@ -607,7 +639,10 @@ export function HarvestCalendar() {
           type: 'variety',
           value: varietyGroup.variety,
           parentId: enc.id,
-          attributes: { harvestMonths: updatedMonths }
+          attributes: {
+            harvestMonths: updatedMonths,
+            harvestPrecision: 'quinzaine'
+          }
         });
       }
     }
@@ -615,13 +650,19 @@ export function HarvestCalendar() {
 
   // Direct toggle on individual tree
   const handleToggleQuinzaineOnTree = async (tree: Tree, quinzaineValue: number) => {
-    const currentMonths = tree.harvestMonths || [];
+    const currentMonths = expandWholeMonthsToQuinzaines(
+      tree.harvestMonths,
+      tree.harvestPrecision === 'quinzaine'
+    );
     const exists = currentMonths.some(m => Math.abs(m - quinzaineValue) < 0.01);
     const updatedMonths = exists
       ? currentMonths.filter(m => Math.abs(m - quinzaineValue) >= 0.01)
       : [...currentMonths, quinzaineValue].sort((a, b) => a - b);
 
-    await fb.update('trees', tree.id, { harvestMonths: updatedMonths });
+    await fb.update('trees', tree.id, {
+      harvestMonths: updatedMonths,
+      harvestPrecision: 'quinzaine'
+    });
   };
 
   // Open full editor modal
@@ -653,7 +694,10 @@ export function HarvestCalendar() {
         status: t.status || 'planted',
         expectedYield: t.expectedYield || '',
         expectedYieldUnit: t.expectedYieldUnit || 'kg',
-        harvestMonths: t.harvestMonths || []
+        harvestMonths: expandWholeMonthsToQuinzaines(
+          t.harvestMonths,
+          t.harvestPrecision === 'quinzaine'
+        )
       });
     }
     setIsModalOpen(true);
@@ -688,6 +732,7 @@ export function HarvestCalendar() {
       for (const t of matchingTrees) {
         await fb.update('trees', t.id, {
           harvestMonths: editingTarget.harvestMonths,
+          harvestPrecision: 'quinzaine',
           species: cleanSpecies, // Harmonize tree species (e.g. Pomme -> Pommier)
           variety: cleanVariety, // Harmonize tree variety name
           expectedYield: editingTarget.expectedYield === '' ? undefined : Number(editingTarget.expectedYield),
@@ -706,7 +751,11 @@ export function HarvestCalendar() {
       if (confVariety) {
         await fb.update('config', confVariety.id, {
           value: cleanVariety || confVariety.value, // Ensure canonical spelling
-          attributes: { ...(confVariety.attributes || {}), harvestMonths: editingTarget.harvestMonths }
+          attributes: {
+            ...(confVariety.attributes || {}),
+            harvestMonths: editingTarget.harvestMonths,
+            harvestPrecision: 'quinzaine'
+          }
         });
       } else if (enc && cleanVariety) {
         await fb.add('config', {
@@ -714,7 +763,10 @@ export function HarvestCalendar() {
           type: 'variety',
           value: cleanVariety,
           parentId: enc.id,
-          attributes: { harvestMonths: editingTarget.harvestMonths }
+          attributes: {
+            harvestMonths: editingTarget.harvestMonths,
+            harvestPrecision: 'quinzaine'
+          }
         });
       }
     } else {
@@ -724,6 +776,7 @@ export function HarvestCalendar() {
         variety: cleanVariety,
         status: editingTarget.status || 'planned',
         harvestMonths: editingTarget.harvestMonths,
+        harvestPrecision: 'quinzaine' as const,
         expectedYield: editingTarget.expectedYield === '' ? undefined : Number(editingTarget.expectedYield),
         expectedYieldUnit: editingTarget.expectedYieldUnit || 'kg'
       };
@@ -1087,7 +1140,10 @@ export function HarvestCalendar() {
                 ) : (
                   filteredTrees.map(tree => {
                     const isPlanned = tree.status === 'planned';
-                    const treeHarvestMonths = tree.harvestMonths || [];
+                    const treeHarvestMonths = expandWholeMonthsToQuinzaines(
+                      tree.harvestMonths,
+                      tree.harvestPrecision === 'quinzaine'
+                    );
 
                     return (
                       <div 
