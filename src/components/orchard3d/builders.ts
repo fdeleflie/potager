@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { BorderHedgeSegment, Structure, Tree } from '../../db';
 import { TerrainGeometry, isLinearStructure } from '../../utils/orchardGeometry';
-import { getTerrainEdges, resolveStructureHeightCm } from '../../utils/plantingAdvisor';
+import { getTerrainEdges, isVineSpecies, resolveStructureHeightCm } from '../../utils/plantingAdvisor';
 import { OrchardTextureSet, createSpeciesBadgeSprite } from './textures';
 
 export interface Orchard3DTreeData {
@@ -97,7 +97,7 @@ function getSpeciesVisualSpec(species: string, isShadeTree = false): SpeciesVisu
     };
   }
   const s = normText(species);
-  if (/(vigne|raisin|kiwi|kiwai|actinidia|houblon|passiflore|grimpant)/.test(s)) {
+  if (isVineSpecies(species)) {
     return {
       archetype: 'vine',
       foliageKind: 'broadleaf',
@@ -310,6 +310,7 @@ function buildRealisticTree(
     catalogColor?: string;
     isPlanned?: boolean;
     isShadeTree?: boolean;
+    rotation?: number;
   },
   centerX: number,
   centerZ: number,
@@ -342,6 +343,7 @@ function buildRealisticTree(
     speciesKey: normalizeSpeciesKey(item.species),
     catalogColor,
     isShadeTree: Boolean(item.isShadeTree),
+    isVine: spec.archetype === 'vine',
   };
 
   const barkMat = new THREE.MeshStandardMaterial({
@@ -520,7 +522,11 @@ function buildRealisticTree(
     if (spec.fruitColor && spec.fruitCount) {
       attachAnchoredFruits(spec.fruitCount, spec.fruitColor, 0.072, 1.25);
     }
-    group.rotation.y = (rand() - 0.5) * 0.35;
+    if (typeof item.rotation === 'number' && Number.isFinite(item.rotation)) {
+      group.rotation.y = -(item.rotation * Math.PI) / 180;
+    } else {
+      group.rotation.y = (rand() - 0.5) * 0.35;
+    }
   } else if (spec.archetype === 'shrub') {
     const caneCount = 5;
     for (let i = 0; i < caneCount; i++) {
@@ -1800,6 +1806,7 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
         spacingCm,
         catalogColor: badgeColor,
         isPlanned: tree.status === 'planned',
+        rotation: tree.rotation,
       },
       centerXCm,
       centerZCm,

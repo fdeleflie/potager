@@ -395,6 +395,37 @@ export function resolveSpeciesSunNeed(species?: string | null): SunNeedLevel {
   return 'full_sun';
 }
 
+export function isVineSpecies(species?: string | null): boolean {
+  const s = normalizeText(species);
+  return /(vigne|raisin|kiwi|kiwai|actinidia|houblon|passiflore|grimpant)/.test(s);
+}
+
+export function computeNearestBorderAngleDeg(
+  xCm: number,
+  yCm: number,
+  terrain: TerrainGeometry
+): number | null {
+  const edges = getTerrainEdges(terrain);
+  if (!edges.length) return null;
+  let bestDist = Infinity;
+  let bestAngle: number | null = null;
+  for (const edge of edges) {
+    const t = Math.max(
+      0,
+      Math.min(edge.lengthCm, (xCm - edge.p1.x) * edge.dirX + (yCm - edge.p1.y) * edge.dirY)
+    );
+    const projX = edge.p1.x + edge.dirX * t;
+    const projY = edge.p1.y + edge.dirY * t;
+    const d = Math.hypot(xCm - projX, yCm - projY);
+    if (d < bestDist) {
+      bestDist = d;
+      const rawDeg = (Math.atan2(edge.dirY, edge.dirX) * 180) / Math.PI;
+      bestAngle = Math.round(((rawDeg % 180) + 180) % 180) % 180;
+    }
+  }
+  return bestAngle;
+}
+
 export function getTerrainEdges(terrain: TerrainGeometry): TerrainEdgeDescriptor[] {
   const pts: Array<{ x: number; y: number }> =
     terrain.shape === 'polygon' && Array.isArray(terrain.points) && terrain.points.length >= 3

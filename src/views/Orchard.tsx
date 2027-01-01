@@ -86,10 +86,12 @@ import {
   assessStructureSunExposure,
   buildShadowScene,
   buildVisualShadowShapes,
+  computeNearestBorderAngleDeg,
   getStructureDefaultHeightCm,
   getTerrainEdges,
   getTreeAutoHeightCm,
   getTreeHeightInfo,
+  isVineSpecies,
   resolveSpeciesSunNeed,
   resolveStructureHeightCm,
   resolveStructureShadowProfile,
@@ -16368,6 +16370,93 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               </div>
                             );
                           })()}
+                          {isVineSpecies(selectedTreeDetails.species) && (() => {
+                            const currentDeg =
+                              typeof selectedTreeDetails.rotation === 'number' && Number.isFinite(selectedTreeDetails.rotation)
+                                ? Math.round(((selectedTreeDetails.rotation % 180) + 180) % 180) % 180
+                                : 0;
+                            const nearestBorderDeg =
+                              selectedTreeDetails.positionX !== undefined && selectedTreeDetails.positionY !== undefined
+                                ? computeNearestBorderAngleDeg(
+                                    selectedTreeDetails.positionX,
+                                    selectedTreeDetails.positionY,
+                                    terrainGeometry
+                                  )
+                                : null;
+                            const setRot = async (rawDeg: number) => {
+                              const deg = Math.round(((rawDeg % 180) + 180) % 180) % 180;
+                              await fb.update('trees', selectedTreeDetails.id, { rotation: deg });
+                            };
+                            return (
+                              <div className="py-2.5 border-b border-stone-100 space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 text-stone-500">
+                                    <RotateCw className="w-3.5 h-3.5 text-emerald-600" />
+                                    <span>Orientation du palissage</span>
+                                  </span>
+                                  <span className="font-mono text-xs font-semibold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 tabular-nums">
+                                    {currentDeg}°
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void setRot(currentDeg - 15)}
+                                    className="px-1.5 py-1 rounded-md text-[11px] font-semibold bg-stone-100 hover:bg-emerald-50 text-stone-700 border border-stone-200 cursor-pointer"
+                                  >
+                                    -15°
+                                  </button>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={179}
+                                    step={1}
+                                    value={currentDeg}
+                                    onChange={(e) => void setRot(Number(e.target.value))}
+                                    className="flex-1 accent-emerald-600 cursor-pointer"
+                                    aria-label="Angle du palissage en degrés"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => void setRot(currentDeg + 15)}
+                                    className="px-1.5 py-1 rounded-md text-[11px] font-semibold bg-stone-100 hover:bg-emerald-50 text-stone-700 border border-stone-200 cursor-pointer"
+                                  >
+                                    +15°
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-4 gap-1">
+                                  {[
+                                    { deg: 0, label: '0° H' },
+                                    { deg: 45, label: '45°' },
+                                    { deg: 90, label: '90° V' },
+                                    { deg: 135, label: '135°' },
+                                  ].map((preset) => (
+                                    <button
+                                      key={preset.deg}
+                                      type="button"
+                                      onClick={() => void setRot(preset.deg)}
+                                      className={`py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                        currentDeg === preset.deg
+                                          ? 'bg-emerald-600 text-white border-emerald-600'
+                                          : 'bg-white text-stone-700 border-stone-200 hover:bg-emerald-50 hover:border-emerald-300'
+                                      }`}
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                {nearestBorderDeg !== null && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void setRot(nearestBorderDeg)}
+                                    className="w-full py-1 px-2 rounded-md text-[11px] font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 transition-colors cursor-pointer"
+                                  >
+                                    Aligner sur le mur/bord proche ({nearestBorderDeg}°)
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {(() => {
                             const risk = shadeRiskMap.get(selectedTreeDetails.id);
                             if (!risk) return null;
@@ -18400,9 +18489,17 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             shadeTrees={shadeTreesInCurrentTerrain}
             structures={structuresInCurrentTerrain}
             borderHedges={borderHedges}
+            northAngle={northAngle}
             backgroundImageUrl={activeBgImage || undefined}
             config={config || []}
             encyclopedia={encyclopedia || []}
+            onUpdateTreeRotations={(updates) => {
+              void Promise.all(
+                updates.map(({ id, rotation }) =>
+                  fb.update('trees', id, { rotation })
+                )
+              );
+            }}
             onClose={() => setIs3DViewOpen(false)}
           />
         </React.Suspense>

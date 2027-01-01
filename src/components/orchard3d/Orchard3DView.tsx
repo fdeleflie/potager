@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   Palette,
   RotateCcw,
+  RotateCw,
   Ruler,
   Scale,
   Sprout,
@@ -31,7 +32,11 @@ import {
   analyzeOrchardPollinationForTree,
   resolveVarietyHarvestAndStorage,
 } from '../../utils/harvestStorageData';
-import { resolveStructureHeightCm } from '../../utils/plantingAdvisor';
+import {
+  computeNearestBorderAngleDeg,
+  isVineSpecies,
+  resolveStructureHeightCm,
+} from '../../utils/plantingAdvisor';
 import {
   Orchard3DTreeAnchor,
   Orchard3DTreeData,
@@ -47,9 +52,11 @@ export interface Orchard3DViewProps {
   shadeTrees: Structure[];
   structures: Structure[];
   borderHedges: BorderHedgeSegment[];
+  northAngle?: number;
   backgroundImageUrl?: string;
   config?: ConfigItem[];
   encyclopedia?: any[];
+  onUpdateTreeRotations?: (updates: Array<{ id: string; rotation: number }>) => void;
   onClose: () => void;
 }
 
@@ -220,9 +227,11 @@ export default function Orchard3DView({
   shadeTrees,
   structures,
   borderHedges,
+  northAngle = 0,
   backgroundImageUrl,
   config = [],
   encyclopedia = [],
+  onUpdateTreeRotations,
   onClose,
 }: Orchard3DViewProps) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -245,7 +254,27 @@ export default function Orchard3DView({
   const updateSelectionVisualsFnRef = useRef<((pick: SelectedPick | null) => void) | null>(null);
   const applySpeciesVisualsFnRef = useRef<((labelsVisible: boolean, filterKey: string | null) => void) | null>(null);
   const focusTreeFnRef = useRef<((pickId: string, switchToOrbit?: boolean) => void) | null>(null);
+  const rotateVinesInPlaceFnRef = useRef<((updates: Array<{ id: string; rotation: number }>) => void) | null>(null);
+  const latestTreesRef = useRef<Orchard3DTreeData[]>(trees);
+  latestTreesRef.current = trees;
+  const [vineRotationDrafts, setVineRotationDrafts] = useState<Record<string, number>>({});
   const [showIncompatibles, setShowIncompatibles] = useState<boolean>(false);
+
+  const treesSceneKey = useMemo(() => {
+    return JSON.stringify(
+      trees.map(({ tree, heightCm, spacingCm, catalogColor }) => [
+        tree.id,
+        tree.species || '',
+        tree.variety || '',
+        tree.positionX ?? null,
+        tree.positionY ?? null,
+        tree.status || '',
+        heightCm,
+        spacingCm,
+        catalogColor || '',
+      ])
+    );
+  }, [trees]);
 
   const speciesLegend = useMemo(() => {
     const map = new Map<string, { key: string; label: string; color: string; count: number }>();
@@ -384,6 +413,47 @@ export default function Orchard3DView({
   }, [growthMode, showBgImage]);
 
   useEffect(() => {
+    const updates: Array<{ id: string; rotation: number }> = [];
+    trees.forEach(({ tree }) => {
+      if (isVineSpecies(tree.species) && typeof tree.rotation === 'number' && Number.isFinite(tree.rotation)) {
+        updates.push({ id: tree.id, rotation: tree.rotation });
+      }
+    });
+    if (updates.length > 0) {
+      rotateVinesInPlaceFnRef.current?.(updates);
+    }
+  }, [trees]);
+
+  const applyVineRotationImmediate = useCallback(
+    (treeId: string, rawDeg: number, persist: boolean) => {
+      const deg = Math.round(((rawDeg % 180) + 180) % 180) % 180;
+      setVineRotationDrafts((prev) => ({ ...prev, [treeId]: deg }));
+      rotateVinesInPlaceFnRef.current?.([{ id: treeId, rotation: deg }]);
+      if (persist && onUpdateTreeRotations) {
+        onUpdateTreeRotations([{ id: treeId, rotation: deg }]);
+      }
+    },
+    [onUpdateTreeRotations]
+  );
+
+  const handleAlignAllVinesToBorders = useCallback(() => {
+    const updates: Array<{ id: string; rotation: number }> = [];
+    const nextDrafts: Record<string, number> = {};
+    trees.forEach(({ tree }) => {
+      if (!isVineSpecies(tree.species)) return;
+      if (tree.positionX === undefined || tree.positionY === undefined) return;
+      const borderDeg = computeNearestBorderAngleDeg(tree.positionX, tree.positionY, terrain);
+      if (borderDeg === null) return;
+      updates.push({ id: tree.id, rotation: borderDeg });
+      nextDrafts[tree.id] = borderDeg;
+    });
+    if (updates.length === 0) return;
+    setVineRotationDrafts((prev) => ({ ...prev, ...nextDrafts }));
+    rotateVinesInPlaceFnRef.current?.(updates);
+    onUpdateTreeRotations?.(updates);
+  }, [trees, terrain, onUpdateTreeRotations]);
+
+  useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (selectedPickRef.current) {
@@ -454,16 +524,30 @@ export default function Orchard3DView({
     );
     scene.add(skyDome);
 
-    // Crisp sunlit daylight rig (richer contrast, zero shadow maps)
+    // Match 2D plan compass convention: northAngle turns clockwise from top (0, -Z)
+    const normalizedNorthDeg = (((Number(northAngle) || 0) % 360) + 360) % 360;
+    const northRad = (normalizedNorthDeg * Math.PI) / 180;
+    const northDirX = Math.sin(northRad);
+    const northDirZ = -Math.cos(northRad);
+    const eastDirX = Math.cos(northRad);
+    const eastDirZ = Math.sin(northRad);
+    const southDirX = -northDirX;
+    const southDirZ = -northDirZ;
+    const westDirX = -eastDirX;
+    const westDirZ = -eastDirZ;
+
+    // Crisp sunlit daylight rig aligned to the parcel's true South/North axis (zero shadow maps)
     const hemiLight = new THREE.HemisphereLight(0xb8dcff, 0x5c753d, 0.9);
     scene.add(hemiLight);
 
+    const sunX = southDirX * 28 + eastDirX * 24;
+    const sunZ = southDirZ * 28 + eastDirZ * 24;
     const sunKey = new THREE.DirectionalLight(0xfff2d6, 2.0);
-    sunKey.position.set(32, 46, 24);
+    sunKey.position.set(sunX, 46, sunZ);
     scene.add(sunKey);
 
     const fillBack = new THREE.DirectionalLight(0xbcd8f8, 0.45);
-    fillBack.position.set(-26, 20, -30);
+    fillBack.position.set(-sunX * 0.8, 20, -sunZ * 0.8);
     scene.add(fillBack);
 
     const camera = new THREE.PerspectiveCamera(52, width / height, 0.15, 420);
@@ -680,7 +764,7 @@ export default function Orchard3DView({
 
       const built = buildOrchard3DScene({
         terrain,
-        trees,
+        trees: latestTreesRef.current,
         shadeTrees,
         structures,
         borderHedges,
@@ -706,17 +790,27 @@ export default function Orchard3DView({
         scene.fog.far = Math.max(220, built.spanM * 5.4);
       }
 
-      // Subtle N/S/E/O markers just outside parcel boundary
+      // N/S/E/O markers aligned with the 2D plan compass orientation just outside the parcel boundary
       cardinalGroup = new THREE.Group();
       const pad = 2.6;
+      const distToParcelEdge = (dx: number, dz: number) => {
+        const tx = Math.abs(dx) > 1e-4 ? built.halfWidthM / Math.abs(dx) : Infinity;
+        const tz = Math.abs(dz) > 1e-4 ? built.halfDepthM / Math.abs(dz) : Infinity;
+        return Math.min(tx, tz) + pad;
+      };
+      const nDist = distToParcelEdge(northDirX, northDirZ);
+      const sDist = distToParcelEdge(southDirX, southDirZ);
+      const eDist = distToParcelEdge(eastDirX, eastDirZ);
+      const oDist = distToParcelEdge(westDirX, westDirZ);
+
       const n = createCardinalSprite('N', true);
-      n.position.set(0, 1.8, -(built.halfDepthM + pad));
+      n.position.set(northDirX * nDist, 1.8, northDirZ * nDist);
       const s = createCardinalSprite('S', false);
-      s.position.set(0, 1.6, built.halfDepthM + pad);
+      s.position.set(southDirX * sDist, 1.6, southDirZ * sDist);
       const e = createCardinalSprite('E', false);
-      e.position.set(built.halfWidthM + pad, 1.6, 0);
+      e.position.set(eastDirX * eDist, 1.6, eastDirZ * eDist);
       const o = createCardinalSprite('O', false);
-      o.position.set(-(built.halfWidthM + pad), 1.6, 0);
+      o.position.set(westDirX * oDist, 1.6, westDirZ * oDist);
       cardinalGroup.add(n, s, e, o);
       scene.add(cardinalGroup);
 
@@ -742,6 +836,16 @@ export default function Orchard3DView({
     };
     applySpeciesVisualsFnRef.current = (labelsVisible, filterKey) => {
       applySpeciesVisuals(labelsVisible, filterKey);
+    };
+    rotateVinesInPlaceFnRef.current = (updates) => {
+      const lookup = new Map(updates.map((u) => [u.id, u.rotation]));
+      activeTreeGroups.forEach((tg) => {
+        if (!tg.userData?.isVine || tg.userData?.isShadeTree) return;
+        const nextDeg = lookup.get(String(tg.userData.treeId));
+        if (typeof nextDeg === 'number' && Number.isFinite(nextDeg)) {
+          tg.rotation.y = -(nextDeg * Math.PI) / 180;
+        }
+      });
     };
     focusTreeFnRef.current = (pickId, switchToOrbit = false) => {
       const anchor = treeAnchors.get(pickId);
@@ -997,7 +1101,7 @@ export default function Orchard3DView({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [terrain, trees, shadeTrees, structures, borderHedges, backgroundImageUrl]);
+  }, [terrain, treesSceneKey, shadeTrees, structures, borderHedges, northAngle, backgroundImageUrl]);
 
   const renderPollinatorLinkRow = (link: PollinationLinkAnalysis) => {
     const isPlanned = link.otherTree?.status === 'planned';
@@ -1325,6 +1429,107 @@ export default function Orchard3DView({
                 </div>
               )}
             </div>
+
+            {/* Vine / climbing plant trellis orientation control */}
+            {selectedDetails.kind === 'fruit' && isVineSpecies(selectedDetails.tree.species) && (() => {
+              const tree = selectedDetails.tree;
+              const currentDeg =
+                vineRotationDrafts[tree.id] ??
+                (typeof tree.rotation === 'number' && Number.isFinite(tree.rotation)
+                  ? Math.round(((tree.rotation % 180) + 180) % 180) % 180
+                  : 0);
+              const nearestBorderDeg =
+                tree.positionX !== undefined && tree.positionY !== undefined
+                  ? computeNearestBorderAngleDeg(tree.positionX, tree.positionY, terrain)
+                  : null;
+              return (
+                <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-950">
+                      <RotateCw className="w-3.5 h-3.5 text-emerald-700" />
+                      <span>Orientation du palissage</span>
+                    </div>
+                    <span className="text-[11px] font-mono font-bold text-emerald-800 bg-white px-1.5 py-0.5 rounded border border-emerald-200 tabular-nums">
+                      {currentDeg}°
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => applyVineRotationImmediate(tree.id, currentDeg - 15, true)}
+                      className="px-1.5 py-1 rounded-lg text-[10px] font-semibold bg-white hover:bg-emerald-100 text-stone-700 border border-stone-200 cursor-pointer shrink-0"
+                    >
+                      -15°
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={179}
+                      step={1}
+                      value={currentDeg}
+                      onChange={(e) => applyVineRotationImmediate(tree.id, Number(e.target.value), false)}
+                      onPointerUp={(e) =>
+                        applyVineRotationImmediate(tree.id, Number((e.target as HTMLInputElement).value), true)
+                      }
+                      onKeyUp={(e) =>
+                        applyVineRotationImmediate(tree.id, Number((e.target as HTMLInputElement).value), true)
+                      }
+                      className="flex-1 accent-emerald-600 cursor-pointer"
+                      aria-label="Angle du palissage en degrés"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => applyVineRotationImmediate(tree.id, currentDeg + 15, true)}
+                      className="px-1.5 py-1 rounded-lg text-[10px] font-semibold bg-white hover:bg-emerald-100 text-stone-700 border border-stone-200 cursor-pointer shrink-0"
+                    >
+                      +15°
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1">
+                    {[
+                      { deg: 0, label: '0° H' },
+                      { deg: 45, label: '45°' },
+                      { deg: 90, label: '90° V' },
+                      { deg: 135, label: '135°' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.deg}
+                        type="button"
+                        onClick={() => applyVineRotationImmediate(tree.id, preset.deg, true)}
+                        className={`py-1 rounded-lg text-[10px] font-semibold border transition-colors cursor-pointer ${
+                          currentDeg === preset.deg
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-stone-700 border-stone-200 hover:bg-emerald-50 hover:border-emerald-300'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {nearestBorderDeg !== null && (
+                    <div className="flex flex-col gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => applyVineRotationImmediate(tree.id, nearestBorderDeg, true)}
+                        className="w-full py-1.5 px-2.5 rounded-lg text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
+                      >
+                        Aligner sur le mur/bord proche ({nearestBorderDeg}°)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAlignAllVinesToBorders}
+                        className="w-full py-1 px-2.5 rounded-lg text-[10px] font-semibold bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-200 transition-colors cursor-pointer"
+                      >
+                        Aligner toutes les vignes sur leur bord
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Shade tree short note */}
             {selectedDetails.kind === 'shade' && (

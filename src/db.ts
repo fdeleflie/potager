@@ -93,6 +93,7 @@ export interface Tree {
   positionY?: number; // grid y
   spacing?: number; // wingspan in cm
   heightCm?: number; // mature height in cm (override)
+  rotation?: number; // orientation in degrees clockwise (e.g. vine trellis axis)
   rootstock?: string;
   isLocked?: boolean;
   isDeleted: boolean;
