@@ -1155,7 +1155,7 @@ export function createBadgeVisualMaterial(
   primaryLabel: string,
   colorHex: string,
   secondaryLabel?: string
-): { material: THREE.SpriteMaterial; scaleX: number; scaleY: number } {
+): { material: THREE.SpriteMaterial; scaleX: number; scaleY: number; normW: number; normH: number } {
   const cleanPrimary = (primaryLabel || 'Arbre').trim();
   const displayPrimary = cleanPrimary.length > 21 ? `${cleanPrimary.slice(0, 20)}…` : cleanPrimary;
   const cleanSecondary = (secondaryLabel || '').trim();
@@ -1231,17 +1231,24 @@ export function createBadgeVisualMaterial(
     fog: false,
   });
 
+  const baseScaleX = 3.8;
   return {
     material,
-    scaleX: 4.3,
-    scaleY: hasTwoLines ? 1.29 : 0.96,
+    scaleX: baseScaleX,
+    scaleY: baseScaleX * (h / w),
+    normW: pillW / w,
+    normH: pillH / h,
   };
 }
 
 export function createSpeciesBadgeSprite(label: string, colorHex: string): THREE.Sprite {
-  const { material, scaleX, scaleY } = createBadgeVisualMaterial(label, colorHex);
+  const { material, scaleX, scaleY, normW, normH } = createBadgeVisualMaterial(label, colorHex);
   const sprite = new THREE.Sprite(material);
   sprite.scale.set(scaleX, scaleY, 1);
+  sprite.userData.baseScaleX = scaleX;
+  sprite.userData.baseScaleY = scaleY;
+  sprite.userData.normW = normW;
+  sprite.userData.normH = normH;
   sprite.renderOrder = 20;
   return sprite;
 }

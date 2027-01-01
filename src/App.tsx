@@ -25,27 +25,46 @@ import { db } from './db';
 import { v4 as uuidv4 } from 'uuid';
 
 import { SeasonProvider } from './contexts/SeasonContext';
+import { useAccess } from './contexts/AccessContext';
+import { getFirstAllowedView } from './services/accessControl';
 
 export default function App() {
+  const {
+    isOwner,
+    isReadOnly,
+    role,
+    allowedMenus,
+    initialViewOverride,
+    initialOrchard3DPreset,
+    isMenuAllowed,
+  } = useAccess();
+
   const [currentView, setCurrentView] = useState(() => {
+    if (initialViewOverride && isMenuAllowed(initialViewOverride)) {
+      return initialViewOverride;
+    }
     try {
       const saved = localStorage.getItem('potager_home_view');
-      return saved === 'dashboard' || saved === 'journal' ? saved : 'journal';
+      const base = saved === 'dashboard' || saved === 'journal' ? saved : 'journal';
+      return getFirstAllowedView({ isOwner, role, allowedMenus, preferredView: base });
     } catch {
-      return 'journal';
+      return getFirstAllowedView({ isOwner, role, allowedMenus, preferredView: 'journal' });
     }
   });
 
   // Handle navigation with history
   const handleNavigate = (view: string, replace = false) => {
-    if (view === currentView) return;
+    const targetView = isMenuAllowed(view)
+      ? view
+      : getFirstAllowedView({ isOwner, role, allowedMenus });
+    if (targetView === currentView) return;
     
     if (replace) {
-      window.history.replaceState({ view }, '');
+      window.history.replaceState({ view: targetView }, '');
     } else {
-      window.history.pushState({ view }, '');
+      window.history.pushState({ view: targetView }, '');
     }
-    setCurrentView(view);
+    setCurrentView(targetView);
     window.scrollTo(0, 0);
   };
 
@@ -511,51 +530,68 @@ export default function App() {
   }, []);
 
   const renderView = () => {
-    if (currentView === 'dashboard') return <Dashboard setCurrentView={handleNavigate} />;
-    if (currentView === 'seedlings') return <SeedlingsList setCurrentView={handleNavigate} />;
-    if (currentView.startsWith('seedlings-filter-')) {
-      const filter = currentView.split('seedlings-filter-')[1];
+    const safeView = isMenuAllowed(currentView)
+      ? currentView
+      : getFirstAllowedView({ isOwner, role, allowedMenus });
+
+    if (safeView === 'dashboard') return <Dashboard setCurrentView={handleNavigate} />;
+    if (safeView === 'seedlings') return <SeedlingsList setCurrentView={handleNavigate} />;
+    if (safeView.startsWith('seedlings-filter-')) {
+      const filter = safeView.split('seedlings-filter-')[1];
       return <SeedlingsList setCurrentView={handleNavigate} initialFilter={filter} />;
     }
-    if (currentView === 'seedling-new') return <SeedlingForm setCurrentView={handleNavigate} onBack={handleBack} />;
-    if (currentView.startsWith('seedling-edit-')) {
-      const id = currentView.split('seedling-edit-')[1];
+    if (safeView === 'seedling-new' && !isReadOnly) return <SeedlingForm setCurrentView={handleNavigate} onBack={handleBack} />;
+    if (safeView.startsWith('seedling-edit-') && !isReadOnly) {
+      const id = safeView.split('seedling-edit-')[1];
       return <SeedlingForm setCurrentView={handleNavigate} seedlingId={id} onBack={handleBack} />;
     }
-    if (currentView.startsWith('seedling-detail-')) {
-      const id = currentView.split('seedling-detail-')[1];
+    if (safeView.startsWith('seedling-detail-')) {
+      const id = safeView.split('seedling-detail-')[1];
       return <SeedlingDetail setCurrentView={handleNavigate} seedlingId={id} onBack={handleBack} />;
     }
-    if (currentView === 'journal') return <Journal setCurrentView={handleNavigate} />;
-    if (currentView === 'config' || currentView.startsWith('config-')) {
-      const tab = currentView.startsWith('config-') ? currentView.replace('config-', '') : undefined;
+    if (safeView === 'journal') return <Journal setCurrentView={handleNavigate} />;
+    if ((safeView === 'config' || safeView.startsWith('config-')) && !isReadOnly) {
+      const tab = safeView.startsWith('config-') ? safeView.replace('config-', '') : undefined;
       return <Config onNavigate={handleNavigate} initialTab={tab} />;
     }
-    if (currentView === 'calendar') return <CalendarView setCurrentView={handleNavigate} />;
-    if (currentView === 'calendar-perpetual' || currentView === 'perpetual') {
+    if (safeView === 'calendar') return <CalendarView setCurrentView={handleNavigate} />;
+    if (safeView === 'calendar-perpetual' || safeView === 'perpetual') {
       return <CalendarView setCurrentView={handleNavigate} initialTab="perpetual" />;
     }
-    if (currentView === 'calendar-multiplications' || currentView === 'multiplications') {
+    if (safeView === 'calendar-multiplications' || safeView === 'multiplications') {
       return <CalendarView setCurrentView={handleNavigate} initialTab="multiplications" />;
     }
-    if (currentView === 'calendar-harvest-storage') {
+    if (safeView === 'calendar-harvest-storage') {
       return <CalendarView setCurrentView={handleNavigate} initialTab="harvest-storage" />;
     }
-    if (currentView === 'harvests') return <HarvestsView />;
-    if (currentView === 'tasks') return <TasksView setCurrentView={handleNavigate} />;
-    if (currentView === 'encyclopedia') return <EncyclopediaView setCurrentView={handleNavigate} />;
-    if (currentView === 'plan') return <PlanView setCurrentView={handleNavigate} />;
-    if (currentView === 'plan-potager' || currentView === 'garden-plan') {
+    if (safeView === 'harvests') return <HarvestsView />;
+    if (safeView === 'tasks') return <TasksView setCurrentView={handleNavigate} />;
+    if (safeView === 'encyclopedia') return <EncyclopediaView setCurrentView={handleNavigate} />;
+    if (safeView === 'plan') {
+      return (
+        <PlanView
+          setCurrentView={handleNavigate}
+          initialOrchard3DPreset={initialOrchard3DPreset}
+        />
+      );
+    }
+    if (safeView === 'plan-potager' || safeView === 'garden-plan') {
       return <PlanView setCurrentView={handleNavigate} initialTab="potager" />;
     }
-    if (currentView === 'orchard' || currentView === 'plan-verger') {
-      return <PlanView setCurrentView={handleNavigate} initialTab="verger" />;
+    if (safeView === 'orchard' || safeView === 'plan-verger') {
+      return (
+        <PlanView
+          setCurrentView={handleNavigate}
+          initialTab="verger"
+          initialOrchard3DPreset={initialOrchard3DPreset}
+        />
+      );
     }
-    if (currentView === 'weather' || currentView === 'weather-history') {
-      return <WeatherView setCurrentView={handleNavigate} initialTab={currentView === 'weather-history' ? 'history' : 'forecast'} />;
+    if (safeView === 'weather' || safeView === 'weather-history') {
+      return <WeatherView setCurrentView={handleNavigate} initialTab={safeView === 'weather-history' ? 'history' : 'forecast'} />;
     }
-    if (currentView === 'trash') return <Trash />;
-    if (currentView === 'backup') return <Backup />;
+    if (safeView === 'trash' && !isReadOnly) return <Trash />;
+    if (safeView === 'backup' && !isReadOnly) return <Backup />;
     
     return <Dashboard setCurrentView={handleNavigate} />;
   };
@@ -566,7 +602,7 @@ export default function App() {
         currentView={currentView} 
         setCurrentView={(view) => handleNavigate(view)}
         onBack={handleBack}
-        canGoBack={currentView !== 'dashboard'}
+        canGoBack={currentView !== 'dashboard' && allowedMenus.length > 1}
       >
         <Suspense
           fallback={

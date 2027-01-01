@@ -150,6 +150,34 @@ const idbHydrationPromises = new Map<string, Promise<any[] | null>>();
 let resolvedTargetUid: string | null = null;
 let resolvePromise: Promise<string | null> | null = null;
 let bulkOperationActive = false;
+let runtimeIsReadOnly = false;
+let runtimeIsOwner = false;
+
+export const setRuntimeAccessState = (state: {
+  targetUid: string | null;
+  isReadOnly: boolean;
+  isOwner: boolean;
+}) => {
+  runtimeIsReadOnly = state.isReadOnly;
+  runtimeIsOwner = state.isOwner;
+  if (state.targetUid) {
+    resolvedTargetUid = state.targetUid;
+    resolvePromise = Promise.resolve(state.targetUid);
+  }
+};
+
+export const isReadOnlyAccess = (): boolean => runtimeIsReadOnly;
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(dbFirebase, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
 
 export const setBulkOperationActive = (active: boolean) => {
   bulkOperationActive = active;
@@ -257,7 +285,8 @@ export const getTargetUid = async (): Promise<string | null> => {
 
   if (resolvedTargetUid) return resolvedTargetUid;
 
-  if (user.email === 'kdeleflie@gmail.com') {
+  const userEmail = (user.email || '').trim().toLowerCase();
+  if (userEmail && userEmail !== 'fdeleflie@gmail.com') {
     if (!resolvePromise) {
       resolvePromise = (async () => {
         const cachedSharedUid = (() => {
@@ -287,9 +316,9 @@ export const getTargetUid = async (): Promise<string | null> => {
             console.warn('Utilisation du UID partagé en cache (réseau lent/hors-ligne).');
             return cachedSharedUid;
           }
-          console.warn('Failed to load francois UID', e);
+          console.warn('Failed to load shared owner UID', e);
         }
-        return user.uid; // fallback
+        return null;
       })();
     }
     resolvedTargetUid = await resolvePromise;
@@ -304,6 +333,8 @@ auth.onAuthStateChanged((user) => {
   if (!user) {
     resolvedTargetUid = null;
     resolvePromise = null;
+    runtimeIsReadOnly = false;
+    runtimeIsOwner = false;
     syncedInSession.clear();
     inflightSyncs.clear();
     globalCache.clear();
@@ -518,6 +549,17 @@ export function useFirebaseData<T>(collectionName: string) {
     updateCallbacks.get(key)!.add(triggerUpdate);
 
     const syncCollectionFromServer = async (forceRefresh = false) => {
+      if (runtimeIsReadOnly && (collectionName === 'backups' || collectionName === 'expenses')) {
+        globalCache.set(key, { data: [], error: null, source: 'memory' });
+        triggerUpdate();
+        return;
+      }
+      if (!runtimeIsOwner && collectionName === 'backups') {
+        globalCache.set(key, { data: [], error: null, source: 'memory' });
+        triggerUpdate();
+        return;
+      }
+
       // 1. Hydrate from IndexedDB first (fast, supports 20MB+ backups with photos)
       if (globalCache.has(key)) {
         triggerUpdate();
@@ -681,6 +723,10 @@ export const fb = {
     return doc(dbFirebase, `users/${targetUid}/${collectionName}`, id);
   },
   add: async <T extends { id?: string }>(collectionName: string, data: T) => {
+    if (runtimeIsReadOnly) {
+      console.warn(`Read-only mode blocked fb.add on ${collectionName}`);
+      return data.id || '';
+    }
     const targetUid = await getTargetUid();
     const id = data.id || crypto.randomUUID();
     const dataToSave: any = { ...data, id, userId: targetUid || 'local' };
@@ -729,6 +775,10 @@ export const fb = {
     return id;
   },
   put: async <T extends { id: string }>(collectionName: string, data: T) => {
+    if (runtimeIsReadOnly) {
+      console.warn(`Read-only mode blocked fb.put on ${collectionName}`);
+      return data.id;
+    }
     const targetUid = await getTargetUid();
     const dataToSave: any = { ...data, userId: targetUid || 'local' };
     const cleanedData: any = {};
@@ -776,6 +826,10 @@ export const fb = {
     return data.id;
   },
   update: async (collectionName: string, id: string, data: any) => {
+    if (runtimeIsReadOnly) {
+      console.warn(`Read-only mode blocked fb.update on ${collectionName}/${id}`);
+      return;
+    }
     const targetUid = await getTargetUid();
 
     if (targetUid) {
@@ -823,6 +877,10 @@ export const fb = {
     }
   },
   delete: async (collectionName: string, id: string) => {
+    if (runtimeIsReadOnly) {
+      console.warn(`Read-only mode blocked fb.delete on ${collectionName}/${id}`);
+      return;
+    }
     const targetUid = await getTargetUid();
 
     if (targetUid) {
@@ -855,6 +913,7 @@ export const fb = {
     }
   },
   clearLocalCollection: async (collectionName: string) => {
+    if (runtimeIsReadOnly) return;
     const targetUid = await getTargetUid();
     if (!targetUid) return;
     const cacheKey = `${targetUid}_${collectionName}`;
@@ -871,6 +930,10 @@ export const fb = {
       localOnly?: boolean;
     }
   ) => {
+    if (runtimeIsReadOnly) {
+      console.warn(`Read-only mode blocked fb.batchDelete on ${collectionName}`);
+      return;
+    }
     const targetUid = await getTargetUid();
     if (!ids || ids.length === 0) return;
 
@@ -968,6 +1031,10 @@ export const fb = {
       maxBatchBytes?: number;
     }
   ): Promise<{ saved: number; failed: number; quotaHit?: boolean; errors: string[] }> => {
+    if (runtimeIsReadOnly) {
+      console.warn(`Read-only mode blocked fb.batchPut on ${collectionName}`);
+      return { saved: 0, failed: 0, errors: [] };
+    }
     const targetUid = await getTargetUid();
     if (!items || items.length === 0) return { saved: 0, failed: 0, errors: [] };
 
@@ -1436,7 +1503,9 @@ export const syncAllCollections = async (): Promise<{
 
   const allCollections = [
     ...PRIORITY_COLLECTIONS,
-    ...SECONDARY_COLLECTIONS.filter((c) => c !== 'backups'),
+    ...SECONDARY_COLLECTIONS.filter(
+      (c) => c !== 'backups' && (!runtimeIsReadOnly || c !== 'expenses')
+    ),
   ];
   let totalDocs = 0;
   const syncedCollections: string[] = [];

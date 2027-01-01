@@ -5,100 +5,211 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    function isSignedIn() { return request.auth != null; }
-    function isVerifiedEmail(email) {
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
       return isSignedIn()
         && request.auth.token.email_verified == true
-        && request.auth.token.email == email;
+        && request.auth.token.email is string;
     }
-    function isAuthorizedMember() {
-      return isVerifiedEmail('fdeleflie@gmail.com')
-        || isVerifiedEmail('kdeleflie@gmail.com');
+
+    function callerEmailLower() {
+      return request.auth.token.email.lower();
     }
-    function isAllowed(userId) {
-      return isSignedIn() && (
-        request.auth.uid == userId ||
-        isAuthorizedMember()
-      );
+
+    function isOwner() {
+      return hasVerifiedEmail() && callerEmailLower() == 'fdeleflie@gmail.com';
     }
+
     function isValidId(id) {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
+
+    function isValidEmailDocId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 160 && id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
     function isValidSharePayload() {
-      return request.resource.data.keys().hasOnly(['uid'])
-        && request.resource.data.uid is string
-        && request.resource.data.uid == request.auth.uid;
+      return incoming().keys().hasAll(['uid'])
+        && incoming().keys().hasOnly(['uid', 'kdeleflieSeeded', 'updatedAt'])
+        && incoming().uid is string
+        && incoming().uid.size() > 0
+        && incoming().uid.size() <= 128
+        && incoming().uid == request.auth.uid
+        && (!('kdeleflieSeeded' in incoming()) || incoming().kdeleflieSeeded is bool)
+        && (!('updatedAt' in incoming()) || (incoming().updatedAt is string && incoming().updatedAt.size() <= 64));
+    }
+
+    function isValidAccessGrant(grantId) {
+      return incoming().keys().hasAll(['id', 'email', 'role', 'active', 'allowedMenus', 'ownerUid', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'email', 'label', 'role', 'active', 'allowedMenus', 'defaultView', 'orchard3DPreset', 'ownerUid', 'updatedAt'])
+        && incoming().id is string
+        && incoming().id.size() >= 5
+        && incoming().id.size() <= 160
+        && incoming().id == grantId
+        && isValidEmailDocId(grantId)
+        && incoming().email is string
+        && incoming().email.size() >= 5
+        && incoming().email.size() <= 160
+        && incoming().email == grantId
+        && (!('label' in incoming()) || (incoming().label is string && incoming().label.size() <= 80))
+        && incoming().role in ['readonly', 'full']
+        && incoming().active is bool
+        && incoming().allowedMenus is list
+        && incoming().allowedMenus.size() <= 16
+        && (incoming().allowedMenus.size() == 0 || incoming().allowedMenus[0] is string)
+        && (!('defaultView' in incoming()) || (incoming().defaultView is string && incoming().defaultView.size() <= 40))
+        && (!('orchard3DPreset' in incoming()) || incoming().orchard3DPreset is map)
+        && incoming().ownerUid is string
+        && incoming().ownerUid.size() > 0
+        && incoming().ownerUid.size() <= 128
+        && incoming().ownerUid == request.auth.uid
+        && incoming().updatedAt is string
+        && incoming().updatedAt.size() > 0
+        && incoming().updatedAt.size() <= 64;
+    }
+
+    function isLegacyDefaultKdeleflie() {
+      return hasVerifiedEmail()
+        && callerEmailLower() == 'kdeleflie@gmail.com'
+        && !exists(/databases/$(database)/documents/access_grants/kdeleflie@gmail.com)
+        && (
+          !exists(/databases/$(database)/documents/public_shares/fdeleflie) ||
+          !('kdeleflieSeeded' in get(/databases/$(database)/documents/public_shares/fdeleflie).data) ||
+          get(/databases/$(database)/documents/public_shares/fdeleflie).data.kdeleflieSeeded != true
+        );
+    }
+
+    function hasActiveAccessGrant() {
+      return hasVerifiedEmail() && (
+        (
+          exists(/databases/$(database)/documents/access_grants/$(callerEmailLower())) &&
+          get(/databases/$(database)/documents/access_grants/$(callerEmailLower())).data.active == true
+        ) ||
+        isLegacyDefaultKdeleflie()
+      );
+    }
+
+    function hasFullAccessGrant() {
+      return hasVerifiedEmail()
+        && exists(/databases/$(database)/documents/access_grants/$(callerEmailLower()))
+        && get(/databases/$(database)/documents/access_grants/$(callerEmailLower())).data.active == true
+        && get(/databases/$(database)/documents/access_grants/$(callerEmailLower())).data.role == 'full';
+    }
+
+    function isTargetOwnerSpace(userId) {
+      return isValidId(userId)
+        && exists(/databases/$(database)/documents/public_shares/fdeleflie)
+        && get(/databases/$(database)/documents/public_shares/fdeleflie).data.uid == userId;
+    }
+
+    function canReadGarden(userId) {
+      return isOwner() || (
+        isTargetOwnerSpace(userId) && hasActiveAccessGrant()
+      );
+    }
+
+    function canWriteGarden(userId) {
+      return (isOwner() && request.auth.uid == userId) || (
+        isTargetOwnerSpace(userId) && hasFullAccessGrant()
+      );
     }
 
     match /public_shares/{shareId} {
-      allow get: if isAuthorizedMember() && isValidId(shareId);
+      allow get: if shareId == 'fdeleflie' && (isOwner() || hasActiveAccessGrant());
       allow list: if false;
-      allow create, update: if shareId == 'fdeleflie'
-        && isVerifiedEmail('fdeleflie@gmail.com')
+      allow create: if shareId == 'fdeleflie'
+        && isOwner()
         && isValidSharePayload();
+      allow update: if shareId == 'fdeleflie'
+        && isOwner()
+        && isValidSharePayload()
+        && incoming().uid == existing().uid;
       allow delete: if false;
+    }
+
+    match /access_grants/{grantId} {
+      allow get: if isOwner() || (hasVerifiedEmail() && callerEmailLower() == grantId);
+      allow list: if isOwner();
+      allow create: if isOwner() && isValidAccessGrant(grantId);
+      allow update: if isOwner()
+        && isValidAccessGrant(grantId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().email == existing().email
+        && incoming().id == existing().id;
+      allow delete: if isOwner() && isValidEmailDocId(grantId);
     }
 
     match /users/{userId} {
       match /seasons/{seasonId} {
-        allow get: if isAllowed(userId) && isValidId(seasonId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(seasonId);
+        allow get: if canReadGarden(userId) && isValidId(seasonId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(seasonId);
       }
       match /seedlings/{seedlingId} {
-        allow get: if isAllowed(userId) && isValidId(seedlingId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(seedlingId);
+        allow get: if canReadGarden(userId) && isValidId(seedlingId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(seedlingId);
       }
       match /journal/{journalId} {
-        allow get: if isAllowed(userId) && isValidId(journalId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(journalId);
+        allow get: if canReadGarden(userId) && isValidId(journalId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(journalId);
       }
       match /config/{configId} {
-        allow get: if isAllowed(userId) && isValidId(configId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(configId);
+        allow get: if canReadGarden(userId) && isValidId(configId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(configId);
       }
       match /trees/{treeId} {
-        allow get: if isAllowed(userId) && isValidId(treeId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(treeId);
+        allow get: if canReadGarden(userId) && isValidId(treeId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(treeId);
       }
       match /structures/{structureId} {
-        allow get: if isAllowed(userId) && isValidId(structureId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(structureId);
+        allow get: if canReadGarden(userId) && isValidId(structureId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(structureId);
       }
       match /tasks/{taskId} {
-        allow get: if isAllowed(userId) && isValidId(taskId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(taskId);
+        allow get: if canReadGarden(userId) && isValidId(taskId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(taskId);
       }
       match /encyclopedia/{encyclopediaId} {
-        allow get: if isAllowed(userId) && isValidId(encyclopediaId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(encyclopediaId);
+        allow get: if canReadGarden(userId) && isValidId(encyclopediaId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(encyclopediaId);
       }
       match /healthIssues/{healthId} {
-        allow get: if isAllowed(userId) && isValidId(healthId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(healthId);
+        allow get: if canReadGarden(userId) && isValidId(healthId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(healthId);
       }
       match /expenses/{expenseId} {
-        allow get: if isAllowed(userId) && isValidId(expenseId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(expenseId);
+        allow get: if canWriteGarden(userId) && isValidId(expenseId);
+        allow list: if canWriteGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(expenseId);
       }
       match /backups/{backupId} {
-        allow get: if isAllowed(userId) && isValidId(backupId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(backupId);
+        allow get: if isOwner() && request.auth.uid == userId && isValidId(backupId);
+        allow list: if isOwner() && request.auth.uid == userId;
+        allow create, update, delete: if isOwner() && request.auth.uid == userId && isValidId(backupId);
       }
       match /perpetualTasks/{taskId} {
-        allow get: if isAllowed(userId) && isValidId(taskId);
-        allow list: if isAllowed(userId);
-        allow create, update, delete: if isAllowed(userId) && isValidId(taskId);
+        allow get: if canReadGarden(userId) && isValidId(taskId);
+        allow list: if canReadGarden(userId);
+        allow create, update, delete: if canWriteGarden(userId) && isValidId(taskId);
       }
     }
   }

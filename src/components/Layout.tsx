@@ -22,6 +22,9 @@ import {
 } from '../backupService';
 import { getAllIdbCollectionsForUid } from '../services/localCacheDb';
 import { useSeason } from '../contexts/SeasonContext';
+import { useAccess } from '../contexts/AccessContext';
+import { useAuth } from '../main';
+import { Eye, LogOut } from 'lucide-react';
 import { NewSeasonModal } from './NewSeasonModal';
 
 interface SidebarProps {
@@ -31,9 +34,12 @@ interface SidebarProps {
 
 export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
   const { seasons, currentSeasonId, setCurrentSeasonId, isLoading } = useSeason();
+  const { isReadOnly, isMenuAllowed, userEmail, grant } = useAccess();
+  const { logout } = useAuth();
   const [isCreateSeasonModalOpen, setIsCreateSeasonModalOpen] = useState(false);
 
   const handleOpenCreateModal = () => {
+    if (isReadOnly) return;
     setIsCreateSeasonModalOpen(true);
   };
 
@@ -50,7 +56,7 @@ export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
     { id: 'config', label: 'Configuration', icon: Settings },
     { id: 'backup', label: 'Sauvegarde', icon: Save },
     { id: 'trash', label: 'Corbeille', icon: Trash2 },
-  ];
+  ].filter((item) => isMenuAllowed(item.id));
 
   return (
     <div className="w-40 bg-stone-900 text-stone-300 flex flex-col h-full">
@@ -59,6 +65,12 @@ export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
           <Sprout className="w-4 h-4" />
           PotagerApp
         </h1>
+        {isReadOnly && (
+          <div className="mb-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/30 text-sky-300 text-[10px] font-semibold">
+            <Eye className="w-3 h-3 shrink-0" />
+            <span>Lecture seule</span>
+          </div>
+        )}
         {!isLoading && seasons.length > 0 && (
           <div className="flex items-center gap-1">
             <select
@@ -77,21 +89,23 @@ export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
               {seasons.map(s => (
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
-              <option value="__new__">+ Nouvelle saison...</option>
+              {!isReadOnly && <option value="__new__">+ Nouvelle saison...</option>}
             </select>
-            <button
-              id="sidebar-add-season-btn"
-              type="button"
-              onClick={handleOpenCreateModal}
-              className="p-1 text-stone-400 hover:text-emerald-400 hover:bg-stone-800 rounded transition-colors flex-shrink-0"
-              title="Créer une nouvelle saison"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
+            {!isReadOnly && (
+              <button
+                id="sidebar-add-season-btn"
+                type="button"
+                onClick={handleOpenCreateModal}
+                className="p-1 text-stone-400 hover:text-emerald-400 hover:bg-stone-800 rounded transition-colors flex-shrink-0"
+                title="Créer une nouvelle saison"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         )}
       </div>
-      <nav className="flex-1 px-1.5 space-y-0.5">
+      <nav className="flex-1 px-1.5 space-y-0.5 overflow-y-auto">
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = currentView === item.id ||
@@ -124,14 +138,29 @@ export function Sidebar({ currentView, setCurrentView }: SidebarProps) {
           );
         })}
       </nav>
-      <div className="p-1.5 text-[8px] text-stone-500 text-center">
-        Gestion de semis v1.0
+      <div className="p-2 border-t border-stone-800/80 space-y-1.5">
+        {userEmail && (
+          <div className="text-[9px] text-stone-400 truncate px-1" title={userEmail}>
+            {grant?.label ? `${grant.label} (${userEmail})` : userEmail}
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => void logout()}
+          className="w-full flex items-center justify-center gap-1.5 px-2 py-1 rounded-lg bg-stone-800/80 hover:bg-stone-800 text-stone-300 hover:text-white text-[10px] font-medium transition-colors cursor-pointer"
+          title="Se déconnecter ou changer de compte Google"
+        >
+          <LogOut className="w-3 h-3" />
+          <span>Déconnexion</span>
+        </button>
       </div>
 
-      <NewSeasonModal
-        isOpen={isCreateSeasonModalOpen}
-        onClose={() => setIsCreateSeasonModalOpen(false)}
-      />
+      {!isReadOnly && (
+        <NewSeasonModal
+          isOpen={isCreateSeasonModalOpen}
+          onClose={() => setIsCreateSeasonModalOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -532,6 +561,7 @@ interface LayoutProps {
 }
 
 export function Layout({ children, currentView, setCurrentView, onBack, canGoBack }: LayoutProps) {
+  const { isReadOnly, isMenuAllowed } = useAccess();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [quotaStats, setQuotaStats] = useState<QuotaStats>(getFirebaseQuotaStats);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -681,7 +711,7 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
 
         <div className="max-w-6xl mx-auto w-full pb-16 lg:pb-6">
           <QuotaBanner />
-          <ManualExportReminderBanner setCurrentView={setCurrentView} />
+          {!isReadOnly && <ManualExportReminderBanner setCurrentView={setCurrentView} />}
           {children}
         </div>
       </main>
@@ -696,11 +726,14 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
           currentView === 'multiplications' ||
           currentView === 'calendar-harvest-storage';
 
-        if (isJournalView && isCalendarView) return null;
+        const showCalendarBtn = !isCalendarView && isMenuAllowed('calendar');
+        const showJournalBtns = !isReadOnly && !isJournalView && isMenuAllowed('journal');
+
+        if (!showCalendarBtn && !showJournalBtns) return null;
 
         return (
           <div className="fixed bottom-4 right-4 z-40 flex items-center gap-2 print:hidden">
-            {!isCalendarView && (
+            {showCalendarBtn && (
               <button
                 type="button"
                 onClick={() => setCurrentView('calendar')}
@@ -711,7 +744,7 @@ export function Layout({ children, currentView, setCurrentView, onBack, canGoBac
                 <span>Calendriers</span>
               </button>
             )}
-            {!isJournalView && (
+            {showJournalBtns && (
               <>
                 <button
                   type="button"

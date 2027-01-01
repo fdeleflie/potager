@@ -10,6 +10,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { printElement } from '../utils/common';
 import { getDistinctColor } from '../utils/common';
 import { NewSeasonModal } from '../components/NewSeasonModal';
+import { useAccess } from '../contexts/AccessContext';
 
 // Default spacing in cm for various vegetables
 const VEGETABLE_SPACING: Record<string, number> = {
@@ -100,6 +101,7 @@ export const normalizeName = (name: string | undefined | null) => {
 };
 
 export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string) => void }) {
+  const { isReadOnly, isMenuAllowed } = useAccess();
   const { data: rawConfig, error: configError } = useFirebaseData<any>('config');
   const zones = useMemo(() => rawConfig?.filter((z:any) => z.type === 'zone').sort((a:any, b:any) => String(a.value).localeCompare(String(b.value), undefined, { numeric: true, sensitivity: 'base' })) || [], [rawConfig]);
   const terrains = useMemo(() => rawConfig?.filter((t:any) => t.type === 'terrain').sort((a:any, b:any) => String(a.value).localeCompare(String(b.value), undefined, { numeric: true, sensitivity: 'base' })) || [], [rawConfig]);
@@ -627,6 +629,12 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
   };
 
   const handleMouseUp = async (e: React.MouseEvent) => {
+    if (isReadOnly) {
+      setDraggingPlant(null);
+      setDraggingStructureId(null);
+      setIsActuallyDragging(false);
+      return;
+    }
     if (draggingPlant && containerRef.current) {
       if (isActuallyDragging) {
         const rect = containerRef.current.getBoundingClientRect();
@@ -688,7 +696,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
   };
 
   const handlePlantMouseDown = (e: React.MouseEvent, seedlingId: string, positionIndex: number) => {
-    if (isAddingStructure || selectedSeedlingId) return; // Allow placing over plants
+    if (isReadOnly || isAddingStructure || selectedSeedlingId) return; // Allow placing over plants
     e.stopPropagation();
     if (e.button !== 0) return; // Only left click
     setDraggingPlant({ seedlingId, positionIndex });
@@ -697,7 +705,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
 
   const handleRemovePlant = (e: React.MouseEvent, seedlingId: string, x: number, y: number) => {
     e.stopPropagation(); // Prevent canvas click
-    if (draggingPlant) return; // Don't trigger click if dragging
+    if (isReadOnly || draggingPlant) return; // Don't trigger click if dragging
     const existingSeedling = seedlings.find(s => s.id === seedlingId);
     if (!existingSeedling) return;
 
@@ -724,7 +732,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
   };
 
   const handleStructureClick = (e: React.MouseEvent, structureId: string) => {
-    if (isAddingStructure || selectedSeedlingId) return;
+    if (isReadOnly || isAddingStructure || selectedSeedlingId) return;
     e.stopPropagation();
     // Allow opening the editor even if draggingStructureId is set,
     // as long as we are not actually dragging (isActuallyDragging is false)
@@ -928,6 +936,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
               </optgroup>
             </select>
 
+            {!isReadOnly && (
             <button 
               onClick={handleNewSeason}
               className="px-3 py-2 text-sm font-medium rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors whitespace-nowrap h-[40px] cursor-pointer"
@@ -935,6 +944,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
             >
               Nouvelle saison
             </button>
+            )}
 
             <div className="flex items-center gap-2 bg-white rounded-lg border border-stone-200 px-2.5 py-1 h-[40px]">
               <span className="text-xs text-stone-500 font-medium whitespace-nowrap hidden sm:inline">Échelle impression:</span>
@@ -951,6 +961,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
               </select>
             </div>
 
+            {isMenuAllowed('encyclopedia') && (
             <button 
               onClick={() => setCurrentView?.('encyclopedia')}
               className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors h-[40px] cursor-pointer"
@@ -959,6 +970,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
               <BookOpen className="w-4 h-4" />
               <span className="text-sm font-medium hidden xl:inline">Guide</span>
             </button>
+            )}
 
             <button 
               onClick={() => printElement('garden-plan-print-area', `Plan du Potager - ${selectedZone?.value}`, printScale)}
@@ -1042,6 +1054,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
                 </div>
               ))}
             </div>
+            {!isReadOnly && (
             <button
               onClick={() => {
                 setIsAddingStructure(!isAddingStructure);
@@ -1056,6 +1069,7 @@ export function GardenPlan({ setCurrentView }: { setCurrentView?: (view: string)
               <Home className="w-4 h-4" />
               {isAddingStructure ? 'Annuler l\'ajout' : 'Ajouter un élément fixe'}
             </button>
+            )}
           </div>
 
           <div className="print:block hidden mb-8">

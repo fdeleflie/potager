@@ -55,6 +55,7 @@ import {
   createOrchardTextureSet,
   OrchardTextureSet,
 } from './textures';
+import { Orchard3DPreset } from '../../services/accessControl';
 
 export interface Orchard3DViewProps {
   terrainName: string;
@@ -67,6 +68,8 @@ export interface Orchard3DViewProps {
   backgroundImageUrl?: string;
   config?: ConfigItem[];
   encyclopedia?: any[];
+  isReadOnly?: boolean;
+  initialPreset?: Orchard3DPreset;
   onUpdateTreeRotations?: (updates: Array<{ id: string; rotation: number }>) => void;
   onClose: () => void;
 }
@@ -108,6 +111,9 @@ const _arcStart = new THREE.Vector3();
 const _arcEnd = new THREE.Vector3();
 const _arcMid = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
+const _labelProj = new THREE.Vector3();
+const _labelCamPos = new THREE.Vector3();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -244,29 +250,47 @@ export default function Orchard3DView({
   backgroundImageUrl,
   config = [],
   encyclopedia = [],
+  isReadOnly = false,
+  initialPreset,
   onUpdateTreeRotations,
   onClose,
 }: Orchard3DViewProps) {
+  const initCameraMode: 'orbit' | 'walk' =
+    initialPreset?.cameraMode === 'walk' ? 'walk' : 'orbit';
+  const initGrowthMode: 'adult' | 'young' =
+    initialPreset?.growthMode === 'young' ? 'young' : 'adult';
+  const initSeason: OrchardSeason =
+    initialPreset?.season === 'spring' ||
+    initialPreset?.season === 'summer' ||
+    initialPreset?.season === 'autumn' ||
+    initialPreset?.season === 'winter'
+      ? initialPreset.season
+      : 'summer';
+  const initShowLabels = Boolean(initialPreset?.showLabels);
+  const initShowVarieties = Boolean(initialPreset?.showVarieties);
+  const initShowCatalogRings = Boolean(initialPreset?.showCatalogRings);
+  const initShowLegend = Boolean(initialPreset?.showLegend);
+
   const mountRef = useRef<HTMLDivElement>(null);
-  const [cameraMode, setCameraMode] = useState<'orbit' | 'walk'>('orbit');
-  const [growthMode, setGrowthMode] = useState<'adult' | 'young'>('adult');
-  const [season, setSeason] = useState<OrchardSeason>('summer');
+  const [cameraMode, setCameraMode] = useState<'orbit' | 'walk'>(initCameraMode);
+  const [growthMode, setGrowthMode] = useState<'adult' | 'young'>(initGrowthMode);
+  const [season, setSeason] = useState<OrchardSeason>(initSeason);
   const [showBgImage, setShowBgImage] = useState<boolean>(false);
-  const [showLabels, setShowLabels] = useState<boolean>(false);
-  const [showVarieties, setShowVarieties] = useState<boolean>(false);
-  const [showCatalogRings, setShowCatalogRings] = useState<boolean>(false);
-  const [showLegend, setShowLegend] = useState<boolean>(false);
+  const [showLabels, setShowLabels] = useState<boolean>(initShowLabels);
+  const [showVarieties, setShowVarieties] = useState<boolean>(initShowVarieties);
+  const [showCatalogRings, setShowCatalogRings] = useState<boolean>(initShowCatalogRings);
+  const [showLegend, setShowLegend] = useState<boolean>(initShowLegend);
   const [activeSpeciesFilter, setActiveSpeciesFilter] = useState<string | null>(null);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
   const [selectedPick, setSelectedPick] = useState<SelectedPick | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
 
-  const cameraModeRef = useRef<'orbit' | 'walk'>('orbit');
+  const cameraModeRef = useRef<'orbit' | 'walk'>(initCameraMode);
   const selectedPickRef = useRef<SelectedPick | null>(null);
-  const showLabelsRef = useRef<boolean>(false);
-  const showVarietiesRef = useRef<boolean>(false);
-  const showCatalogRingsRef = useRef<boolean>(false);
-  const seasonRef = useRef<OrchardSeason>('summer');
+  const showLabelsRef = useRef<boolean>(initShowLabels);
+  const showVarietiesRef = useRef<boolean>(initShowVarieties);
+  const showCatalogRingsRef = useRef<boolean>(initShowCatalogRings);
+  const seasonRef = useRef<OrchardSeason>(initSeason);
   const activeSpeciesFilterRef = useRef<string | null>(null);
   const compassDialRef = useRef<HTMLDivElement>(null);
   const resetViewFnRef = useRef<(() => void) | null>(null);
@@ -452,6 +476,7 @@ export default function Orchard3DView({
 
   const applyVineRotationImmediate = useCallback(
     (treeId: string, rawDeg: number, persist: boolean) => {
+      if (isReadOnly) return;
       const deg = Math.round(((rawDeg % 180) + 180) % 180) % 180;
       setVineRotationDrafts((prev) => ({ ...prev, [treeId]: deg }));
       rotateVinesInPlaceFnRef.current?.([{ id: treeId, rotation: deg }]);
@@ -459,10 +484,11 @@ export default function Orchard3DView({
         onUpdateTreeRotations([{ id: treeId, rotation: deg }]);
       }
     },
-    [onUpdateTreeRotations]
+    [isReadOnly, onUpdateTreeRotations]
   );
 
   const handleAlignAllVinesToBorders = useCallback(() => {
+    if (isReadOnly) return;
     const updates: Array<{ id: string; rotation: number }> = [];
     const nextDrafts: Record<string, number> = {};
     trees.forEach(({ tree }) => {
@@ -477,7 +503,7 @@ export default function Orchard3DView({
     setVineRotationDrafts((prev) => ({ ...prev, ...nextDrafts }));
     rotateVinesInPlaceFnRef.current?.(updates);
     onUpdateTreeRotations?.(updates);
-  }, [trees, terrain, onUpdateTreeRotations]);
+  }, [isReadOnly, trees, terrain, onUpdateTreeRotations]);
 
   useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
@@ -740,11 +766,28 @@ export default function Orchard3DView({
 
     let activeTreeGroups: THREE.Group[] = [];
     let activeLabelsGroup: THREE.Group | null = null;
+    let needsInstantLabelLayout = true;
     const mutedTintColor = new THREE.Color(0xbac0b5);
     const badgeMaterialCache = new Map<
       string,
-      { material: THREE.SpriteMaterial; scaleX: number; scaleY: number }
+      { material: THREE.SpriteMaterial; scaleX: number; scaleY: number; normW: number; normH: number }
     >();
+
+    // Shared single-draw-call hairline leader stems connecting lifted badges down to their tree crowns
+    const labelLeaderGeom = new THREE.BufferGeometry();
+    let labelLeaderPositions = new Float32Array(0);
+    const labelLeaderMat = new THREE.LineBasicMaterial({
+      color: 0x334155,
+      transparent: true,
+      opacity: 0.42,
+      depthTest: false,
+      fog: false,
+    });
+    const labelLeadersLine = new THREE.LineSegments(labelLeaderGeom, labelLeaderMat);
+    labelLeadersLine.frustumCulled = false;
+    labelLeadersLine.renderOrder = 19;
+    labelLeadersLine.visible = false;
+    scene.add(labelLeadersLine);
 
     const getCachedBadgeVisual = (
       primary: string,
@@ -810,10 +853,15 @@ export default function Orchard3DView({
               }
               sprite.material = cached.material;
             }
+            sprite.userData.baseScaleX = cached.scaleX;
+            sprite.userData.baseScaleY = cached.scaleY;
+            sprite.userData.normW = cached.normW;
+            sprite.userData.normH = cached.normH;
             sprite.scale.set(cached.scaleX, cached.scaleY, 1);
           });
         }
       }
+      needsInstantLabelLayout = true;
 
       activeTreeGroups.forEach((group) => {
         const isMatch = !filterKey || group.userData?.speciesKey === filterKey;
@@ -1185,6 +1233,210 @@ export default function Orchard3DView({
 
       let lastCompassDeg = NaN;
 
+      interface LabelLayoutItem {
+        sprite: THREE.Sprite;
+        dCam: number;
+        sx: number;
+        sy: number;
+        wPx: number;
+        hPx: number;
+        pxPerMeter: number;
+        worldScaleY: number;
+        normH: number;
+        isSelected: boolean;
+        baseX: number;
+        baseY: number;
+        baseZ: number;
+        crownY: number;
+      }
+      const labelLayoutItems: LabelLayoutItem[] = [];
+      const placedBoxes: Array<{ sx: number; sy: number; hw: number; hh: number }> = [];
+
+      const updateDynamicLabels = (delta: number, instant: boolean) => {
+        if (!activeLabelsGroup || !activeLabelsGroup.visible) {
+          labelLeadersLine.visible = false;
+          return;
+        }
+
+        const viewW = container.clientWidth || window.innerWidth;
+        const viewH = container.clientHeight || window.innerHeight;
+        if (viewW <= 0 || viewH <= 0) {
+          labelLeadersLine.visible = false;
+          return;
+        }
+
+        camera.updateMatrixWorld();
+        _camUp.setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+        const halfFovTan = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+        const selectedId =
+          selectedPickRef.current && !selectedPickRef.current.isShadeTree
+            ? selectedPickRef.current.id
+            : null;
+
+        labelLayoutItems.length = 0;
+
+        for (let i = 0; i < activeLabelsGroup.children.length; i++) {
+          const sprite = activeLabelsGroup.children[i] as THREE.Sprite;
+          if (!sprite.visible) continue;
+
+          const baseX = Number(sprite.userData?.baseX ?? sprite.position.x);
+          const baseY = Number(sprite.userData?.baseY ?? sprite.position.y);
+          const baseZ = Number(sprite.userData?.baseZ ?? sprite.position.z);
+          const crownY = Number(sprite.userData?.crownY ?? Math.max(0.5, baseY - 0.45));
+          const baseScaleX = Number(sprite.userData?.baseScaleX) || 3.8;
+          const baseScaleY = Number(sprite.userData?.baseScaleY) || 1.14;
+          const normW = Number(sprite.userData?.normW) || 0.72;
+          const normH = Number(sprite.userData?.normH) || 0.78;
+
+          _labelCamPos.set(baseX, baseY, baseZ).applyMatrix4(camera.matrixWorldInverse);
+          const dCam = -_labelCamPos.z;
+          if (dCam <= 0.6) {
+            sprite.userData.smoothLiftPx = 0;
+            continue;
+          }
+
+          _labelProj.set(baseX, baseY, baseZ).project(camera);
+          if (Math.abs(_labelProj.x) > 1.35 || Math.abs(_labelProj.y) > 1.35 || _labelProj.z > 1) {
+            sprite.userData.smoothLiftPx = 0;
+            continue;
+          }
+
+          const sx = (_labelProj.x * 0.5 + 0.5) * viewW;
+          const sy = (-_labelProj.y * 0.5 + 0.5) * viewH;
+
+          // Distance-adaptive scale: compact foreground pills, legible distant pills
+          const distMul = THREE.MathUtils.clamp(Math.pow(dCam / 22, 0.75), 0.44, 1.72);
+          const isSelected = selectedId !== null && sprite.userData?.treeId === selectedId;
+          const selBoost = isSelected ? 1.12 : 1.0;
+          const worldScaleX = baseScaleX * distMul * selBoost;
+          const worldScaleY = baseScaleY * distMul * selBoost;
+
+          sprite.scale.set(worldScaleX, worldScaleY, 1);
+
+          const pxPerMeter = viewH / (2 * dCam * halfFovTan);
+          const wPx = worldScaleX * normW * pxPerMeter;
+          const hPx = worldScaleY * normH * pxPerMeter;
+
+          labelLayoutItems.push({
+            sprite,
+            dCam,
+            sx,
+            sy,
+            wPx,
+            hPx,
+            pxPerMeter,
+            worldScaleY,
+            normH,
+            isSelected,
+            baseX,
+            baseY,
+            baseZ,
+            crownY,
+          });
+        }
+
+        if (labelLayoutItems.length === 0) {
+          labelLeadersLine.visible = false;
+          return;
+        }
+
+        // Deterministic front-to-back / bottom-to-top sort (selected badge always anchored first)
+        labelLayoutItems.sort((a, b) => {
+          if (a.isSelected !== b.isSelected) return a.isSelected ? -1 : 1;
+          if (Math.abs(a.dCam - b.dCam) > 0.35) return a.dCam - b.dCam;
+          if (Math.abs(b.sy - a.sy) > 2) return b.sy - a.sy;
+          return a.sx - b.sx;
+        });
+
+        const requiredFloats = labelLayoutItems.length * 6;
+        if (labelLeaderPositions.length < requiredFloats) {
+          labelLeaderPositions = new Float32Array(requiredFloats);
+          const attr = new THREE.BufferAttribute(labelLeaderPositions, 3);
+          attr.setUsage(THREE.DynamicDrawUsage);
+          labelLeaderGeom.setAttribute('position', attr);
+        }
+
+        placedBoxes.length = 0;
+        const padX = 5;
+        const padY = 4;
+        const maxLiftPx = Math.min(230, viewH * 0.35);
+        const smoothAlpha = instant ? 1 : Math.min(1, delta * 14);
+        let leaderFloatIdx = 0;
+
+        for (let i = 0; i < labelLayoutItems.length; i++) {
+          const item = labelLayoutItems[i];
+          const hw = item.wPx * 0.5 + padX;
+          const hh = item.hPx * 0.5 + padY;
+
+          let targetSy = item.sy;
+          for (let pass = 0; pass < 10; pass++) {
+            let bumped = false;
+            for (let j = 0; j < placedBoxes.length; j++) {
+              const p = placedBoxes[j];
+              if (
+                Math.abs(item.sx - p.sx) < hw + p.hw &&
+                Math.abs(targetSy - p.sy) < hh + p.hh
+              ) {
+                const nextSy = p.sy - (p.hh + hh);
+                if (nextSy < targetSy) {
+                  targetSy = nextSy;
+                  bumped = true;
+                }
+              }
+            }
+            if (!bumped) break;
+          }
+
+          const targetLiftPx = THREE.MathUtils.clamp(item.sy - targetSy, 0, maxLiftPx);
+          const prevLiftPx = Number(item.sprite.userData.smoothLiftPx) || 0;
+          const liftPx =
+            smoothAlpha >= 0.99
+              ? targetLiftPx
+              : prevLiftPx + (targetLiftPx - prevLiftPx) * smoothAlpha;
+          item.sprite.userData.smoothLiftPx = liftPx;
+
+          placedBoxes.push({
+            sx: item.sx,
+            sy: item.sy - targetLiftPx,
+            hw,
+            hh,
+          });
+
+          const liftM = liftPx / item.pxPerMeter;
+          item.sprite.position.set(
+            item.baseX + _camUp.x * liftM,
+            item.baseY + _camUp.y * liftM,
+            item.baseZ + _camUp.z * liftM
+          );
+          item.sprite.renderOrder = item.isSelected
+            ? 40
+            : 20 + Math.max(0, Math.min(18, Math.round(18 - item.dCam * 0.2)));
+
+          if (liftPx > 5) {
+            const pillBottomOffsetM = item.worldScaleY * item.normH * 0.45;
+            labelLeaderPositions[leaderFloatIdx++] = item.baseX;
+            labelLeaderPositions[leaderFloatIdx++] = item.crownY;
+            labelLeaderPositions[leaderFloatIdx++] = item.baseZ;
+            labelLeaderPositions[leaderFloatIdx++] =
+              item.sprite.position.x - _camUp.x * pillBottomOffsetM;
+            labelLeaderPositions[leaderFloatIdx++] =
+              item.sprite.position.y - _camUp.y * pillBottomOffsetM;
+            labelLeaderPositions[leaderFloatIdx++] =
+              item.sprite.position.z - _camUp.z * pillBottomOffsetM;
+          }
+        }
+
+        const vertCount = leaderFloatIdx / 3;
+        if (vertCount > 0) {
+          const posAttr = labelLeaderGeom.getAttribute('position') as THREE.BufferAttribute;
+          posAttr.needsUpdate = true;
+          labelLeaderGeom.setDrawRange(0, vertCount);
+          labelLeadersLine.visible = true;
+        } else {
+          labelLeadersLine.visible = false;
+        }
+      };
+
       const tick = () => {
       if (disposed) return;
       const delta = Math.min(0.05, clock.getDelta());
@@ -1245,6 +1497,10 @@ export default function Orchard3DView({
         camera.lookAt(_lookTarget);
       }
 
+      // Dynamic distance scaling + screen-space anti-overlap staggering for species/variety badges
+      updateDynamicLabels(delta, needsInstantLabelLayout);
+      needsInstantLabelLayout = false;
+
       // Update live 3D HUD compass rotation directly on DOM ref (zero React re-renders)
       if (compassDialRef.current) {
         camera.getWorldDirection(_camDir);
@@ -1284,6 +1540,9 @@ export default function Orchard3DView({
       window.removeEventListener('resize', onResize);
       controls.dispose();
       clearAndDisposeGroup(selectionOverlayGroup);
+      scene.remove(labelLeadersLine);
+      labelLeaderGeom.dispose();
+      labelLeaderMat.dispose();
       if (currentGroup) disposeObjectTree(currentGroup);
       if (cardinalGroup) disposeObjectTree(cardinalGroup);
       disposeObjectTree(skyDome);
@@ -1380,6 +1639,7 @@ export default function Orchard3DView({
             <div className="text-[11px] text-stone-500">
               {trees.length} arbre{trees.length > 1 ? 's' : ''} · {structures.length + borderHedges.length} structure
               {structures.length + borderHedges.length > 1 ? 's' : ''}
+              {isReadOnly ? ' · Lecture seule' : ''}
             </div>
           </div>
         </div>
@@ -1701,8 +1961,8 @@ export default function Orchard3DView({
               )}
             </div>
 
-            {/* Vine / climbing plant trellis orientation control */}
-            {selectedDetails.kind === 'fruit' && isVineSpecies(selectedDetails.tree.species) && (() => {
+            {/* Vine / climbing plant trellis orientation control (hidden in read-only mode) */}
+            {!isReadOnly && selectedDetails.kind === 'fruit' && isVineSpecies(selectedDetails.tree.species) && (() => {
               const tree = selectedDetails.tree;
               const currentDeg =
                 vineRotationDrafts[tree.id] ??

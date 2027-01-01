@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, ReactNode } from 'react';
 import { db, Season } from '../db';
+import { isReadOnlyAccess } from '../hooks/useFirebaseData';
 
 interface SeasonContextType {
   seasons: Season[];
@@ -45,6 +46,12 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
       }
       
       if (!allSeasons || allSeasons.length === 0) {
+        if (isReadOnlyAccess()) {
+          const fallback = { id: 'season-2025-2026', name: 'Saison 2025/2026', startDate: new Date().toISOString() };
+          setSeasons([fallback]);
+          setCurrentSeasonId(fallback.id);
+          return;
+        }
         // Migration/Initialization
         try {
           const newSeasonId = await db.seasons.add({
@@ -86,8 +93,8 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        // Clean up duplicate season records from Firestore in the background
-        if (duplicatesToDelete.length > 0) {
+        // Clean up duplicate season records from Firestore in the background (owner/write mode only)
+        if (duplicatesToDelete.length > 0 && !isReadOnlyAccess()) {
           for (const dupId of duplicatesToDelete) {
             try {
               await db.seasons.delete(dupId);

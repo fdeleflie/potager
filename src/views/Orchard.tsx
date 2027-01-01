@@ -2,6 +2,8 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, Tree, Note, NoteUpdate, Structure, ConfigItem, SureCoteRecord, BorderHedgeSegment } from '../db';
 import { useFirebaseData, fb } from '../hooks/useFirebaseData';
+import { useAccess } from '../contexts/AccessContext';
+import { Orchard3DPreset } from '../services/accessControl';
 import { StructureEditor } from '../components/StructureEditor';
 import { NumericInput } from '../components/NumericInput';
 import { 
@@ -262,7 +264,14 @@ function computeWarpMatrix3d(width: number, height: number, warp: BgWarpOffset[]
   return `matrix3d(${H00}, ${H10}, 0, ${H20}, ${H01}, ${H11}, 0, ${H21}, 0, 0, 1, 0, ${H02}, ${H12}, 0, ${H22})`;
 }
 
-export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) => void } = {}) {
+export function Orchard({
+  setCurrentView,
+  initial3DPreset,
+}: {
+  setCurrentView?: (view: string) => void;
+  initial3DPreset?: Orchard3DPreset;
+} = {}) {
+  const { isReadOnly, isMenuAllowed } = useAccess();
   const { data: config, error: configError } = useFirebaseData<any>('config');
   const terrains = useMemo(() => {
     return (config || []).filter((t:any) => t.type === 'terrain').sort((a:any, b:any) => String(a.value).localeCompare(String(b.value), undefined, { numeric: true, sensitivity: 'base' })) || [];
@@ -450,7 +459,26 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     sunPriority: 75,
   });
   const [selectedAdvisorRank, setSelectedAdvisorRank] = useState<number>(1);
-  const [sideListMode, setSideListMode] = useState<'toPlace' | 'onPlan'>('toPlace');
+  const [sideListMode, setSideListMode] = useState<'toPlace' | 'onPlan'>(() =>
+    isReadOnly ? 'onPlan' : 'toPlace'
+  );
+  const hasApplied3DPresetRef = useRef(false);
+
+  useEffect(() => {
+    if (isReadOnly) {
+      setIsPlanLocked(true);
+      setSideListMode('onPlan');
+    }
+  }, [isReadOnly]);
+
+  useEffect(() => {
+    if (hasApplied3DPresetRef.current) return;
+    if (!initial3DPreset?.open3D) return;
+    if (!terrains || terrains.length === 0) return;
+    hasApplied3DPresetRef.current = true;
+    setViewMode('plan');
+    setIs3DViewOpen(true);
+  }, [initial3DPreset, terrains]);
   const [onPlanSearch, setOnPlanSearch] = useState<string>('');
   const [onPlanTypeFilter, setOnPlanTypeFilter] = useState<'all' | 'structures' | 'trees'>('all');
   const [showPlanElementsDrawer, setShowPlanElementsDrawer] = useState<boolean>(false);
@@ -625,6 +653,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const pending = terrainAttrPatchRef.current;
     if (!pending) return;
     terrainAttrPatchRef.current = null;
+    if (isReadOnly) return;
     const targetTerrain = terrainsRef.current.find((t: any) => t.id === pending.terrainId);
     if (!targetTerrain) return;
     const prevAttrs = targetTerrain.attributes || {};
@@ -5305,7 +5334,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium whitespace-nowrap shrink-0">
               {placedTrees.length} arbre{placedTrees.length > 1 ? 's' : ''} • {structuresInCurrentTerrain.length} élément{structuresInCurrentTerrain.length > 1 ? 's' : ''}
             </span>
-            {catalogOrchardSpecies.length > 0 && totalRemainingPlantsToPlace > 0 && (
+            {!isReadOnly && catalogOrchardSpecies.length > 0 && totalRemainingPlantsToPlace > 0 && (
               <button
                 type="button"
                 onClick={() => {
@@ -5417,7 +5446,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         </div>
       )}
 
-      {orphanPlacedTrees.length > 0 && selectedTerrain && (
+      {!isReadOnly && orphanPlacedTrees.length > 0 && selectedTerrain && (
         <div className="bg-amber-50 border border-amber-200 px-5 py-3.5 rounded-2xl shadow-sm flex items-center justify-between gap-4 flex-wrap print:hidden">
           <div className="flex items-center gap-3">
             <MapPin className="w-5 h-5 text-amber-600 shrink-0" />
@@ -5530,7 +5559,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         <X className="w-3.5 h-3.5" />
                         <span>Annuler</span>
                       </button>
-                    ) : setCurrentView ? (
+                    ) : setCurrentView && isMenuAllowed('encyclopedia') ? (
                       <button
                         type="button"
                         onClick={() => setCurrentView('encyclopedia')}
@@ -5555,6 +5584,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     </button>
                   )}
 
+                  {!isReadOnly && (
                   <button
                     type="button"
                     onClick={() => {
@@ -5584,6 +5614,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <Home className="w-3.5 h-3.5" />
                     <span>{isAddingStructure ? 'Annuler' : 'Élément fixe'}</span>
                   </button>
+                  )}
 
                   <button
                     type="button"
@@ -5649,6 +5680,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <span>{simTrees.length > 1 ? `Simuler (${simTrees.length})` : 'Simuler arbre'}</span>
                   </button>
 
+                  {!isReadOnly && (
                   <button
                     type="button"
                     onClick={() => {
@@ -5677,6 +5709,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <Shrub className="w-3.5 h-3.5" />
                     <span>Haies ext.{borderHedges.length > 0 ? ` (${borderHedges.length})` : ''}</span>
                   </button>
+                  )}
 
                   <button
                     type="button"
@@ -5690,6 +5723,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {!isReadOnly && (
                   <button
                     type="button"
                     onClick={() => setIsPlanLocked(!isPlanLocked)}
@@ -5699,7 +5733,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     {isPlanLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
                     <span className="hidden sm:inline">{isPlanLocked ? 'Verrouillé' : 'Édition'}</span>
                   </button>
+                  )}
 
+                  {!isReadOnly && (
                   <div
                     className="flex items-center gap-1 bg-white px-2 py-1 rounded-xl border border-stone-200 h-[32px]"
                     title="Pas de la grille"
@@ -5726,6 +5762,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       <option value={100}>1 m</option>
                     </select>
                   </div>
+                  )}
 
                   <button
                     type="button"
@@ -16268,6 +16305,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   <X className="w-3.5 h-3.5" />
                                 </button>
                               </form>
+                            ) : isReadOnly ? (
+                              <span className="font-medium text-stone-900">{resolvedCatalogSpacing} cm</span>
                             ) : (
                               <button
                                 type="button"
@@ -16292,7 +16331,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             return (
                               <div className="flex items-center justify-between gap-2 py-2 border-b border-stone-100 flex-wrap">
                                 <span className="text-stone-500">Hauteur adulte</span>
-                                {isEditingInlineHeight ? (
+                                {isEditingInlineHeight && !isReadOnly ? (
                                   <form
                                     onSubmit={async (e) => {
                                       e.preventDefault();
@@ -16346,6 +16385,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                       <X className="w-3.5 h-3.5" />
                                     </button>
                                   </form>
+                                ) : isReadOnly ? (
+                                  <span className="font-medium text-stone-900">
+                                    {hInfo.heightCm} cm{' '}
+                                    <span className="text-xs text-stone-500">({sourceLabel})</span>
+                                  </span>
                                 ) : (
                                   <div className="flex items-center gap-1.5">
                                     <button
@@ -16370,7 +16414,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               </div>
                             );
                           })()}
-                          {isVineSpecies(selectedTreeDetails.species) && (() => {
+                          {!isReadOnly && isVineSpecies(selectedTreeDetails.species) && (() => {
                             const currentDeg =
                               typeof selectedTreeDetails.rotation === 'number' && Number.isFinite(selectedTreeDetails.rotation)
                                 ? Math.round(((selectedTreeDetails.rotation % 180) + 180) % 180) % 180
@@ -16921,6 +16965,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <Ruler className="w-3.5 h-3.5 text-emerald-600" />
                               Relevé des cotes actuelles
                             </span>
+                            {!isReadOnly && (
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <button
                                 type="button"
@@ -16942,6 +16987,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 <span>Vérifier / Recaler</span>
                               </button>
                             </div>
+                            )}
                           </div>
 
                           <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono bg-white rounded-lg p-2 border border-stone-200/70">
@@ -16999,6 +17045,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       <div className="space-y-3">
                         <div className="flex items-center justify-between gap-2">
                           <h3 className="font-serif font-medium text-base text-stone-900">Notes & Suivi</h3>
+                          {!isReadOnly && (
                           <button 
                             type="button"
                             onClick={() => setShowNoteForm(!showNoteForm)}
@@ -17007,9 +17054,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             <Plus className="w-3.5 h-3.5" />
                             Ajouter une note
                           </button>
+                          )}
                         </div>
 
-                        {showNoteForm && (
+                        {!isReadOnly && showNoteForm && (
                           <form onSubmit={handleAddNote} className="bg-stone-50 p-3.5 rounded-xl border border-emerald-200 border-dashed space-y-3">
                             <textarea 
                               value={newNoteText}
@@ -17074,6 +17122,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                           {formatDateShortFR(note.date) || new Date(note.date).toLocaleDateString('fr-FR')}
                                         </time>
                                       )}
+                                      {!isReadOnly && (
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -17094,7 +17143,9 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         {note.successStatus === 'failure' && <XCircle className="w-3 h-3 text-red-600" />}
                                         {note.successStatus === 'success' ? 'Réussite' : note.successStatus === 'failure' ? 'Échec' : 'Sans statut'}
                                       </button>
+                                      )}
                                     </div>
+                                    {!isReadOnly && (
                                     <div className="flex items-center gap-1.5">
                                       <button
                                         type="button"
@@ -17124,6 +17175,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         <Trash2 className="w-3.5 h-3.5" />
                                       </button>
                                     </div>
+                                    )}
                                   </div>
                                   {note.text && <p className="text-stone-700 text-sm whitespace-pre-wrap mb-2">{note.text}</p>}
                                   {hasUpdates && (
@@ -17243,6 +17295,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             )}
                           </div>
 
+                          {!isReadOnly && (
                           <div className={`flex items-center justify-between gap-1 bg-stone-50 p-1 rounded-xl border border-stone-200/70 ${detailsPanelPosition === 'bottom' ? 'lg:w-auto lg:min-w-[300px] shrink-0' : ''}`}>
                             <button
                               type="button"
@@ -17298,6 +17351,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               <span className="hidden sm:inline">Retirer</span>
                             </button>
                           </div>
+                          )}
                         </div>
 
                         {detailsPanelPosition === 'right' ? (
@@ -18261,6 +18315,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                               >
                                                 <MapPin className="w-3.5 h-3.5" />
                                               </button>
+                                              {!isReadOnly && (
                                               <button
                                                 onClick={() => handleEditTreeFromList(tree)}
                                                 className="p-1 hover:bg-stone-100 text-stone-600 rounded-md transition-colors"
@@ -18268,6 +18323,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                               >
                                                 <Edit2 className="w-3.5 h-3.5" />
                                               </button>
+                                              )}
+                                              {!isReadOnly && (
                                               <button
                                                 onClick={() => {
                                                   setConfirmState({
@@ -18285,6 +18342,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                               >
                                                 <Trash2 className="w-3.5 h-3.5" />
                                               </button>
+                                              )}
                                             </div>
                                             </div>
                                             );
@@ -18396,6 +18454,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   >
                                     <MapPin className="w-4 h-4" />
                                   </button>
+                                  {!isReadOnly && (
                                   <button
                                     onClick={() => handleEditTreeFromList(tree)}
                                     className="p-1.5 hover:bg-stone-100 text-stone-600 rounded-lg transition-colors"
@@ -18403,6 +18462,8 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   >
                                     <Edit2 className="w-4 h-4" />
                                   </button>
+                                  )}
+                                  {!isReadOnly && (
                                   <button
                                     onClick={() => {
                                       setConfirmState({
@@ -18420,6 +18481,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   >
                                     <Trash2 className="w-4 h-4" />
                                   </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -18493,13 +18555,19 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
             backgroundImageUrl={activeBgImage || undefined}
             config={config || []}
             encyclopedia={encyclopedia || []}
-            onUpdateTreeRotations={(updates) => {
-              void Promise.all(
-                updates.map(({ id, rotation }) =>
-                  fb.update('trees', id, { rotation })
-                )
-              );
-            }}
+            isReadOnly={isReadOnly}
+            initialPreset={initial3DPreset}
+            onUpdateTreeRotations={
+              isReadOnly
+                ? undefined
+                : (updates) => {
+                    void Promise.all(
+                      updates.map(({ id, rotation }) =>
+                        fb.update('trees', id, { rotation })
+                      )
+                    );
+                  }
+            }
             onClose={() => setIs3DViewOpen(false)}
           />
         </React.Suspense>

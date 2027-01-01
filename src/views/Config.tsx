@@ -22,8 +22,11 @@ import {
 import { DEFAULT_WEATHER_INDICATORS, PRESET_WEATHER_COLOR_PALETTES } from '../utils/weatherIndicators';
 import { getDistinctRootstocks, ensureRootstocksInitialized, getDefaultSpacingForRootstockName, parsePositiveSpacingCm } from '../utils/varietyUtils';
 import { NewSeasonModal } from '../components/NewSeasonModal';
+import { AccessSharingPanel } from '../components/AccessSharingPanel';
+import { useAccess } from '../contexts/AccessContext';
 
 export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) => void; initialTab?: string }) {
+  const { isOwner } = useAccess();
   const { seasons, currentSeasonId, setCurrentSeasonId, updateSeason, deleteSeason } = useSeason();
   const { data: rawConfig, error: configError } = useFirebaseData<any>('config');
   const { data: rawEncyclopedia } = useFirebaseData<any>('encyclopedia');
@@ -263,13 +266,17 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
   const [newEmoji, setNewEmoji] = useState<string>('💧');
   const [newRootstockSpacingCm, setNewRootstockSpacingCm] = useState<string>('');
   const [newParentId, setNewParentId] = useState('');
-  const [activeTab, setActiveTab] = useState<'season' | 'journal_tag' | 'state' | 'location' | 'zone' | 'terrain' | 'variety_option' | 'variety_attr_type' | 'rootstock' | 'weather' | 'expense_category' | 'category' | 'perpetual_task_category' | 'quota'>((initialTab as any) || 'season');
+  const [activeTab, setActiveTab] = useState<'season' | 'journal_tag' | 'state' | 'location' | 'zone' | 'terrain' | 'variety_option' | 'variety_attr_type' | 'rootstock' | 'weather' | 'expense_category' | 'category' | 'perpetual_task_category' | 'quota' | 'access'>((initialTab as any) || 'season');
 
   useEffect(() => {
     if (initialTab) {
-      setActiveTab(initialTab as any);
+      if (initialTab === 'access' && !isOwner) {
+        setActiveTab('season');
+      } else {
+        setActiveTab(initialTab as any);
+      }
     }
-  }, [initialTab]);
+  }, [initialTab, isOwner]);
 
   useEffect(() => {
     if (activeTab === 'journal_tag') setNewEmoji('💧');
@@ -840,6 +847,7 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
     { id: 'weather', label: 'Météo & Indicateurs' },
     { id: 'expense_category', label: 'Dépenses' },
     { id: 'quota', label: 'Quotas & Synchro' },
+    ...(isOwner ? [{ id: 'access' as const, label: 'Accès & Partage' }] : []),
   ] as const;
 
   const varietyOptions = config.filter(c => c.type === 'variety_option');
@@ -1307,6 +1315,8 @@ export function Config({ onNavigate, initialTab }: { onNavigate?: (view: any) =>
             </div>
           ) : activeTab === 'weather' ? (
             <WeatherSettings />
+          ) : activeTab === 'access' && isOwner ? (
+            <AccessSharingPanel />
           ) : (
             <>
               {/* Clean feedback toast */}

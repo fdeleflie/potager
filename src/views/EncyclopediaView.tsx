@@ -1,4 +1,5 @@
 import { useFirebaseData, fb } from '../hooks/useFirebaseData';
+import { useAccess } from '../contexts/AccessContext';
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { db, EncyclopediaEntry, HealthIssue, ConfigItem } from '../db';
 import { v4 as uuidv4 } from 'uuid';
@@ -67,6 +68,7 @@ type Tab = 'vegetables' | 'health';
 type PlantSubTab = 'culture' | 'varieties';
 
 export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: string) => void }) {
+  const { isReadOnly } = useAccess();
   const [activeTab, setActiveTab] = useState<Tab>('vegetables');
   const [plantSubTab, setPlantSubTab] = useState<PlantSubTab>('culture');
   const [searchTerm, setSearchTerm] = useState('');
@@ -227,6 +229,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
   // Automatically harmonize encyclopedia plant categories in database
   // E.g. plants saved with "Legume" or "legume" are harmonized to canonical "Légume"
   useEffect(() => {
+    if (isReadOnly) return;
     if (!encyclopedia || encyclopedia.length === 0) return;
     
     const harmonizeDatabaseCategories = async () => {
@@ -244,12 +247,13 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
     };
 
     harmonizeDatabaseCategories();
-  }, [encyclopedia, config]);
+  }, [isReadOnly, encyclopedia, config]);
 
   // Seed default rootstocks once if never initialized
   useEffect(() => {
+    if (isReadOnly) return;
     ensureRootstocksInitialized(config);
-  }, [config]);
+  }, [isReadOnly, config]);
 
   const unifiedPlants = useMemo(() => {
     if (!config || !encyclopedia) return [];
@@ -2635,6 +2639,7 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
             </span>
           </button>
 
+          {!isReadOnly && (
           <button
             type="button"
             onClick={() => {
@@ -2660,7 +2665,9 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
               </span>
             )}
           </button>
+          )}
 
+          {!isReadOnly && (
           <button
             type="button"
             onClick={() => {
@@ -2678,8 +2685,9 @@ export function EncyclopediaView({ setCurrentView }: { setCurrentView?: (view: s
               </span>
             )}
           </button>
+          )}
 
-          {totalGlobalDuplicates > 0 && (
+          {!isReadOnly && totalGlobalDuplicates > 0 && (
             <button
               type="button"
               disabled={isCleaningAll}

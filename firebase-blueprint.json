@@ -297,9 +297,57 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "userId", "title", "category", "month", "period", "isDeleted", "createdAt"]
+    },
+    "Backup": {
+      "title": "Backup",
+      "description": "Owner-only garden backup snapshot",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "date": { "type": "string" },
+        "type": { "type": "string" }
+      },
+      "required": ["id"]
+    },
+    "PublicShare": {
+      "title": "PublicShare",
+      "description": "Maps the primary garden owner UID for authorized invited readers",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "kdeleflieSeeded": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid"]
+    },
+    "AccessGrant": {
+      "title": "AccessGrant",
+      "description": "Role-based read-only or full access grant per invited Google account email",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 160 },
+        "label": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["readonly", "full"] },
+        "active": { "type": "boolean" },
+        "allowedMenus": { "type": "array", "items": { "type": "string" } },
+        "defaultView": { "type": "string", "maxLength": 40 },
+        "orchard3DPreset": { "type": "object" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "email", "role", "active", "allowedMenus", "ownerUid", "updatedAt"]
     }
   },
   "firestore": {
+    "/public_shares/{shareId}": {
+      "schema": { "$ref": "#/entities/PublicShare" },
+      "description": "Owner UID lookup document for authorized invited members"
+    },
+    "/access_grants/{grantId}": {
+      "schema": { "$ref": "#/entities/AccessGrant" },
+      "description": "Invited Google accounts, roles, and allowed menu permissions managed exclusively by the owner"
+    },
     "/users/{userId}/perpetualTasks/{taskId}": {
       "schema": { "$ref": "#/entities/PerpetualTask" },
       "description": "A user's perpetual recurring tasks and gestures"
@@ -343,6 +391,10 @@
     "/users/{userId}/expenses/{expenseId}": {
       "schema": { "$ref": "#/entities/Expense" },
       "description": "A user's expenses"
+    },
+    "/users/{userId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/Backup" },
+      "description": "Owner-only garden backups"
     }
   }
 }

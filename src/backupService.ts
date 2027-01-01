@@ -3,7 +3,8 @@ import {
   fb,
   getFirebaseQuotaStats,
   getLocalOnlyMode,
-  getTargetUid
+  getTargetUid,
+  isReadOnlyAccess
 } from './hooks/useFirebaseData';
 import {
   saveAutoBackupInIdb,
@@ -575,7 +576,7 @@ export const backupService = {
   },
 
   async checkAndRunAutoBackup(): Promise<{ ranLight: boolean; ranFull: boolean }> {
-    if (!this.isAutoBackupEnabled()) {
+    if (isReadOnlyAccess() || !this.isAutoBackupEnabled()) {
       return { ranLight: false, ranFull: false };
     }
 
@@ -617,7 +618,7 @@ export const backupService = {
       schedulerCleanup = null;
     }
 
-    if (!this.isAutoBackupEnabled()) {
+    if (isReadOnlyAccess() || !this.isAutoBackupEnabled()) {
       return () => {};
     }
 

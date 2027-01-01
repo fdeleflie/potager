@@ -2764,13 +2764,20 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     const anchor = treeAnchors.get(tree.id);
     if (anchor) {
       const sprite = createSpeciesBadgeSprite(tree.species || 'Arbre', badgeColor);
-      sprite.position.set(anchor.xM, anchor.heightM + 0.95, anchor.zM);
+      const baseY = anchor.heightM + 0.58;
+      sprite.position.set(anchor.xM, baseY, anchor.zM);
       sprite.userData = {
+        ...sprite.userData,
         treeId: tree.id,
         speciesKey: normalizeSpeciesKey(tree.species || ''),
         speciesLabel: (tree.species || 'Arbre').trim(),
         varietyLabel: (tree.variety || '').trim(),
         badgeColor,
+        baseX: anchor.xM,
+        baseY,
+        baseZ: anchor.zM,
+        crownY: anchor.heightM + 0.14,
+        smoothLiftPx: 0,
       };
       speciesLabelsGroup.add(sprite);
 
