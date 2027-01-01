@@ -8,6 +8,60 @@ import { getLocalOnlyMode, isWriteQuotaExceededToday, markWriteQuotaExceeded } f
 import App from './App.tsx';
 import './index.css';
 
+class RootErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : String(error || 'Erreur inconnue'),
+    };
+  }
+
+  componentDidCatch(error: unknown) {
+    console.error('Erreur critique au chargement de Potager:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-stone-50 flex items-center justify-center p-4">
+          <div className="bg-white p-8 rounded-2xl shadow-lg border border-stone-200 max-w-md w-full text-center space-y-4">
+            <div className="mx-auto w-14 h-14 bg-amber-100 text-amber-700 rounded-full flex items-center justify-center">
+              <Sprout className="w-7 h-7" />
+            </div>
+            <h1 className="text-xl font-serif font-semibold text-stone-900">
+              Impossible d’afficher la page
+            </h1>
+            <p className="text-sm text-stone-600">
+              Une erreur est survenue pendant le chargement. Rechargez l’application pour réessayer.
+            </p>
+            {this.state.message && (
+              <p className="text-xs text-stone-500 bg-stone-50 border border-stone-200 rounded-lg px-3 py-2 break-words">
+                {this.state.message}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full py-2.5 px-4 bg-emerald-600 text-white rounded-xl font-medium hover:bg-emerald-700 transition cursor-pointer"
+            >
+              Recharger l’application
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 interface AuthContextType {
   user: User | null;
   loading: boolean;
@@ -105,8 +159,10 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <AuthProvider>
-      <App />
-    </AuthProvider>
+    <RootErrorBoundary>
+      <AuthProvider>
+        <App />
+      </AuthProvider>
+    </RootErrorBoundary>
   </StrictMode>,
 );

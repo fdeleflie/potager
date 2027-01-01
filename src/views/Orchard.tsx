@@ -13,8 +13,9 @@ import {
   BookOpen, ChevronDown, ChevronUp, Check, ExternalLink, Filter, Layers, Info, History,
   AlertTriangle, ArrowRight, Link2, Crosshair, Compass, ShieldCheck, ClipboardList, RotateCw,
   PanelBottom, PanelRight, Tag, Droplets, Hand, Eye, EyeOff, Maximize2, Minimize2,
-  Sun, Ban, ShieldAlert, ArrowUpDown, Copy
+  Sun, Ban, ShieldAlert, ArrowUpDown, Copy, Box
 } from 'lucide-react';
+const Orchard3DView = React.lazy(() => import('../components/orchard3d/Orchard3DView'));
 import { v4 as uuidv4 } from 'uuid';
 import { ConfirmModal } from '../components/Modals';
 import { NoteFollowUpModal } from '../components/NoteFollowUpModal';
@@ -282,6 +283,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
 
   const [selectedTerrainId, setSelectedTerrainId] = useState<string>(() => localStorage.getItem('orchard_selected_terrain') || '');
   const [viewMode, setViewMode] = useState<'plan' | 'list'>('plan');
+  const [is3DViewOpen, setIs3DViewOpen] = useState(false);
   const [zoom, setZoom] = useState<number>(() => {
     const savedZoom = localStorage.getItem('orchard_zoom');
     return savedZoom ? parseFloat(savedZoom) : 2;
@@ -812,6 +814,26 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     const raw = selectedTerrain?.attributes?.borderHedges;
     return Array.isArray(raw) ? raw : [];
   }, [selectedTerrain?.attributes?.borderHedges]);
+  const treesFor3D = useMemo(() => {
+    return treesInCurrentTerrain
+      .filter((t: any) => !t.isDeleted && t.positionX !== undefined && t.positionY !== undefined)
+      .map((t: any) => {
+        const spLower = (t.species || '').toLowerCase().trim();
+        const encEntry = encyclopedia?.find(
+          (e: any) => e.id === t.encyclopediaId || (e.name || '').toLowerCase().trim() === spLower
+        );
+        const vegEntry = config?.find(
+          (c: any) => c.type === 'vegetable' && (c.value || '').toLowerCase().trim() === spLower
+        );
+        return {
+          tree: t,
+          heightCm: getTreeHeightInfo(t, encyclopedia, config, treesInCurrentTerrain).heightCm,
+          spacingCm: resolveTreeSpacingCm(t, encyclopedia, config, treesInCurrentTerrain),
+          catalogColor: t.color || encEntry?.color || vegEntry?.attributes?.color || '#10b981',
+          catalogIcon: t.icon || encEntry?.icon || vegEntry?.attributes?.icon || 'Trees',
+        };
+      });
+  }, [treesInCurrentTerrain, encyclopedia, config]);
   const hasExteriorPlanContent =
     borderHedges.length > 0 || isEditingBorderHedges || shadeTreesInCurrentTerrain.length > 0;
   const planOuterPadPx = hasExteriorPlanContent ? 80 : 20;
@@ -2246,9 +2268,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 ? 'Clôture'
                 : newStructure.type === 'shade_tree'
                   ? "Arbre d'ombrage"
-                  : newStructure.type === 'exclusion_zone'
-                    ? "Zone d'exclusion"
-                    : 'Élément fixe'),
+                  : newStructure.type === 'vegetable_garden'
+                    ? 'Zone potagère'
+                    : newStructure.type === 'exclusion_zone'
+                      ? "Zone d'exclusion"
+                      : 'Élément fixe'),
         type: newStructure.type,
         positions: [{ x, y }],
         width: newStructure.width,
@@ -2465,9 +2489,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 ? "Point d'eau"
                 : newStructure.type === 'path'
                   ? 'Terrasse / Allée'
-                  : newStructure.type === 'exclusion_zone'
-                    ? "Zone d'exclusion"
-                    : 'Maison / Bâtiment'),
+                  : newStructure.type === 'vegetable_garden'
+                    ? 'Zone potagère'
+                    : newStructure.type === 'exclusion_zone'
+                      ? "Zone d'exclusion"
+                      : 'Maison / Bâtiment'),
           type: newStructure.type,
           positions: [center],
           width,
@@ -2713,9 +2739,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
               ? 'Serre tunnel'
               : newStructure.type === 'fence'
                 ? 'Clôture'
-                : newStructure.type === 'exclusion_zone'
-                  ? "Zone d'exclusion"
-                  : 'Élément fixe'),
+                : newStructure.type === 'vegetable_garden'
+                  ? 'Zone potagère'
+                  : newStructure.type === 'exclusion_zone'
+                    ? "Zone d'exclusion"
+                    : 'Élément fixe'),
           type: newStructure.type,
           positions: [{ x: geom.cx, y: geom.cy }],
           width: geom.width,
@@ -2809,11 +2837,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   ? 'Clôture'
                   : isShadeTree
                     ? "Arbre d'ombrage"
-                    : newStructure.type === 'exclusion_zone'
-                      ? isCircularExcl
-                        ? 'Emplacement réservé (arbre)'
-                        : "Zone d'exclusion"
-                      : 'Élément fixe'),
+                    : newStructure.type === 'vegetable_garden'
+                      ? 'Zone potagère'
+                      : newStructure.type === 'exclusion_zone'
+                        ? isCircularExcl
+                          ? 'Emplacement réservé (arbre)'
+                          : "Zone d'exclusion"
+                        : 'Élément fixe'),
           type: newStructure.type,
           positions: [{ x: cmX, y: cmY }],
           width: w,
@@ -3297,9 +3327,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           : isAddingStructure || Boolean(redrawingStructureId) || Boolean(redrawingPolygonStructureId)
             ? newStructure.type === 'shade_tree'
               ? "Ajout arbre d'ombrage"
-              : newStructure.type === 'exclusion_zone'
-                ? "Zone d'exclusion"
-                : 'Tracé élément fixe'
+              : newStructure.type === 'vegetable_garden'
+                ? 'Zone potagère'
+                : newStructure.type === 'exclusion_zone'
+                  ? "Zone d'exclusion"
+                  : 'Tracé élément fixe'
             : isEditingBorderHedges
               ? 'Haies extérieures'
               : isAdvisorOpen
@@ -3346,7 +3378,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     borderColor: string;
     borderStyle: 'solid' | 'dashed';
     borderRadius: string;
-    kind: 'water' | 'hedge' | 'wood' | 'path' | 'wall' | 'fence' | 'building' | 'greenhouse' | 'landmark';
+    kind: 'water' | 'hedge' | 'wood' | 'path' | 'vegetable_garden' | 'wall' | 'fence' | 'building' | 'greenhouse' | 'landmark';
     typeLabel: string;
   } => {
     const label = `${structure?.name || ''} ${structure?.type || ''}`.toLowerCase();
@@ -3403,6 +3435,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
       (shadowProfile.isTranslucent &&
         structure?.type !== 'water' &&
         structure?.type !== 'path' &&
+        structure?.type !== 'vegetable_garden' &&
         structure?.type !== 'hedge' &&
         !structure?.isBackground)
     ) {
@@ -3445,6 +3478,27 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
           backgroundImage:
             'radial-gradient(circle at 32% 28%, rgba(255,255,255,0.55) 0%, transparent 58%), repeating-linear-gradient(0deg, rgba(255,255,255,0.34) 0px, rgba(255,255,255,0.34) 1.5px, transparent 1.5px, transparent 8px)',
           boxShadow: 'inset 0 1px 6px rgba(14, 116, 144, 0.18), 0 2px 6px rgba(14, 116, 144, 0.12)',
+        },
+      };
+    }
+
+    // Zone potagère (planches cultivées en rangs)
+    if (
+      structure?.type === 'vegetable_garden' ||
+      /(zone potag|potager|potagère|potagere)/.test(label)
+    ) {
+      const vgBorder = isDefaultNeutral ? '#a16207' : rawColor;
+      return {
+        kind: 'vegetable_garden',
+        typeLabel: 'Zone potagère',
+        borderColor: vgBorder,
+        borderStyle: 'solid',
+        borderRadius: isThin ? '4px' : '10px',
+        style: {
+          backgroundColor: isDefaultNeutral ? 'rgba(146, 102, 54, 0.28)' : `${rawColor}30`,
+          backgroundImage:
+            'repeating-linear-gradient(0deg, rgba(120, 74, 32, 0.28) 0px, rgba(120, 74, 32, 0.28) 5px, rgba(77, 124, 15, 0.22) 5px, rgba(77, 124, 15, 0.22) 9px, transparent 9px, transparent 15px)',
+          boxShadow: 'inset 0 1px 4px rgba(120, 74, 32, 0.16), 0 2px 5px rgba(120, 53, 15, 0.10)',
         },
       };
     }
@@ -5618,6 +5672,16 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <Shrub className="w-3.5 h-3.5" />
                     <span>Haies ext.{borderHedges.length > 0 ? ` (${borderHedges.length})` : ''}</span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIs3DViewOpen(true)}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all h-[32px] cursor-pointer whitespace-nowrap bg-sky-50 border-sky-200 text-sky-800 hover:bg-sky-100"
+                    title="Ouvrir la balade 3D réaliste dans le plan du verger"
+                  >
+                    <Box className="w-3.5 h-3.5" />
+                    <span>Balade 3D</span>
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -6543,6 +6607,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                 newStructure.type === 'building' ||
                 newStructure.type === 'greenhouse' ||
                 newStructure.type === 'path' ||
+                newStructure.type === 'vegetable_garden' ||
                 newStructure.type === 'water' ||
                 newStructure.type === 'hedge' ||
                 newStructure.type === 'exclusion_zone';
@@ -6689,6 +6754,31 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                         className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'water' ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'}`}
                       >
                         <Droplets className="w-3.5 h-3.5" /> Point d'eau
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStructureLineStart(null);
+                          setPolygonDraftPoints([]);
+                          if (structurePlacementMode === 'twoPoints' || structurePlacementMode === 'circle') setStructurePlacementMode('point');
+                          setNewStructure({
+                            ...newStructure,
+                            type: 'vegetable_garden',
+                            icon: 'Sprout',
+                            color: '#a16207',
+                            isTranslucent: undefined,
+                            isTunnelArch: undefined,
+                            isCircular: undefined,
+                            width: 600,
+                            height: 400,
+                            heightCm: undefined,
+                            rotation: 0,
+                          });
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer ${newStructure.type === 'vegetable_garden' ? 'bg-amber-700 border-amber-700 text-white' : 'bg-white border-stone-200 text-stone-600 hover:bg-amber-50'}`}
+                        title="Délimiter une zone potagère (rangs de culture et bordures bois en 3D)"
+                      >
+                        <Sprout className="w-3.5 h-3.5" /> Zone potagère
                       </button>
                       <button
                         type="button"
@@ -10431,7 +10521,11 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                       ? isDefNeutral
                                         ? 'rgba(214, 211, 209, 0.64)'
                                         : `${rawColor}48`
-                                      : `${rawColor}78`;
+                                      : visualMeta.kind === 'vegetable_garden'
+                                        ? isDefNeutral
+                                          ? 'rgba(146, 102, 54, 0.28)'
+                                          : `${rawColor}30`
+                                        : `${rawColor}78`;
                           const anchor = getLocalPolygonLabelAnchor(polyPts, widthCm, heightCm);
                           const anchorLeftPct = ((anchor.x + widthCm / 2) / Math.max(1, widthCm)) * 100;
                           const anchorTopPct = ((anchor.y + heightCm / 2) / Math.max(1, heightCm)) * 100;
@@ -10518,6 +10612,24 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                         fill="rgba(21, 128, 61, 0.28)"
                                       />
                                     )}
+                                    {visualMeta.kind === 'vegetable_garden' && (
+                                      <>
+                                        <rect
+                                          x="0"
+                                          y={stepPx * 0.15}
+                                          width={stepPx}
+                                          height={stepPx * 0.36}
+                                          fill="rgba(120, 74, 32, 0.32)"
+                                        />
+                                        <rect
+                                          x="0"
+                                          y={stepPx * 0.51}
+                                          width={stepPx}
+                                          height={stepPx * 0.24}
+                                          fill="rgba(77, 124, 15, 0.28)"
+                                        />
+                                      </>
+                                    )}
                                   </pattern>
                                 </defs>
                                 <polygon
@@ -10550,7 +10662,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 ${
                                     width < 72 ? 'text-[9.5px]' : 'text-[11px]'
                                   } font-semibold px-1.5 py-0.5 rounded shadow-xs text-center leading-snug max-w-[140px] whitespace-normal break-words [overflow-wrap:anywhere] ${
-                                    visualMeta.kind === 'water' || visualMeta.kind === 'path' || visualMeta.kind === 'greenhouse'
+                                    visualMeta.kind === 'water' || visualMeta.kind === 'path' || visualMeta.kind === 'greenhouse' || visualMeta.kind === 'vegetable_garden'
                                       ? 'text-stone-900 bg-white/80 backdrop-blur-[1px] border border-white/80'
                                       : 'text-white bg-stone-900/50 backdrop-blur-[1px]'
                                   }`}
@@ -10601,7 +10713,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 structure.name && (
                                   <span
                                     className={`${width < 72 ? 'text-[9.5px]' : 'text-[11px]'} font-semibold px-1.5 py-0.5 rounded shadow-xs text-center leading-snug max-w-[calc(100%-6px)] whitespace-normal break-words [overflow-wrap:anywhere] ${
-                                      visualMeta.kind === 'water' || visualMeta.kind === 'path' || visualMeta.kind === 'greenhouse'
+                                      visualMeta.kind === 'water' || visualMeta.kind === 'path' || visualMeta.kind === 'greenhouse' || visualMeta.kind === 'vegetable_garden'
                                         ? 'text-stone-900 bg-white/75 backdrop-blur-[1px] border border-white/80'
                                         : 'text-white bg-stone-900/45 backdrop-blur-[1px]'
                                     }`}
@@ -13908,8 +14020,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   ? Droplets
                                   : visualMeta.kind === 'hedge'
                                     ? Shrub
-                                    : visualMeta.kind === 'path' || visualMeta.kind === 'wood'
-                                      ? Grid3X3
+                                    : visualMeta.kind === 'vegetable_garden'
+                                      ? Sprout
+                                      : visualMeta.kind === 'path' || visualMeta.kind === 'wood'
+                                        ? Grid3X3
                                       : visualMeta.kind === 'fence' || visualMeta.kind === 'wall'
                                         ? Ruler
                                         : isLandmark
@@ -18112,6 +18226,28 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
         initialSelectedTreeId={pollinationPrintInitialTreeId}
         initialSelectedSpecies={pollinationPrintInitialSpecies}
       />
+      {is3DViewOpen && (
+        <React.Suspense
+          fallback={
+            <div className="fixed inset-0 z-[100] bg-sky-50 flex items-center justify-center text-stone-700 text-sm font-medium">
+              Chargement de la balade 3D...
+            </div>
+          }
+        >
+          <Orchard3DView
+            terrainName={selectedTerrain?.value || 'Verger'}
+            terrain={terrainGeometry}
+            trees={treesFor3D}
+            shadeTrees={shadeTreesInCurrentTerrain}
+            structures={structuresInCurrentTerrain}
+            borderHedges={borderHedges}
+            backgroundImageUrl={activeBgImage || undefined}
+            config={config || []}
+            encyclopedia={encyclopedia || []}
+            onClose={() => setIs3DViewOpen(false)}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 }

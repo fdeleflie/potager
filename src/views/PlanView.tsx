@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { Sprout, Trees } from 'lucide-react';
-import { GardenPlan } from './GardenPlan';
-import { Orchard } from './Orchard';
+
+const GardenPlan = lazy(() => import('./GardenPlan').then((m) => ({ default: m.GardenPlan })));
+const Orchard = lazy(() => import('./Orchard').then((m) => ({ default: m.Orchard })));
 
 export type PlanSubTab = 'potager' | 'verger';
 
@@ -91,11 +92,22 @@ export function PlanView({
         </p>
       </div>
 
-      {activeTab === 'potager' ? (
-        <GardenPlan setCurrentView={setCurrentView} />
-      ) : (
-        <Orchard setCurrentView={setCurrentView} />
-      )}
+      <Suspense
+        fallback={
+          <div className="min-h-[45vh] flex flex-col items-center justify-center gap-3 text-emerald-700 bg-white rounded-2xl border border-stone-200/70">
+            <div className="w-8 h-8 border-3 border-emerald-200 border-t-emerald-600 rounded-full animate-spin" />
+            <p className="text-sm font-medium text-stone-600">
+              {activeTab === 'verger' ? 'Chargement du plan du verger...' : 'Chargement du plan du potager...'}
+            </p>
+          </div>
+        }
+      >
+        {activeTab === 'potager' ? (
+          <GardenPlan setCurrentView={setCurrentView} />
+        ) : (
+          <Orchard setCurrentView={setCurrentView} />
+        )}
+      </Suspense>
     </div>
   );
 }

@@ -3,23 +3,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { Layout } from './components/Layout';
-import { Dashboard } from './views/Dashboard';
-import { SeedlingsList } from './views/SeedlingsList';
-import { SeedlingForm } from './views/SeedlingForm';
-import { SeedlingDetail } from './views/SeedlingDetail';
 import { Journal } from './views/Journal';
-import { Config } from './views/Config';
-import { Trash } from './views/Trash';
-import { Backup } from './views/Backup';
-import { WeatherView } from './views/WeatherView';
-import { PlanView } from './views/PlanView';
-import { CalendarView } from './views/CalendarView';
-import { HarvestsView } from './views/HarvestsView';
-import { TasksView } from './views/TasksView';
-import { EncyclopediaView } from './views/EncyclopediaView';
 import { backupService } from './backupService';
+
+const Dashboard = lazy(() => import('./views/Dashboard').then((m) => ({ default: m.Dashboard })));
+const SeedlingsList = lazy(() => import('./views/SeedlingsList').then((m) => ({ default: m.SeedlingsList })));
+const SeedlingForm = lazy(() => import('./views/SeedlingForm').then((m) => ({ default: m.SeedlingForm })));
+const SeedlingDetail = lazy(() => import('./views/SeedlingDetail').then((m) => ({ default: m.SeedlingDetail })));
+const Config = lazy(() => import('./views/Config').then((m) => ({ default: m.Config })));
+const Trash = lazy(() => import('./views/Trash').then((m) => ({ default: m.Trash })));
+const Backup = lazy(() => import('./views/Backup').then((m) => ({ default: m.Backup })));
+const WeatherView = lazy(() => import('./views/WeatherView').then((m) => ({ default: m.WeatherView })));
+const PlanView = lazy(() => import('./views/PlanView').then((m) => ({ default: m.PlanView })));
+const CalendarView = lazy(() => import('./views/CalendarView').then((m) => ({ default: m.CalendarView })));
+const HarvestsView = lazy(() => import('./views/HarvestsView').then((m) => ({ default: m.HarvestsView })));
+const TasksView = lazy(() => import('./views/TasksView').then((m) => ({ default: m.TasksView })));
+const EncyclopediaView = lazy(() => import('./views/EncyclopediaView').then((m) => ({ default: m.EncyclopediaView })));
 import { db } from './db';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -567,7 +568,16 @@ export default function App() {
         onBack={handleBack}
         canGoBack={currentView !== 'dashboard'}
       >
-        {renderView()}
+        <Suspense
+          fallback={
+            <div className="min-h-[45vh] flex flex-col items-center justify-center gap-3 text-emerald-700">
+              <div className="w-8 h-8 border-3 border-emerald-200 border-t-emerald-600 rounded-full animate-spin" />
+              <p className="text-sm font-medium text-stone-600">Chargement de la vue...</p>
+            </div>
+          }
+        >
+          {renderView()}
+        </Suspense>
       </Layout>
     </SeasonProvider>
   );

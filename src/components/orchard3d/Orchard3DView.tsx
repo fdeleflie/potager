@@ -1,0 +1,1643 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  AlertTriangle,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  ArrowUpRight,
+  Calendar,
+  ChevronDown,
+  ChevronUp,
+  Crosshair,
+  Eye,
+  Flower2,
+  Footprints,
+  Image as ImageIcon,
+  Palette,
+  RotateCcw,
+  Ruler,
+  Scale,
+  Sprout,
+  Tag,
+  Trees,
+  X,
+} from 'lucide-react';
+import { BorderHedgeSegment, ConfigItem, Structure } from '../../db';
+import { TerrainGeometry } from '../../utils/orchardGeometry';
+import {
+  PollinationLinkAnalysis,
+  analyzeOrchardPollinationForTree,
+  resolveVarietyHarvestAndStorage,
+} from '../../utils/harvestStorageData';
+import { resolveStructureHeightCm } from '../../utils/plantingAdvisor';
+import {
+  Orchard3DTreeAnchor,
+  Orchard3DTreeData,
+  buildOrchard3DScene,
+  normalizeSpeciesKey,
+} from './builders';
+import { createCardinalSprite, createOrchardTextureSet, OrchardTextureSet } from './textures';
+
+export interface Orchard3DViewProps {
+  terrainName: string;
+  terrain: TerrainGeometry;
+  trees: Orchard3DTreeData[];
+  shadeTrees: Structure[];
+  structures: Structure[];
+  borderHedges: BorderHedgeSegment[];
+  backgroundImageUrl?: string;
+  config?: ConfigItem[];
+  encyclopedia?: any[];
+  onClose: () => void;
+}
+
+interface SelectedPick {
+  id: string;
+  isShadeTree: boolean;
+}
+
+const EYE_HEIGHT_M = 1.7;
+const MONTH_SHORT_FR = [
+  'Janv.',
+  'Févr.',
+  'Mars',
+  'Avr.',
+  'Mai',
+  'Juin',
+  'Juil.',
+  'Août',
+  'Sept.',
+  'Oct.',
+  'Nov.',
+  'Déc.',
+];
+
+const ARC_COLORS = {
+  mutual: 0x10b981, // emerald-500
+  incoming: 0x0284c7, // sky-600
+  outgoing: 0xf59e0b, // amber-500
+} as const;
+
+const _forward = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+const _lookTarget = new THREE.Vector3();
+const _pointerNdc = new THREE.Vector2();
+const _raycaster = new THREE.Raycaster();
+const _arcStart = new THREE.Vector3();
+const _arcEnd = new THREE.Vector3();
+const _arcMid = new THREE.Vector3();
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
+
+function disposeObjectTree(obj: THREE.Object3D) {
+  const disposedGeoms = new Set<THREE.BufferGeometry>();
+  const disposedMats = new Set<THREE.Material>();
+  obj.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (mesh.geometry && !disposedGeoms.has(mesh.geometry)) {
+      disposedGeoms.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+    if (mesh.material) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      mats.forEach((m) => {
+        if (!disposedMats.has(m)) {
+          disposedMats.add(m);
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map && std.map.userData?.ownedByObject) std.map.dispose();
+          m.dispose();
+        }
+      });
+    }
+  });
+}
+
+function clearAndDisposeGroup(group: THREE.Group) {
+  const children = [...group.children];
+  for (const child of children) {
+    disposeObjectTree(child);
+    group.remove(child);
+  }
+}
+
+function formatDateFr(iso?: string): string | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+  return trimmed;
+}
+
+function formatMonthsSummary(months?: number[]): string | null {
+  if (!Array.isArray(months) || months.length === 0) return null;
+  const intMonths = Array.from(
+    new Set(
+      months
+        .map((v) => Math.floor(Number(v)))
+        .filter((v) => v >= 1 && v <= 12)
+    )
+  ).sort((a, b) => a - b);
+  if (intMonths.length === 0) return null;
+  if (intMonths.length === 1) return MONTH_SHORT_FR[intMonths[0] - 1];
+
+  const ranges: string[] = [];
+  let start = intMonths[0];
+  let end = intMonths[0];
+  for (let i = 1; i < intMonths.length; i++) {
+    if (intMonths[i] === end + 1) {
+      end = intMonths[i];
+    } else {
+      ranges.push(
+        start === end
+          ? MONTH_SHORT_FR[start - 1]
+          : `${MONTH_SHORT_FR[start - 1]} – ${MONTH_SHORT_FR[end - 1]}`
+      );
+      start = intMonths[i];
+      end = intMonths[i];
+    }
+  }
+  ranges.push(
+    start === end
+      ? MONTH_SHORT_FR[start - 1]
+      : `${MONTH_SHORT_FR[start - 1]} – ${MONTH_SHORT_FR[end - 1]}`
+  );
+  return ranges.join(', ');
+}
+
+function formatMeters(cm: number): string {
+  const m = cm / 100;
+  return m < 10 ? `${m.toFixed(1).replace('.', ',')} m` : `${Math.round(m)} m`;
+}
+
+function getDistanceBadgeClass(quality: PollinationLinkAnalysis['distanceQuality']): string {
+  switch (quality) {
+    case 'optimal':
+      return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+    case 'good':
+      return 'bg-sky-50 text-sky-800 border-sky-200';
+    case 'weak':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+    default:
+      return 'bg-rose-50 text-rose-800 border-rose-200';
+  }
+}
+
+function getFertilityBadgeClass(fertility: string): string {
+  switch (fertility) {
+    case 'self_fertile':
+      return 'bg-emerald-100 text-emerald-900 border-emerald-200';
+    case 'partial':
+      return 'bg-sky-100 text-sky-900 border-sky-200';
+    case 'triploid_sterile_pollen':
+      return 'bg-purple-100 text-purple-900 border-purple-200';
+    case 'male_pollinator':
+      return 'bg-indigo-100 text-indigo-900 border-indigo-200';
+    default:
+      return 'bg-amber-100 text-amber-900 border-amber-200';
+  }
+}
+
+export default function Orchard3DView({
+  terrainName,
+  terrain,
+  trees,
+  shadeTrees,
+  structures,
+  borderHedges,
+  backgroundImageUrl,
+  config = [],
+  encyclopedia = [],
+  onClose,
+}: Orchard3DViewProps) {
+  const mountRef = useRef<HTMLDivElement>(null);
+  const [cameraMode, setCameraMode] = useState<'orbit' | 'walk'>('orbit');
+  const [growthMode, setGrowthMode] = useState<'adult' | 'young'>('adult');
+  const [showBgImage, setShowBgImage] = useState<boolean>(false);
+  const [showLabels, setShowLabels] = useState<boolean>(false);
+  const [showLegend, setShowLegend] = useState<boolean>(false);
+  const [activeSpeciesFilter, setActiveSpeciesFilter] = useState<string | null>(null);
+  const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
+  const [selectedPick, setSelectedPick] = useState<SelectedPick | null>(null);
+  const [webglError, setWebglError] = useState<string | null>(null);
+
+  const cameraModeRef = useRef<'orbit' | 'walk'>('orbit');
+  const selectedPickRef = useRef<SelectedPick | null>(null);
+  const showLabelsRef = useRef<boolean>(false);
+  const activeSpeciesFilterRef = useRef<string | null>(null);
+  const resetViewFnRef = useRef<(() => void) | null>(null);
+  const rebuildSceneFnRef = useRef<((growth: 'adult' | 'young', bg: boolean) => void) | null>(null);
+  const updateSelectionVisualsFnRef = useRef<((pick: SelectedPick | null) => void) | null>(null);
+  const applySpeciesVisualsFnRef = useRef<((labelsVisible: boolean, filterKey: string | null) => void) | null>(null);
+  const focusTreeFnRef = useRef<((pickId: string, switchToOrbit?: boolean) => void) | null>(null);
+  const [showIncompatibles, setShowIncompatibles] = useState<boolean>(false);
+
+  const speciesLegend = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; color: string; count: number }>();
+    trees.forEach(({ tree, catalogColor }) => {
+      const label = (tree.species || 'Arbre fruitier').trim();
+      const key = normalizeSpeciesKey(label);
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(key, {
+          key,
+          label,
+          color: catalogColor || '#10b981',
+          count: 1,
+        });
+      }
+    });
+    return Array.from(map.values()).sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label, 'fr')
+    );
+  }, [trees]);
+
+  useEffect(() => {
+    showLabelsRef.current = showLabels;
+    activeSpeciesFilterRef.current = activeSpeciesFilter;
+    applySpeciesVisualsFnRef.current?.(showLabels, activeSpeciesFilter);
+  }, [showLabels, activeSpeciesFilter]);
+
+  const allPlacedTrees = useMemo(() => trees.map((item) => item.tree), [trees]);
+  const treeDataById = useMemo(() => {
+    const map = new Map<string, Orchard3DTreeData>();
+    trees.forEach((item) => map.set(item.tree.id, item));
+    return map;
+  }, [trees]);
+
+  const shadeByPickId = useMemo(() => {
+    const map = new Map<string, Structure>();
+    shadeTrees.forEach((st) => map.set(`shade:${st.id}`, st));
+    return map;
+  }, [shadeTrees]);
+
+  // Compute detailed info & pollination analysis for currently selected tree
+  const selectedDetails = useMemo(() => {
+    if (!selectedPick) return null;
+    if (selectedPick.isShadeTree) {
+      const st = shadeByPickId.get(selectedPick.id);
+      if (!st) return null;
+      return {
+        kind: 'shade' as const,
+        structure: st,
+        heightCm: Math.max(250, resolveStructureHeightCm(st)),
+        spacingCm: Math.max(200, Number(st.width) || 500),
+      };
+    }
+
+    const item = treeDataById.get(selectedPick.id);
+    if (!item) return null;
+    const { tree } = item;
+
+    const pollination = analyzeOrchardPollinationForTree(tree, allPlacedTrees, config, encyclopedia);
+
+    // Resolve harvest & storage summary matching catalog / encyclopedia / manual overrides
+    const speciesLower = (tree.species || '').toLowerCase().trim();
+    const varietyLower = (tree.variety || '').toLowerCase().trim();
+    const encMatch = encyclopedia.find(
+      (e) =>
+        e.id === tree.encyclopediaId ||
+        (e.name || '').toLowerCase().trim() === speciesLower
+    );
+    const vegMatch = config.find(
+      (c) =>
+        c.type === 'vegetable' &&
+        (c.value || '').toLowerCase().trim() === speciesLower
+    );
+    const parentIds = new Set([encMatch?.id, vegMatch?.id].filter(Boolean));
+    const varietyObj = varietyLower
+      ? config.find(
+          (c) =>
+            c.type === 'variety' &&
+            (parentIds.size === 0 || parentIds.has(c.parentId)) &&
+            (c.id === tree.varietyId || (c.value || '').toLowerCase().trim() === varietyLower)
+        )
+      : undefined;
+    const varietyAttr = varietyObj?.attributes;
+    const resolvedHarvest = resolveVarietyHarvestAndStorage(
+      tree.species || '',
+      tree.variety || '',
+      varietyAttr,
+      encMatch?.harvestPeriod,
+      encMatch?.harvestMonths
+    );
+    const harvestMonths =
+      Array.isArray(tree.harvestMonths) && tree.harvestMonths.length > 0
+        ? tree.harvestMonths
+        : resolvedHarvest.harvestMonths;
+
+    const mutualLinks = pollination.allCompatibleLinks.filter((l) => l.direction === 'mutual');
+    const incomingOnlyLinks = pollination.allCompatibleLinks.filter((l) => l.direction === 'incoming');
+    const outgoingOnlyLinks = pollination.allCompatibleLinks.filter((l) => l.direction === 'outgoing');
+
+    return {
+      kind: 'fruit' as const,
+      tree,
+      heightCm: item.heightCm,
+      spacingCm: item.spacingCm,
+      harvestSummary: formatMonthsSummary(harvestMonths),
+      storageSummary: formatMonthsSummary(resolvedHarvest.storageMonths),
+      pollination,
+      mutualLinks,
+      incomingOnlyLinks,
+      outgoingOnlyLinks,
+    };
+  }, [selectedPick, treeDataById, shadeByPickId, allPlacedTrees, config, encyclopedia]);
+
+  const pollinationLinksRef = useRef<PollinationLinkAnalysis[]>([]);
+  useEffect(() => {
+    pollinationLinksRef.current =
+      selectedDetails && selectedDetails.kind === 'fruit'
+        ? selectedDetails.pollination.allCompatibleLinks
+        : [];
+    updateSelectionVisualsFnRef.current?.(selectedPick);
+  }, [selectedDetails, selectedPick]);
+
+  useEffect(() => {
+    cameraModeRef.current = cameraMode;
+  }, [cameraMode]);
+
+  useEffect(() => {
+    selectedPickRef.current = selectedPick;
+    setShowIncompatibles(false);
+  }, [selectedPick]);
+
+  useEffect(() => {
+    rebuildSceneFnRef.current?.(growthMode, showBgImage);
+  }, [growthMode, showBgImage]);
+
+  useEffect(() => {
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (selectedPickRef.current) {
+          setSelectedPick(null);
+        } else {
+          onClose();
+        }
+      } else if (
+        e.key.toLowerCase() === 'h' &&
+        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+      ) {
+        setDockCollapsed((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKey);
+    return () => window.removeEventListener('keydown', handleGlobalKey);
+  }, [onClose]);
+
+  const handleSelectAndFocus = useCallback((treeId: string) => {
+    setSelectedPick({ id: treeId, isShadeTree: false });
+    focusTreeFnRef.current?.(treeId, false);
+  }, []);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const isSoftwareGl = detectSoftwareWebGL();
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setWebglError("Votre navigateur ne permet pas d'activer l'affichage 3D (WebGL indisponible).");
+      return;
+    }
+
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.02;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    // User explicitly requested no real-time shadow management
+    renderer.shadowMap.enabled = false;
+
+    const width = container.clientWidth || window.innerWidth;
+    const height = container.clientHeight || window.innerHeight;
+    renderer.setSize(width, height);
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xc7dff2);
+    // Far-horizon linear fog keeps the entire orchard crystal crisp and vivid
+    scene.fog = new THREE.Fog(0xd8e8f4, 95, 290);
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envTarget.texture;
+    pmremGenerator.dispose();
+
+    const textures: OrchardTextureSet = createOrchardTextureSet(renderer);
+
+    // Horizon sky dome
+    const skyDome = new THREE.Mesh(
+      new THREE.SphereGeometry(220, 28, 16),
+      new THREE.MeshBasicMaterial({ map: textures.skyMap, side: THREE.BackSide, fog: false })
+    );
+    scene.add(skyDome);
+
+    // Crisp sunlit daylight rig (richer contrast, zero shadow maps)
+    const hemiLight = new THREE.HemisphereLight(0xb8dcff, 0x5c753d, 0.9);
+    scene.add(hemiLight);
+
+    const sunKey = new THREE.DirectionalLight(0xfff2d6, 2.0);
+    sunKey.position.set(32, 46, 24);
+    scene.add(sunKey);
+
+    const fillBack = new THREE.DirectionalLight(0xbcd8f8, 0.45);
+    fillBack.position.set(-26, 20, -30);
+    scene.add(fillBack);
+
+    const camera = new THREE.PerspectiveCamera(52, width / height, 0.15, 420);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.08;
+    controls.maxPolarAngle = Math.PI / 2 - 0.03;
+    controls.minDistance = 2.2;
+    controls.maxDistance = 140;
+
+    let currentGroup: THREE.Group | null = null;
+    let cardinalGroup: THREE.Group | null = null;
+    const selectionOverlayGroup = new THREE.Group();
+    selectionOverlayGroup.name = 'selection-overlay';
+    scene.add(selectionOverlayGroup);
+
+    let pickableProxies: THREE.Mesh[] = [];
+    let treeAnchors = new Map<string, Orchard3DTreeAnchor>();
+    let sceneSpan = 20;
+    let walkBoundX = 25;
+    let walkBoundZ = 25;
+
+    // One-shot smooth camera focus goal (cancelled immediately when user grabs controls)
+    let focusGoal: {
+      active: boolean;
+      target: THREE.Vector3;
+      position: THREE.Vector3;
+    } | null = null;
+
+    const cancelFocus = () => {
+      focusGoal = null;
+    };
+    controls.addEventListener('start', cancelFocus);
+
+    // First-person walk state
+    const walkState = {
+      yaw: 0,
+      pitch: -0.04,
+      isDragging: false,
+      lastX: 0,
+      lastY: 0,
+      keys: new Set<string>(),
+    };
+
+    const setInitialCameraForMode = (mode: 'orbit' | 'walk') => {
+      cancelFocus();
+      if (mode === 'orbit') {
+        controls.enabled = true;
+        const dist = Math.max(12, Math.min(75, sceneSpan * 1.15));
+        camera.position.set(dist * 0.65, dist * 0.58, dist * 0.82);
+        controls.target.set(0, 0.8, 0);
+        controls.update();
+      } else {
+        controls.enabled = false;
+        const startZ = Math.max(4, walkBoundZ - 2.5);
+        camera.position.set(0, EYE_HEIGHT_M, startZ);
+        walkState.yaw = 0;
+        walkState.pitch = -0.03;
+        _lookTarget.set(
+          camera.position.x - Math.sin(walkState.yaw) * Math.cos(walkState.pitch),
+          camera.position.y + Math.sin(walkState.pitch),
+          camera.position.z - Math.cos(walkState.yaw) * Math.cos(walkState.pitch)
+        );
+        camera.lookAt(_lookTarget);
+      }
+    };
+
+    const drawSelectionOverlay = (pick: SelectedPick | null) => {
+      clearAndDisposeGroup(selectionOverlayGroup);
+      if (!pick) return;
+
+      const anchor = treeAnchors.get(pick.id);
+      if (!anchor) return;
+
+      // Primary selection ground ring (crisp double emerald ring, fog-immune)
+      const ringRadius = Math.max(0.85, anchor.radiusM * 1.15);
+      const innerRing = new THREE.Mesh(
+        new THREE.TorusGeometry(ringRadius, 0.1, 8, 44),
+        new THREE.MeshBasicMaterial({ color: 0x059669, fog: false })
+      );
+      innerRing.rotation.x = Math.PI / 2;
+      innerRing.position.set(anchor.xM, 0.09, anchor.zM);
+      selectionOverlayGroup.add(innerRing);
+
+      const outerRing = new THREE.Mesh(
+        new THREE.TorusGeometry(ringRadius + 0.24, 0.042, 6, 44),
+        new THREE.MeshBasicMaterial({
+          color: 0x34d399,
+          transparent: true,
+          opacity: 0.85,
+          depthWrite: false,
+          fog: false,
+        })
+      );
+      outerRing.rotation.x = Math.PI / 2;
+      outerRing.position.set(anchor.xM, 0.075, anchor.zM);
+      selectionOverlayGroup.add(outerRing);
+
+      // Compatible pollination 3D arcs & target rings (bold, elevated, fog-immune)
+      if (!pick.isShadeTree) {
+        const links = pollinationLinksRef.current;
+        links.forEach((link) => {
+          const other = treeAnchors.get(link.otherTreeId);
+          if (!other) return;
+
+          const color =
+            link.direction === 'mutual'
+              ? ARC_COLORS.mutual
+              : link.direction === 'incoming'
+                ? ARC_COLORS.incoming
+                : ARC_COLORS.outgoing;
+
+          // Matching ground ring around pollinator tree
+          const otherR = Math.max(0.68, other.radiusM * 1.08);
+          const otherRing = new THREE.Mesh(
+            new THREE.TorusGeometry(otherR, 0.075, 8, 36),
+            new THREE.MeshBasicMaterial({
+              color,
+              transparent: true,
+              opacity: link.distanceQuality === 'too_far' ? 0.55 : 0.95,
+              fog: false,
+            })
+          );
+          otherRing.rotation.x = Math.PI / 2;
+          otherRing.position.set(other.xM, 0.085, other.zM);
+          selectionOverlayGroup.add(otherRing);
+
+          // High crisp parabolic arc between canopies
+          const startY = Math.max(1.8, anchor.heightM * 0.88);
+          const endY = Math.max(1.8, other.heightM * 0.88);
+          const distM = Math.hypot(other.xM - anchor.xM, other.zM - anchor.zM);
+          const apexY = Math.max(startY, endY) + Math.min(10.5, Math.max(2.2, distM * 0.28));
+
+          _arcStart.set(anchor.xM, startY, anchor.zM);
+          _arcEnd.set(other.xM, endY, other.zM);
+          _arcMid.set((anchor.xM + other.xM) / 2, apexY, (anchor.zM + other.zM) / 2);
+
+          const curve = new THREE.QuadraticBezierCurve3(
+            _arcStart.clone(),
+            _arcMid.clone(),
+            _arcEnd.clone()
+          );
+          const tubeRadius =
+            link.distanceQuality === 'optimal'
+              ? 0.115
+              : link.distanceQuality === 'good'
+                ? 0.088
+                : link.distanceQuality === 'weak'
+                  ? 0.068
+                  : 0.05;
+          const tubeGeom = new THREE.TubeGeometry(curve, 28, tubeRadius, 6, false);
+          const tubeMat = new THREE.MeshBasicMaterial({
+            color,
+            transparent: true,
+            opacity: link.distanceQuality === 'too_far' ? 0.48 : link.distanceQuality === 'weak' ? 0.78 : 0.95,
+            fog: false,
+          });
+          const arcMesh = new THREE.Mesh(tubeGeom, tubeMat);
+          selectionOverlayGroup.add(arcMesh);
+        });
+      }
+    };
+
+    let activeTreeGroups: THREE.Group[] = [];
+    let activeLabelsGroup: THREE.Group | null = null;
+    const mutedTintColor = new THREE.Color(0xbac0b5);
+
+    const applySpeciesVisuals = (labelsVisible: boolean, filterKey: string | null) => {
+      if (activeLabelsGroup) {
+        activeLabelsGroup.visible = Boolean(labelsVisible || filterKey);
+        activeLabelsGroup.children.forEach((child) => {
+          child.visible = !filterKey || child.userData?.speciesKey === filterKey;
+        });
+      }
+
+      activeTreeGroups.forEach((group) => {
+        const isMatch = !filterKey || group.userData?.speciesKey === filterKey;
+        group.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (!mesh.material) return;
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          mats.forEach((mat) => {
+            if (mat.userData?.isTreeTintable && mat.userData?.baseColor) {
+              const std = mat as THREE.MeshStandardMaterial;
+              if (isMatch) {
+                std.color.copy(mat.userData.baseColor);
+              } else {
+                std.color.copy(mat.userData.baseColor).lerp(mutedTintColor, 0.62);
+              }
+            } else if (mat.userData?.isCatalogMarker && mat.userData?.baseColor) {
+              const basic = mat as THREE.MeshBasicMaterial;
+              if (isMatch) {
+                basic.color.copy(mat.userData.baseColor);
+                basic.opacity = basic.depthWrite ? 0.96 : 0.22;
+              } else {
+                basic.color.copy(mat.userData.baseColor).lerp(mutedTintColor, 0.72);
+                basic.opacity = basic.depthWrite ? 0.22 : 0.04;
+              }
+            }
+          });
+        });
+      });
+    };
+
+    const rebuild = (growth: 'adult' | 'young', bg: boolean) => {
+      if (currentGroup) {
+        scene.remove(currentGroup);
+        disposeObjectTree(currentGroup);
+      }
+      if (cardinalGroup) {
+        scene.remove(cardinalGroup);
+        disposeObjectTree(cardinalGroup);
+      }
+
+      const built = buildOrchard3DScene({
+        terrain,
+        trees,
+        shadeTrees,
+        structures,
+        borderHedges,
+        textures,
+        growthMode: growth,
+        isSoftwareGl,
+        backgroundImageUrl: bg ? backgroundImageUrl : undefined,
+      });
+      currentGroup = built.root;
+      pickableProxies = built.pickableProxies;
+      treeAnchors = built.treeAnchors;
+      activeTreeGroups = built.treeGroups;
+      activeLabelsGroup = built.speciesLabelsGroup;
+      scene.add(currentGroup);
+
+      sceneSpan = built.spanM;
+      walkBoundX = built.halfWidthM + 10;
+      walkBoundZ = built.halfDepthM + 10;
+
+      // Adapt linear fog strictly to the far horizon so the orchard itself stays vivid
+      if (scene.fog instanceof THREE.Fog) {
+        scene.fog.near = Math.max(85, built.spanM * 2.1);
+        scene.fog.far = Math.max(220, built.spanM * 5.4);
+      }
+
+      // Subtle N/S/E/O markers just outside parcel boundary
+      cardinalGroup = new THREE.Group();
+      const pad = 2.6;
+      const n = createCardinalSprite('N', true);
+      n.position.set(0, 1.8, -(built.halfDepthM + pad));
+      const s = createCardinalSprite('S', false);
+      s.position.set(0, 1.6, built.halfDepthM + pad);
+      const e = createCardinalSprite('E', false);
+      e.position.set(built.halfWidthM + pad, 1.6, 0);
+      const o = createCardinalSprite('O', false);
+      o.position.set(-(built.halfWidthM + pad), 1.6, 0);
+      cardinalGroup.add(n, s, e, o);
+      scene.add(cardinalGroup);
+
+      applySpeciesVisuals(showLabelsRef.current, activeSpeciesFilterRef.current);
+      drawSelectionOverlay(selectedPickRef.current);
+    };
+
+    rebuild(growthMode, showBgImage);
+    setInitialCameraForMode(cameraModeRef.current);
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    resetViewFnRef.current = () => {
+      setInitialCameraForMode(cameraModeRef.current);
+    };
+    rebuildSceneFnRef.current = (growth, bg) => {
+      rebuild(growth, bg);
+    };
+    updateSelectionVisualsFnRef.current = (pick) => {
+      drawSelectionOverlay(pick);
+    };
+    applySpeciesVisualsFnRef.current = (labelsVisible, filterKey) => {
+      applySpeciesVisuals(labelsVisible, filterKey);
+    };
+    focusTreeFnRef.current = (pickId, switchToOrbit = false) => {
+      const anchor = treeAnchors.get(pickId);
+      if (!anchor) return;
+
+      if (switchToOrbit && cameraModeRef.current === 'walk') {
+        cameraModeRef.current = 'orbit';
+        setCameraMode('orbit');
+        lastMode = 'orbit';
+        controls.enabled = true;
+      }
+
+      if (cameraModeRef.current === 'orbit') {
+        const dist = Math.max(5.5, Math.min(20, Math.max(anchor.heightM * 2.1, anchor.spreadM * 1.9)));
+        const dx = camera.position.x - controls.target.x;
+        const dz = camera.position.z - controls.target.z;
+        const horizLen = Math.hypot(dx, dz) || 1;
+        const dirX = dx / horizLen;
+        const dirZ = dz / horizLen;
+        focusGoal = {
+          active: true,
+          target: new THREE.Vector3(anchor.xM, Math.max(0.8, anchor.heightM * 0.45), anchor.zM),
+          position: new THREE.Vector3(
+            anchor.xM + dirX * dist * 0.85,
+            Math.max(2.6, anchor.heightM * 1.15 + dist * 0.25),
+            anchor.zM + dirZ * dist * 0.85
+          ),
+        };
+      } else {
+        // Walk mode: smoothly orient toward the selected tree
+        const dx = anchor.xM - camera.position.x;
+        const dz = anchor.zM - camera.position.z;
+        walkState.yaw = Math.atan2(-dx, -dz);
+        const horiz = Math.hypot(dx, dz) || 1;
+        const targetY = Math.max(1.2, anchor.heightM * 0.45);
+        walkState.pitch = THREE.MathUtils.clamp(
+          Math.atan2(targetY - EYE_HEIGHT_M, horiz),
+          -0.65,
+          0.65
+        );
+      }
+    };
+
+    // Click vs drag raycasting (works in both Maquette & Balade modes!)
+    let downX = 0;
+    let downY = 0;
+    let downButton = -1;
+    let lastHoverCheck = 0;
+
+    const pickTreeAtClient = (clientX: number, clientY: number): SelectedPick | null => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return null;
+      _pointerNdc.set(
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        -((clientY - rect.top) / rect.height) * 2 + 1
+      );
+      _raycaster.setFromCamera(_pointerNdc, camera);
+      const hits = _raycaster.intersectObjects(pickableProxies, false);
+      if (hits.length === 0) return null;
+      const data = hits[0].object.userData as { treeId?: string; isShadeTree?: boolean };
+      if (!data?.treeId) return null;
+      return { id: data.treeId, isShadeTree: Boolean(data.isShadeTree) };
+    };
+
+    const dom = renderer.domElement;
+
+    const onPointerDown = (e: PointerEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+      downButton = e.button;
+      if (cameraModeRef.current === 'walk' && e.button === 0) {
+        walkState.isDragging = true;
+        walkState.lastX = e.clientX;
+        walkState.lastY = e.clientY;
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (cameraModeRef.current === 'walk') {
+        if (!walkState.isDragging) return;
+        const dx = e.clientX - walkState.lastX;
+        const dy = e.clientY - walkState.lastY;
+        walkState.lastX = e.clientX;
+        walkState.lastY = e.clientY;
+        walkState.yaw -= dx * 0.0042;
+        walkState.pitch = Math.max(-0.95, Math.min(0.85, walkState.pitch - dy * 0.0036));
+        return;
+      }
+
+      // Throttled hover cursor feedback in orbit mode
+      if (e.target !== dom) return;
+      const now = performance.now();
+      if (now - lastHoverCheck < 60) return;
+      lastHoverCheck = now;
+      const hit = pickTreeAtClient(e.clientX, e.clientY);
+      dom.style.cursor = hit ? 'pointer' : 'move';
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      walkState.isDragging = false;
+      if (downButton === 0 && e.target === dom) {
+        const dragDist = Math.hypot(e.clientX - downX, e.clientY - downY);
+        if (dragDist < 6) {
+          const hit = pickTreeAtClient(e.clientX, e.clientY);
+          setSelectedPick(hit);
+        }
+      }
+      downButton = -1;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if (
+        ['w', 'a', 's', 'd', 'z', 'q', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift'].includes(
+          k
+        )
+      ) {
+        walkState.keys.add(k);
+        if (cameraModeRef.current === 'walk' && k.startsWith('arrow')) {
+          e.preventDefault();
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      walkState.keys.delete(e.key.toLowerCase());
+    };
+
+    dom.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+
+    const onResize = () => {
+      const nw = container.clientWidth || window.innerWidth;
+      const nh = container.clientHeight || window.innerHeight;
+      camera.aspect = nw / nh;
+      camera.updateProjectionMatrix();
+      renderer.setSize(nw, nh);
+    };
+    window.addEventListener('resize', onResize);
+
+    let lastMode: 'orbit' | 'walk' = cameraModeRef.current;
+
+    let frameId = 0;
+    let disposed = false;
+    const clock = new THREE.Clock();
+
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) return;
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
+
+    const tick = () => {
+      if (disposed) return;
+      const delta = Math.min(0.05, clock.getDelta());
+
+      if (cameraModeRef.current !== lastMode) {
+        lastMode = cameraModeRef.current;
+        setInitialCameraForMode(lastMode);
+      }
+
+      if (cameraModeRef.current === 'orbit') {
+        if (focusGoal && focusGoal.active) {
+          const alpha = isSoftwareGl ? 1 : Math.min(1, delta * 5.5);
+          controls.target.lerp(focusGoal.target, alpha);
+          camera.position.lerp(focusGoal.position, alpha);
+          if (
+            controls.target.distanceTo(focusGoal.target) < 0.06 &&
+            camera.position.distanceTo(focusGoal.position) < 0.1
+          ) {
+            controls.target.copy(focusGoal.target);
+            camera.position.copy(focusGoal.position);
+            focusGoal = null;
+          }
+        }
+        controls.update();
+      } else {
+        const forwardInput =
+          (walkState.keys.has('z') || walkState.keys.has('w') || walkState.keys.has('arrowup') ? 1 : 0) -
+          (walkState.keys.has('s') || walkState.keys.has('arrowdown') ? 1 : 0);
+        const sideInput =
+          (walkState.keys.has('d') || walkState.keys.has('arrowright') ? 1 : 0) -
+          (walkState.keys.has('q') || walkState.keys.has('a') || walkState.keys.has('arrowleft') ? 1 : 0);
+
+        const speed = walkState.keys.has('shift') ? 8.5 : 4.2;
+        _forward.set(-Math.sin(walkState.yaw), 0, -Math.cos(walkState.yaw));
+        _right.crossVectors(_forward, _up).normalize();
+
+        if (forwardInput !== 0 || sideInput !== 0) {
+          const len = Math.hypot(forwardInput, sideInput);
+          const fStep = (forwardInput / len) * speed * delta;
+          const sStep = (sideInput / len) * speed * delta;
+          camera.position.x = THREE.MathUtils.clamp(
+            camera.position.x + _forward.x * fStep + _right.x * sStep,
+            -walkBoundX,
+            walkBoundX
+          );
+          camera.position.z = THREE.MathUtils.clamp(
+            camera.position.z + _forward.z * fStep + _right.z * sStep,
+            -walkBoundZ,
+            walkBoundZ
+          );
+        }
+        camera.position.y = EYE_HEIGHT_M;
+        _lookTarget.set(
+          camera.position.x - Math.sin(walkState.yaw) * Math.cos(walkState.pitch),
+          camera.position.y + Math.sin(walkState.pitch),
+          camera.position.z - Math.cos(walkState.yaw) * Math.cos(walkState.pitch)
+        );
+        camera.lookAt(_lookTarget);
+      }
+
+      renderer.render(scene, camera);
+      if (isSoftwareGl) afterDraw(tick);
+      else frameId = requestAnimationFrame(tick);
+    };
+
+    tick();
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      controls.removeEventListener('start', cancelFocus);
+      dom.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('resize', onResize);
+      controls.dispose();
+      clearAndDisposeGroup(selectionOverlayGroup);
+      if (currentGroup) disposeObjectTree(currentGroup);
+      if (cardinalGroup) disposeObjectTree(cardinalGroup);
+      disposeObjectTree(skyDome);
+      textures.dispose();
+      envTarget.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+    };
+  }, [terrain, trees, shadeTrees, structures, borderHedges, backgroundImageUrl]);
+
+  const renderPollinatorLinkRow = (link: PollinationLinkAnalysis) => {
+    const isPlanned = link.otherTree?.status === 'planned';
+    const label = link.otherTree?.variety
+      ? `${link.otherTree.species} · ${link.otherTree.variety}`
+      : link.otherTree?.species || 'Arbre';
+
+    return (
+      <button
+        key={`${link.direction}-${link.otherTreeId}`}
+        type="button"
+        onClick={() => handleSelectAndFocus(link.otherTreeId)}
+        className="w-full text-left flex items-start justify-between gap-2 p-2 rounded-xl bg-stone-50 hover:bg-emerald-50/70 border border-stone-200/80 hover:border-emerald-200 transition-colors cursor-pointer"
+        title="Cliquer pour sélectionner et centrer cet arbre"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-semibold text-stone-800 truncate flex items-center gap-1.5">
+            <span className="truncate">{label}</span>
+            {isPlanned && (
+              <span className="shrink-0 text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                Projet
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] text-stone-500 mt-0.5 leading-snug">
+            {link.reason}
+          </div>
+        </div>
+        <div className="shrink-0 flex flex-col items-end gap-1">
+          <span className="text-[11px] font-semibold text-stone-700 tabular-nums">
+            {formatMeters(link.distanceCm)}
+          </span>
+          <span
+            className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${getDistanceBadgeClass(
+              link.distanceQuality
+            )}`}
+          >
+            {link.distanceQualityLabel}
+          </span>
+        </div>
+      </button>
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-[100] bg-[#cde2f2] select-none overflow-hidden">
+      {/* Dedicated WebGL canvas container outside React overlays */}
+      <div
+        ref={mountRef}
+        className={`w-full h-full ${cameraMode === 'walk' ? 'cursor-grab active:cursor-grabbing' : 'cursor-move'}`}
+      />
+
+      {webglError && (
+        <div className="absolute inset-0 flex items-center justify-center p-6 bg-stone-100/95">
+          <div className="max-w-md bg-white border border-stone-200 rounded-2xl p-6 text-center space-y-4 shadow-lg">
+            <p className="text-stone-800 font-semibold">{webglError}</p>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-medium cursor-pointer"
+            >
+              Revenir au plan 2D
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Minimal top-left title badge + active species filter chip */}
+      <div className="absolute top-4 left-4 flex flex-wrap items-center gap-2 max-w-[calc(100vw-11rem)]">
+        <div className="flex items-center gap-3 px-4 py-2 rounded-2xl bg-white/95 border border-stone-200 shadow-md">
+          <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+            <Trees className="w-4 h-4" />
+          </div>
+          <div className="leading-tight">
+            <div className="text-sm font-semibold text-stone-900">
+              Balade 3D · {terrainName || 'Verger'}
+            </div>
+            <div className="text-[11px] text-stone-500">
+              {trees.length} arbre{trees.length > 1 ? 's' : ''} · {structures.length + borderHedges.length} structure
+              {structures.length + borderHedges.length > 1 ? 's' : ''}
+            </div>
+          </div>
+        </div>
+
+        {activeSpeciesFilter && (() => {
+          const activeEntry = speciesLegend.find((s) => s.key === activeSpeciesFilter);
+          if (!activeEntry) return null;
+          return (
+            <button
+              type="button"
+              onClick={() => setActiveSpeciesFilter(null)}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-2xl bg-emerald-900/92 hover:bg-emerald-950 text-white text-xs font-semibold shadow-md transition-colors cursor-pointer"
+              title="Retirer le filtre d'espèce"
+            >
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/60"
+                style={{ backgroundColor: activeEntry.color }}
+              />
+              <span>
+                Filtre : {activeEntry.label} ({activeEntry.count})
+              </span>
+              <X className="w-3.5 h-3.5 opacity-80" />
+            </button>
+          );
+        })()}
+      </div>
+
+      {/* Minimal top-right close button */}
+      <button
+        type="button"
+        onClick={onClose}
+        className="absolute top-4 right-4 inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-stone-900/92 hover:bg-stone-900 text-white text-xs font-semibold shadow-md transition-colors cursor-pointer"
+        title="Fermer la vue 3D (Échap)"
+      >
+        <X className="w-4 h-4" />
+        <span>Quitter la 3D</span>
+      </button>
+
+      {/* Collapsible species legend panel (solid translucent card on left, no backdrop-blur) */}
+      {showLegend && (
+        <div className="absolute top-20 left-4 w-[min(265px,calc(100vw-2rem))] max-h-[calc(100vh-190px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-stone-200/80 flex items-center justify-between gap-2 bg-stone-50/90">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900">
+              <Palette className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Catalogue ({speciesLegend.length})</span>
+            </div>
+            <div className="flex items-center gap-1">
+              {activeSpeciesFilter && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSpeciesFilter(null)}
+                  className="text-[10px] font-semibold px-2 py-0.5 rounded-lg bg-stone-200/80 hover:bg-stone-300/80 text-stone-800 cursor-pointer"
+                >
+                  Toutes
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowLegend(false)}
+                className="p-0.5 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-200/70 cursor-pointer"
+                title="Fermer la légende"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          <div className="p-2 overflow-y-auto space-y-1">
+            {speciesLegend.map((entry) => {
+              const isActive = activeSpeciesFilter === entry.key;
+              return (
+                <button
+                  key={entry.key}
+                  type="button"
+                  onClick={() =>
+                    setActiveSpeciesFilter((prev) => (prev === entry.key ? null : entry.key))
+                  }
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left text-xs transition-colors border cursor-pointer ${
+                    isActive
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-950 font-semibold'
+                      : 'bg-transparent border-transparent hover:bg-stone-100 text-stone-800'
+                  }`}
+                  title="Cliquer pour mettre cette espèce en évidence"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-3 h-3 rounded-full shrink-0 border border-black/15"
+                      style={{ backgroundColor: entry.color }}
+                    />
+                    <span className="truncate">{entry.label}</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-stone-500 tabular-nums shrink-0">
+                    {entry.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Selected tree info & pollination panel (solid translucent card, generous bottom margin) */}
+      {selectedDetails && (
+        <div className="absolute top-16 right-4 w-[min(332px,calc(100vw-2rem))] max-h-[calc(100vh-148px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
+          {/* Card Header */}
+          <div className="px-4 py-3 border-b border-stone-200/80 flex items-start justify-between gap-2 bg-stone-50/90">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {selectedDetails.kind === 'fruit' && (
+                  <span
+                    className="w-3 h-3 rounded-full shrink-0 border border-black/15"
+                    style={{
+                      backgroundColor:
+                        treeDataById.get(selectedDetails.tree.id)?.catalogColor || '#10b981',
+                    }}
+                    title="Couleur catalogue de l'espèce"
+                  />
+                )}
+                <h3 className="text-sm font-bold text-stone-900 leading-snug">
+                  {selectedDetails.kind === 'shade'
+                    ? selectedDetails.structure.name || 'Arbre d’ombrage'
+                    : selectedDetails.tree.species || 'Arbre fruitier'}
+                </h3>
+                <span
+                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                    selectedDetails.kind === 'shade'
+                      ? 'bg-stone-100 text-stone-700 border-stone-300'
+                      : selectedDetails.tree.status === 'planned'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {selectedDetails.kind === 'shade'
+                    ? 'Ombrage'
+                    : selectedDetails.tree.status === 'planned'
+                      ? 'En projet'
+                      : 'Planté'}
+                </span>
+              </div>
+              {selectedDetails.kind === 'fruit' && selectedDetails.tree.variety && (
+                <div className="text-xs font-medium text-emerald-800 mt-0.5">
+                  {selectedDetails.tree.variety}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedPick(null)}
+              className="p-1 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-200/70 transition-colors cursor-pointer"
+              title="Fermer la fiche (Échap)"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Scrollable Body */}
+          <div className="p-3.5 overflow-y-auto space-y-3.5 text-xs select-text">
+            {/* Quick camera actions */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => focusTreeFnRef.current?.(selectedPick!.id, false)}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors cursor-pointer"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>{cameraMode === 'walk' ? 'Regarder' : 'Centrer'}</span>
+              </button>
+              {cameraMode === 'walk' && (
+                <button
+                  type="button"
+                  onClick={() => focusTreeFnRef.current?.(selectedPick!.id, true)}
+                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 font-semibold border border-stone-200 transition-colors cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Vue maquette</span>
+                </button>
+              )}
+            </div>
+
+            {/* Key dimensions & specs */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="p-2 rounded-xl bg-stone-50 border border-stone-200/70">
+                <div className="flex items-center gap-1 text-[10px] text-stone-500">
+                  <Ruler className="w-3 h-3" />
+                  <span>Hauteur (adulte)</span>
+                </div>
+                <div className="font-semibold text-stone-800 mt-0.5 tabular-nums">
+                  {formatMeters(selectedDetails.heightCm)}
+                </div>
+              </div>
+              <div className="p-2 rounded-xl bg-stone-50 border border-stone-200/70">
+                <div className="flex items-center gap-1 text-[10px] text-stone-500">
+                  <Trees className="w-3 h-3" />
+                  <span>Envergure</span>
+                </div>
+                <div className="font-semibold text-stone-800 mt-0.5 tabular-nums">
+                  {formatMeters(selectedDetails.spacingCm)}
+                </div>
+              </div>
+
+              {selectedDetails.kind === 'fruit' && selectedDetails.tree.rootstock && (
+                <div className="p-2 rounded-xl bg-stone-50 border border-stone-200/70 col-span-2">
+                  <div className="text-[10px] text-stone-500">Porte-greffe</div>
+                  <div className="font-semibold text-stone-800 mt-0.5">
+                    {selectedDetails.tree.rootstock}
+                  </div>
+                </div>
+              )}
+
+              {selectedDetails.kind === 'fruit' && formatDateFr(selectedDetails.tree.datePlanted) && (
+                <div className="p-2 rounded-xl bg-stone-50 border border-stone-200/70">
+                  <div className="flex items-center gap-1 text-[10px] text-stone-500">
+                    <Calendar className="w-3 h-3" />
+                    <span>Plantation</span>
+                  </div>
+                  <div className="font-semibold text-stone-800 mt-0.5 tabular-nums">
+                    {formatDateFr(selectedDetails.tree.datePlanted)}
+                  </div>
+                </div>
+              )}
+
+              {selectedDetails.kind === 'fruit' && selectedDetails.tree.expectedYield ? (
+                <div className="p-2 rounded-xl bg-stone-50 border border-stone-200/70">
+                  <div className="flex items-center gap-1 text-[10px] text-stone-500">
+                    <Scale className="w-3 h-3" />
+                    <span>Rendement prévu</span>
+                  </div>
+                  <div className="font-semibold text-stone-800 mt-0.5 tabular-nums">
+                    {selectedDetails.tree.expectedYield}{' '}
+                    {selectedDetails.tree.expectedYieldUnit || 'kg'}
+                  </div>
+                </div>
+              ) : null}
+
+              {selectedDetails.kind === 'fruit' && selectedDetails.harvestSummary && (
+                <div className="p-2 rounded-xl bg-emerald-50/60 border border-emerald-200/70 col-span-2">
+                  <div className="text-[10px] text-emerald-800 font-medium">Récolte</div>
+                  <div className="font-semibold text-emerald-950 mt-0.5">
+                    {selectedDetails.harvestSummary}
+                    {selectedDetails.storageSummary && (
+                      <span className="font-normal text-stone-600">
+                        {' '}· Conservation : {selectedDetails.storageSummary}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Shade tree short note */}
+            {selectedDetails.kind === 'shade' && (
+              <div className="p-2.5 rounded-xl bg-stone-50 border border-stone-200 text-stone-600 leading-relaxed">
+                Arbre d’ombrage ou de structure présent sur le plan. Il ne participe pas à la
+                pollinisation des fruitiers.
+              </div>
+            )}
+
+            {/* Full pollination analysis */}
+            {selectedDetails.kind === 'fruit' && (
+              <div className="space-y-2.5 pt-2 border-t border-stone-200/80">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900">
+                    <Flower2 className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>Pollinisation</span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-lg border ${getFertilityBadgeClass(
+                      selectedDetails.pollination.targetProfile.fertility
+                    )}`}
+                  >
+                    {selectedDetails.pollination.targetProfile.fertilityLabel}
+                  </span>
+                </div>
+
+                <div className="text-[11px] text-stone-600 leading-snug bg-stone-50 p-2 rounded-xl border border-stone-200/70">
+                  <div>
+                    <span className="font-semibold text-stone-800">Groupe :</span>{' '}
+                    {selectedDetails.pollination.targetProfile.botanicalGroupLabel}
+                  </div>
+                  <div className="mt-0.5">
+                    <span className="font-semibold text-stone-800">Floraison :</span>{' '}
+                    {selectedDetails.pollination.targetProfile.bloomLabel}
+                  </div>
+                  {selectedDetails.pollination.targetProfile.notes && (
+                    <div className="mt-1 text-stone-500 italic">
+                      {selectedDetails.pollination.targetProfile.notes}
+                    </div>
+                  )}
+                </div>
+
+                {/* Warning if cross-pollination needed and no incoming compatible tree */}
+                {selectedDetails.pollination.targetProfile.needsCrossPollinator &&
+                  selectedDetails.pollination.pollinatedBy.length === 0 && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 space-y-1">
+                      <div className="flex items-center gap-1.5 font-semibold text-[11px]">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Aucun pollinisateur compatible trouvé sur le plan</span>
+                      </div>
+                      {selectedDetails.pollination.targetProfile.goodPollinatorSuggestions.length >
+                        0 && (
+                        <div className="text-[11px] text-amber-800 leading-snug">
+                          Conseillés :{' '}
+                          {selectedDetails.pollination.targetProfile.goodPollinatorSuggestions
+                            .slice(0, 4)
+                            .join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                {/* Mutual links */}
+                {selectedDetails.mutualLinks.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800">
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                      <ArrowLeftRight className="w-3 h-3" />
+                      <span>Pollinisation mutuelle ({selectedDetails.mutualLinks.length})</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {selectedDetails.mutualLinks.map(renderPollinatorLinkRow)}
+                    </div>
+                  </div>
+                )}
+
+                {/* Incoming only links */}
+                {selectedDetails.incomingOnlyLinks.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-800">
+                      <span className="w-2.5 h-2.5 rounded-full bg-sky-600 shrink-0" />
+                      <ArrowDownLeft className="w-3 h-3" />
+                      <span>Pollinisé par ({selectedDetails.incomingOnlyLinks.length})</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {selectedDetails.incomingOnlyLinks.map(renderPollinatorLinkRow)}
+                    </div>
+                  </div>
+                )}
+
+                {/* Outgoing only links */}
+                {selectedDetails.outgoingOnlyLinks.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
+                      <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0" />
+                      <ArrowUpRight className="w-3 h-3" />
+                      <span>Pollinise ({selectedDetails.outgoingOnlyLinks.length})</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {selectedDetails.outgoingOnlyLinks.map(renderPollinatorLinkRow)}
+                    </div>
+                  </div>
+                )}
+
+                {/* Same-family but incompatible */}
+                {selectedDetails.pollination.sameFamilyIncompatibles.length > 0 && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowIncompatibles((v) => !v)}
+                      className="text-[11px] font-medium text-stone-500 hover:text-stone-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {showIncompatibles ? (
+                        <ChevronUp className="w-3 h-3" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3" />
+                      )}
+                      <span>
+                        Même famille non compatibles (
+                        {selectedDetails.pollination.sameFamilyIncompatibles.length})
+                      </span>
+                    </button>
+                    {showIncompatibles && (
+                      <div className="mt-1.5 space-y-1">
+                        {selectedDetails.pollination.sameFamilyIncompatibles.map((link) => (
+                          <button
+                            key={`incomp-${link.otherTreeId}`}
+                            type="button"
+                            onClick={() => handleSelectAndFocus(link.otherTreeId)}
+                            className="w-full text-left flex items-start justify-between gap-2 p-2 rounded-xl bg-stone-50/70 hover:bg-stone-100 border border-stone-200/60 transition-colors cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-medium text-stone-700 truncate">
+                                {link.otherTree?.species}
+                                {link.otherTree?.variety ? ` · ${link.otherTree.variety}` : ''}
+                              </div>
+                              <div className="text-[10px] text-stone-500">{link.reason}</div>
+                            </div>
+                            <span className="text-[10px] text-stone-500 tabular-nums shrink-0">
+                              {formatMeters(link.distanceCm)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {selectedDetails.pollination.allCompatibleLinks.length === 0 &&
+                  !selectedDetails.pollination.targetProfile.needsCrossPollinator && (
+                    <div className="text-[11px] text-stone-500">
+                      Aucun autre arbre compatible à proximité, mais cette variété est{' '}
+                      {selectedDetails.pollination.targetProfile.fertilityLabel.toLowerCase()}.
+                    </div>
+                  )}
+              </div>
+            )}
+
+            {/* Notes / comments snippet */}
+            {selectedDetails.kind === 'fruit' && selectedDetails.tree.comments?.trim() && (
+              <div className="pt-2 border-t border-stone-200/80">
+                <div className="text-[10px] font-semibold text-stone-500 uppercase tracking-wide mb-1">
+                  Notes
+                </div>
+                <p className="text-[11px] text-stone-700 whitespace-pre-line leading-relaxed">
+                  {selectedDetails.tree.comments.trim()}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Unified collapsible bottom control dock */}
+      <div
+        className="fixed bottom-5 left-1/2 -translate-x-1/2 flex flex-col items-center transition-transform duration-300"
+        style={{
+          maxWidth: 'min(960px, 94vw)',
+          transform: dockCollapsed
+            ? 'translate(-50%, calc(100% - 30px))'
+            : 'translate(-50%, 0)',
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setDockCollapsed((v) => !v)}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-t-xl bg-white/95 hover:bg-white border border-b-0 border-stone-200 text-[11px] font-semibold text-stone-600 shadow-sm cursor-pointer"
+          title="Afficher / masquer la barre (H)"
+        >
+          {dockCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          <span>{dockCollapsed ? 'Afficher les contrôles' : 'Masquer'}</span>
+        </button>
+
+        <div className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-x-auto max-w-[96vw] whitespace-nowrap">
+          {/* Camera mode switch */}
+          <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCameraMode('orbit')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                cameraMode === 'orbit'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+              title="Vue maquette : glisser pour tourner, molette pour zoomer, clic arbre pour infos"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Maquette</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCameraMode('walk')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                cameraMode === 'walk'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+              title="Balade à pied : ZQSD / Flèches pour avancer, glisser pour regarder, clic arbre pour infos"
+            >
+              <Footprints className="w-3.5 h-3.5" />
+              <span>Balade</span>
+            </button>
+          </div>
+
+          <div className="h-5 w-px bg-stone-200 shrink-0" />
+
+          {/* Growth stage switch */}
+          <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+            <button
+              type="button"
+              onClick={() => setGrowthMode('adult')}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                growthMode === 'adult'
+                  ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              <Trees className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Adulte</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setGrowthMode('young')}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                growthMode === 'young'
+                  ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              <Sprout className="w-3.5 h-3.5 text-lime-700" />
+              <span>Jeune</span>
+            </button>
+          </div>
+
+          {/* Toggle floating species labels */}
+          <button
+            type="button"
+            onClick={() => setShowLabels((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+              showLabels
+                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+            }`}
+            title="Afficher ou masquer les étiquettes des espèces au-dessus des arbres"
+          >
+            <Tag className="w-3.5 h-3.5" />
+            <span>Étiquettes</span>
+          </button>
+
+          {/* Toggle interactive species catalog legend */}
+          <button
+            type="button"
+            onClick={() => setShowLegend((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+              showLegend || activeSpeciesFilter
+                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+            }`}
+            title="Ouvrir la légende des couleurs du catalogue et filtrer par espèce"
+          >
+            <Palette className="w-3.5 h-3.5" />
+            <span>Légende</span>
+          </button>
+
+          {/* Optional 2D background drape toggle */}
+          {backgroundImageUrl && (
+            <button
+              type="button"
+              onClick={() => setShowBgImage((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+                showBgImage
+                  ? 'bg-amber-100 border-amber-300 text-amber-900'
+                  : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+              }`}
+              title="Afficher ou masquer l'image de fond du plan 2D au sol"
+            >
+              <ImageIcon className="w-3.5 h-3.5" />
+              <span>Fond 2D</span>
+            </button>
+          )}
+
+          {/* Reset camera */}
+          <button
+            type="button"
+            onClick={() => resetViewFnRef.current?.()}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-stone-50 hover:bg-stone-100 border border-stone-200 text-xs font-medium text-stone-700 transition-colors cursor-pointer shrink-0"
+            title="Recentrer la caméra"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Recentrer</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
