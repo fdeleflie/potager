@@ -415,12 +415,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
   const [selectedBorderEdgeIndex, setSelectedBorderEdgeIndex] = useState<number>(0);
   const [editingHedgeSegmentId, setEditingHedgeSegmentId] = useState<string | null>(null);
   const [hedgeDraft, setHedgeDraft] = useState<{
+    kind: 'hedge' | 'wall' | 'trellis';
     fullSide: boolean;
     startM: string;
     endM: string;
     heightCm: string;
     name: string;
   }>({
+    kind: 'hedge',
     fullSide: true,
     startM: '0',
     endM: '5',
@@ -1530,13 +1532,14 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
     if (!edge) return;
     setSelectedBorderEdgeIndex(edge.index);
     setEditingHedgeSegmentId(null);
-    setHedgeDraft({
+    setHedgeDraft((prev) => ({
+      kind: prev.kind || 'hedge',
       fullSide: true,
       startM: '0',
       endM: (edge.lengthCm / 100).toFixed(2),
-      heightCm: '250',
+      heightCm: prev.kind === 'wall' ? '200' : prev.kind === 'trellis' ? '180' : '250',
       name: '',
-    });
+    }));
   };
 
   const openAdvisorWithCandidate = (opts?: {
@@ -7398,10 +7401,10 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     <div>
                       <h4 className="text-sm font-semibold text-emerald-950 flex items-center gap-1.5">
                         <Shrub className="w-4 h-4 text-emerald-700" />
-                        <span>Haies extérieures de bordure</span>
+                        <span>Bordures extérieures (Haie, Mur, Palissage)</span>
                       </h4>
                       <p className="text-xs text-emerald-800/80 mt-0.5">
-                        Les mesures du terrain restent strictement des <strong>cotes intérieures</strong> : chaque haie est tracée à l’extérieur du bord. Cliquez un <strong>Côté</strong> directement sur le plan pour voir ses repères <strong>0 m → fin</strong> et sa prévisualisation en direct.
+                        Les mesures du terrain restent strictement des <strong>cotes intérieures</strong> : chaque haie, mur ou palissage est tracé à l’extérieur du bord. Cliquez un <strong>Côté</strong> directement sur le plan pour voir ses repères <strong>0 m → fin</strong> et sa prévisualisation en direct.
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -7430,7 +7433,46 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                   </div>
 
                   {activeEdge && (
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-white p-3 rounded-xl border border-emerald-200/80">
+                    <div className="bg-white p-3 rounded-xl border border-emerald-200/80 space-y-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-semibold text-stone-600">Type de bordure :</span>
+                        <div className="inline-flex items-center gap-1 bg-stone-100 p-0.5 rounded-lg border border-stone-200">
+                          {(
+                            [
+                              { id: 'hedge', label: 'Haie', activeCls: 'bg-emerald-600 text-white shadow-xs' },
+                              { id: 'wall', label: 'Mur', activeCls: 'bg-stone-700 text-white shadow-xs' },
+                              { id: 'trellis', label: 'Palissage', activeCls: 'bg-amber-700 text-white shadow-xs' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                setHedgeDraft((prev) => ({
+                                  ...prev,
+                                  kind: opt.id,
+                                  heightCm:
+                                    editingHedgeSegmentId
+                                      ? prev.heightCm
+                                      : opt.id === 'wall'
+                                        ? '200'
+                                        : opt.id === 'trellis'
+                                          ? '180'
+                                          : '250',
+                                }))
+                              }
+                              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                                hedgeDraft.kind === opt.id
+                                  ? opt.activeCls
+                                  : 'text-stone-600 hover:text-stone-900 hover:bg-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
                       <div className="md:col-span-3">
                         <label className="block text-[11px] font-semibold text-stone-600 mb-1">Côté du terrain</label>
                         <select
@@ -7548,7 +7590,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       </div>
 
                       <div className="md:col-span-3">
-                        <label className="block text-[11px] font-semibold text-stone-600 mb-1">Hauteur haie (cm)</label>
+                        <label className="block text-[11px] font-semibold text-stone-600 mb-1">
+                          {hedgeDraft.kind === 'wall'
+                            ? 'Hauteur mur (cm)'
+                            : hedgeDraft.kind === 'trellis'
+                              ? 'Hauteur palissage (cm)'
+                              : 'Hauteur haie (cm)'}
+                        </label>
                         <input
                           type="text"
                           inputMode="numeric"
@@ -7577,7 +7625,13 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             type="text"
                             value={hedgeDraft.name}
                             onChange={(e) => setHedgeDraft((prev) => ({ ...prev, name: e.target.value }))}
-                            placeholder="Ex: Cyprès, Charmille"
+                            placeholder={
+                              hedgeDraft.kind === 'wall'
+                                ? 'Ex: Mur pierre, Parpaing'
+                                : hedgeDraft.kind === 'trellis'
+                                  ? 'Ex: Palissage bois, Treillis'
+                                  : 'Ex: Cyprès, Charmille'
+                            }
                             className="w-full px-2 py-1.5 rounded-lg border border-stone-200 text-xs"
                           />
                         </div>
@@ -7604,6 +7658,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 startCm: sCm,
                                 endCm: eCm,
                                 heightCm: parsedHeight,
+                                kind: hedgeDraft.kind,
                                 ...(hedgeDraft.name.trim() ? { name: hedgeDraft.name.trim() } : {}),
                               };
                               const nextList = editingHedgeSegmentId
@@ -7628,6 +7683,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                           )}
                         </div>
                       </div>
+                      </div>
                     </div>
                   )}
 
@@ -7636,11 +7692,25 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       {borderHedges.map((seg) => {
                         const ed = terrainEdges[seg.edgeIndex];
                         const isFull = ed && seg.startCm <= 1 && Math.abs(seg.endCm - ed.lengthCm) <= 5;
+                        const segKind = seg.kind === 'wall' ? 'wall' : seg.kind === 'trellis' ? 'trellis' : 'hedge';
+                        const kindBadgeLabel = segKind === 'wall' ? 'Mur' : segKind === 'trellis' ? 'Palissage' : 'Haie';
+                        const kindBadgeCls =
+                          segKind === 'wall'
+                            ? 'bg-stone-200 text-stone-800'
+                            : segKind === 'trellis'
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-emerald-100 text-emerald-800';
                         return (
                           <div
                             key={seg.id}
                             className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs bg-white ${
-                              editingHedgeSegmentId === seg.id ? 'border-emerald-600 ring-1 ring-emerald-400' : 'border-emerald-200'
+                              editingHedgeSegmentId === seg.id
+                                ? 'border-emerald-600 ring-1 ring-emerald-400'
+                                : segKind === 'wall'
+                                  ? 'border-stone-300'
+                                  : segKind === 'trellis'
+                                    ? 'border-amber-300'
+                                    : 'border-emerald-200'
                             }`}
                           >
                             <button
@@ -7649,6 +7719,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                 setSelectedBorderEdgeIndex(seg.edgeIndex);
                                 setEditingHedgeSegmentId(seg.id);
                                 setHedgeDraft({
+                                  kind: segKind,
                                   fullSide: Boolean(isFull),
                                   startM: (seg.startCm / 100).toFixed(2),
                                   endM: (seg.endCm / 100).toFixed(2),
@@ -7656,12 +7727,15 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                                   name: seg.name || '',
                                 });
                               }}
-                              className="text-left cursor-pointer hover:text-emerald-800"
+                              className="text-left cursor-pointer hover:text-emerald-800 inline-flex items-center gap-1.5"
                             >
+                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${kindBadgeCls}`}>
+                                {kindBadgeLabel}
+                              </span>
                               <span className="font-semibold text-stone-800">
                                 Côté {seg.edgeIndex + 1}{seg.name ? ` · ${seg.name}` : ''}
                               </span>
-                              <span className="text-stone-500 ml-1.5 font-mono text-[11px]">
+                              <span className="text-stone-500 font-mono text-[11px]">
                                 {isFull
                                   ? 'entier'
                                   : `${(seg.startCm / 100).toFixed(1)}–${(seg.endCm / 100).toFixed(1)}m`} · H {(seg.heightCm / 100).toFixed(1)}m
@@ -7671,7 +7745,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                               type="button"
                               onClick={() => void persistBorderHedges(borderHedges.filter((h) => h.id !== seg.id))}
                               className="text-stone-400 hover:text-red-600 cursor-pointer"
-                              title="Supprimer cette haie extérieure"
+                              title="Supprimer cette bordure extérieure"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -9755,6 +9829,22 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     !isHandActive &&
                     !isPanning;
 
+                  const buildFlatBorderPath = (
+                    ax: number,
+                    ay: number,
+                    bx: number,
+                    by: number,
+                    ox: number,
+                    oy: number,
+                    thickPx: number
+                  ) => {
+                    const oAx = ax + ox * thickPx;
+                    const oAy = ay + oy * thickPx;
+                    const oBx = bx + ox * thickPx;
+                    const oBy = by + oy * thickPx;
+                    return `M ${ax.toFixed(1)} ${ay.toFixed(1)} L ${bx.toFixed(1)} ${by.toFixed(1)} L ${oBx.toFixed(1)} ${oBy.toFixed(1)} L ${oAx.toFixed(1)} ${oAy.toFixed(1)} Z`;
+                  };
+
                   const openHedgeSegmentForEdit = (seg: BorderHedgeSegment) => {
                     const ed = terrainEdges[seg.edgeIndex];
                     const isFull = Boolean(ed && seg.startCm <= 1 && Math.abs(seg.endCm - ed.lengthCm) <= 5);
@@ -9763,6 +9853,7 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     setSelectedBorderEdgeIndex(seg.edgeIndex);
                     setEditingHedgeSegmentId(seg.id);
                     setHedgeDraft({
+                      kind: seg.kind === 'wall' ? 'wall' : seg.kind === 'trellis' ? 'trellis' : 'hedge',
                       fullSide: isFull,
                       startM: (seg.startCm / 100).toFixed(2),
                       endM: (seg.endCm / 100).toFixed(2),
@@ -9790,19 +9881,35 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                       const ay = pA.y * zoom;
                       const bx = pB.x * zoom;
                       const by = pB.y * zoom;
-                      const baseThickCm = Math.max(60, Math.min(135, Math.round(seg.heightCm * 0.3)));
-                      const thickPx = Math.max(baseThickCm * zoom, 18);
-                      const pathD = buildHedgeBushPath(ax, ay, bx, by, edge.outwardX, edge.outwardY, thickPx);
+                      const segKind: 'hedge' | 'wall' | 'trellis' =
+                        seg.kind === 'wall' ? 'wall' : seg.kind === 'trellis' ? 'trellis' : 'hedge';
+                      const baseThickCm =
+                        segKind === 'wall'
+                          ? 34
+                          : segKind === 'trellis'
+                            ? 18
+                            : Math.max(60, Math.min(135, Math.round(seg.heightCm * 0.3)));
+                      const thickPx =
+                        segKind === 'wall'
+                          ? Math.max(baseThickCm * zoom, 10)
+                          : segKind === 'trellis'
+                            ? Math.max(baseThickCm * zoom, 7)
+                            : Math.max(baseThickCm * zoom, 18);
+                      const pathD =
+                        segKind === 'hedge'
+                          ? buildHedgeBushPath(ax, ay, bx, by, edge.outwardX, edge.outwardY, thickPx)
+                          : buildFlatBorderPath(ax, ay, bx, by, edge.outwardX, edge.outwardY, thickPx);
                       const spanM = ((endC - startC) / 100).toFixed(1).replace('.', ',');
                       const heightM = (seg.heightCm / 100).toFixed(1).replace('.', ',');
                       const badgeCenterPx = {
-                        x: (ax + bx) / 2 + edge.outwardX * (thickPx * 0.55),
-                        y: (ay + by) / 2 + edge.outwardY * (thickPx * 0.55),
+                        x: (ax + bx) / 2 + edge.outwardX * Math.max(thickPx * 0.55, 11),
+                        y: (ay + by) / 2 + edge.outwardY * Math.max(thickPx * 0.55, 11),
                       };
                       const isEditingThis = isEditingBorderHedges && editingHedgeSegmentId === seg.id;
                       const isVerticalEdge = Math.abs(edge.outwardX) > 0.72;
                       return {
                         seg,
+                        segKind,
                         edge,
                         ax,
                         ay,
@@ -9837,15 +9944,29 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                     const ay = (activeEditEdge.p1.y + activeEditEdge.dirY * sCm) * zoom;
                     const bx = (activeEditEdge.p1.x + activeEditEdge.dirX * eCm) * zoom;
                     const by = (activeEditEdge.p1.y + activeEditEdge.dirY * eCm) * zoom;
-                    const baseThickCm = Math.max(60, Math.min(135, Math.round(draftH * 0.3)));
-                    const thickPx = Math.max(baseThickCm * zoom, 18);
+                    const draftKind = hedgeDraft.kind;
+                    const baseThickCm =
+                      draftKind === 'wall'
+                        ? 34
+                        : draftKind === 'trellis'
+                          ? 18
+                          : Math.max(60, Math.min(135, Math.round(draftH * 0.3)));
+                    const thickPx =
+                      draftKind === 'wall'
+                        ? Math.max(baseThickCm * zoom, 10)
+                        : draftKind === 'trellis'
+                          ? Math.max(baseThickCm * zoom, 7)
+                          : Math.max(baseThickCm * zoom, 18);
                     return {
                       ax,
                       ay,
                       bx,
                       by,
                       thickPx,
-                      pathD: buildHedgeBushPath(ax, ay, bx, by, activeEditEdge.outwardX, activeEditEdge.outwardY, thickPx),
+                      pathD:
+                        draftKind === 'hedge'
+                          ? buildHedgeBushPath(ax, ay, bx, by, activeEditEdge.outwardX, activeEditEdge.outwardY, thickPx)
+                          : buildFlatBorderPath(ax, ay, bx, by, activeEditEdge.outwardX, activeEditEdge.outwardY, thickPx),
                       label: `Aperçu : ${(sCm / 100).toFixed(1)}–${(eCm / 100).toFixed(1)} m · H ${(draftH / 100).toFixed(1)} m`,
                       midX: (ax + bx) / 2 + activeEditEdge.outwardX * (thickPx + 14),
                       midY: (ay + by) / 2 + activeEditEdge.outwardY * (thickPx + 14),
@@ -9874,92 +9995,130 @@ export function Orchard({ setCurrentView }: { setCurrentView?: (view: string) =>
                             <circle cx="13" cy="6" r="4" fill="#34d399" opacity="0.65" />
                             <circle cx="9" cy="13" r="4.5" fill="#064e3b" opacity="0.75" />
                           </pattern>
+                          <pattern id="ext-wall-stone-pat" width="16" height="8" patternUnits="userSpaceOnUse">
+                            <rect width="16" height="8" fill="#78716c" />
+                            <line x1="0" y1="4" x2="16" y2="4" stroke="#d6d3d1" strokeWidth="0.9" />
+                            <line x1="8" y1="0" x2="8" y2="4" stroke="#d6d3d1" strokeWidth="0.9" />
+                            <line x1="0" y1="4" x2="0" y2="8" stroke="#d6d3d1" strokeWidth="0.9" />
+                          </pattern>
+                          <pattern id="ext-trellis-wood-pat" width="10" height="10" patternUnits="userSpaceOnUse">
+                            <rect width="10" height="10" fill="#92400e" />
+                            <path d="M 0 10 L 10 0 M 0 0 L 10 10" stroke="#fde68a" strokeWidth="1" opacity="0.65" />
+                          </pattern>
                         </defs>
 
-                        {renderedHedges.map(({ seg, edge, ax, ay, bx, by, thickPx, pathD, isEditingThis }) => (
-                          <g key={`ext-hedge-shape-${seg.id}`}>
-                            {/* Subtle soft shadow base along outside edge */}
-                            <path
-                              d={pathD}
-                              fill={isEditingThis ? 'url(#ext-hedge-foliage-pat-active)' : 'url(#ext-hedge-foliage-pat)'}
-                              fillOpacity={0.94}
-                              stroke={isEditingThis ? '#f59e0b' : '#14532d'}
-                              strokeWidth={isEditingThis ? 2.5 : 1.75}
-                              strokeLinejoin="round"
-                              className={canClickPlacedHedge ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'}
-                              onClick={
-                                canClickPlacedHedge
-                                  ? (e) => {
-                                      e.stopPropagation();
-                                      openHedgeSegmentForEdit(seg);
-                                    }
-                                  : undefined
-                              }
-                            />
-                            {/* Crisp start/end boundary ticks showing exact portion covered */}
-                            <line
-                              x1={ax}
-                              y1={ay}
-                              x2={ax + edge.outwardX * (thickPx + 6)}
-                              y2={ay + edge.outwardY * (thickPx + 6)}
-                              stroke={isEditingThis ? '#f59e0b' : '#14532d'}
-                              strokeWidth={2}
-                            />
-                            <line
-                              x1={bx}
-                              y1={by}
-                              x2={bx + edge.outwardX * (thickPx + 6)}
-                              y2={by + edge.outwardY * (thickPx + 6)}
-                              stroke={isEditingThis ? '#f59e0b' : '#14532d'}
-                              strokeWidth={2}
-                            />
-                            {/* Crisp interior terrain contact border */}
-                            <line
-                              x1={ax}
-                              y1={ay}
-                              x2={bx}
-                              y2={by}
-                              stroke="#bbf7d0"
-                              strokeWidth={1.5}
-                              strokeDasharray="4 3"
-                            />
-                          </g>
-                        ))}
+                        {renderedHedges.map(({ seg, segKind, edge, ax, ay, bx, by, thickPx, pathD, isEditingThis }) => {
+                          const fillUrl =
+                            segKind === 'wall'
+                              ? 'url(#ext-wall-stone-pat)'
+                              : segKind === 'trellis'
+                                ? 'url(#ext-trellis-wood-pat)'
+                                : isEditingThis
+                                  ? 'url(#ext-hedge-foliage-pat-active)'
+                                  : 'url(#ext-hedge-foliage-pat)';
+                          const strokeCol = isEditingThis
+                            ? '#f59e0b'
+                            : segKind === 'wall'
+                              ? '#44403c'
+                              : segKind === 'trellis'
+                                ? '#78350f'
+                                : '#14532d';
+                          const innerContactCol =
+                            segKind === 'wall' ? '#e7e5e4' : segKind === 'trellis' ? '#fef3c7' : '#bbf7d0';
+                          return (
+                            <g key={`ext-hedge-shape-${seg.id}`}>
+                              <path
+                                d={pathD}
+                                fill={fillUrl}
+                                fillOpacity={0.94}
+                                stroke={strokeCol}
+                                strokeWidth={isEditingThis ? 2.5 : 1.75}
+                                strokeLinejoin="round"
+                                className={canClickPlacedHedge ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'}
+                                onClick={
+                                  canClickPlacedHedge
+                                    ? (e) => {
+                                        e.stopPropagation();
+                                        openHedgeSegmentForEdit(seg);
+                                      }
+                                    : undefined
+                                }
+                              />
+                              <line
+                                x1={ax}
+                                y1={ay}
+                                x2={ax + edge.outwardX * (thickPx + 6)}
+                                y2={ay + edge.outwardY * (thickPx + 6)}
+                                stroke={strokeCol}
+                                strokeWidth={2}
+                              />
+                              <line
+                                x1={bx}
+                                y1={by}
+                                x2={bx + edge.outwardX * (thickPx + 6)}
+                                y2={by + edge.outwardY * (thickPx + 6)}
+                                stroke={strokeCol}
+                                strokeWidth={2}
+                              />
+                              <line
+                                x1={ax}
+                                y1={ay}
+                                x2={bx}
+                                y2={by}
+                                stroke={innerContactCol}
+                                strokeWidth={1.5}
+                                strokeDasharray={segKind === 'wall' ? undefined : '4 3'}
+                              />
+                            </g>
+                          );
+                        })}
                       </svg>
 
-                      {/* Readable HTML Pill Badges on Placed Hedges */}
+                      {/* Readable HTML Pill Badges on Placed Exterior Borders */}
                       <div className="absolute inset-0 pointer-events-none z-[12]">
-                        {renderedHedges.map(({ seg, spanM, heightM, badgeCenterPx, isEditingThis, isVerticalEdge }) => (
-                          <button
-                            key={`ext-hedge-badge-${seg.id}`}
-                            type="button"
-                            onClick={(e) => {
-                              if (!canClickPlacedHedge) return;
-                              e.stopPropagation();
-                              openHedgeSegmentForEdit(seg);
-                            }}
-                            className={`absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full shadow-md border text-[10px] font-semibold whitespace-nowrap transition-transform ${
-                              canClickPlacedHedge ? 'pointer-events-auto cursor-pointer hover:scale-105' : 'pointer-events-none'
-                            } ${
-                              isEditingThis
-                                ? 'bg-amber-500 border-white text-white ring-2 ring-amber-300'
-                                : 'bg-emerald-950/90 border-emerald-300/80 text-white'
-                            }`}
-                            style={{
-                              left: badgeCenterPx.x,
-                              top: badgeCenterPx.y,
-                              transform: isVerticalEdge
-                                ? 'translate(-50%, -50%) rotate(-90deg)'
-                                : 'translate(-50%, -50%)',
-                            }}
-                            title={`Haie extérieure (Côté ${seg.edgeIndex + 1}) : ${spanM} m · Hauteur ${heightM} m — Cliquer pour modifier`}
-                          >
-                            <Shrub className="w-3 h-3 text-emerald-300 shrink-0" />
-                            <span>{seg.name ? seg.name : `Haie Côté ${seg.edgeIndex + 1}`}</span>
-                            <span className="opacity-80">· {spanM}m</span>
-                            <span className="px-1 py-0.2 rounded bg-white/15 font-mono">H {heightM}m</span>
-                          </button>
-                        ))}
+                        {renderedHedges.map(({ seg, segKind, spanM, heightM, badgeCenterPx, isEditingThis, isVerticalEdge }) => {
+                          const defaultLabel = segKind === 'wall' ? 'Mur' : segKind === 'trellis' ? 'Palissage' : 'Haie';
+                          const badgeCls = isEditingThis
+                            ? 'bg-amber-500 border-white text-white ring-2 ring-amber-300'
+                            : segKind === 'wall'
+                              ? 'bg-stone-800/92 border-stone-300/80 text-white'
+                              : segKind === 'trellis'
+                                ? 'bg-amber-900/92 border-amber-300/80 text-white'
+                                : 'bg-emerald-950/90 border-emerald-300/80 text-white';
+                          return (
+                            <button
+                              key={`ext-hedge-badge-${seg.id}`}
+                              type="button"
+                              onClick={(e) => {
+                                if (!canClickPlacedHedge) return;
+                                e.stopPropagation();
+                                openHedgeSegmentForEdit(seg);
+                              }}
+                              className={`absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full shadow-md border text-[10px] font-semibold whitespace-nowrap transition-transform ${
+                                canClickPlacedHedge ? 'pointer-events-auto cursor-pointer hover:scale-105' : 'pointer-events-none'
+                              } ${badgeCls}`}
+                              style={{
+                                left: badgeCenterPx.x,
+                                top: badgeCenterPx.y,
+                                transform: isVerticalEdge
+                                  ? 'translate(-50%, -50%) rotate(-90deg)'
+                                  : 'translate(-50%, -50%)',
+                              }}
+                              title={`${defaultLabel} extérieur (Côté ${seg.edgeIndex + 1}) : ${spanM} m · Hauteur ${heightM} m — Cliquer pour modifier`}
+                            >
+                              {segKind === 'hedge' ? (
+                                <Shrub className="w-3 h-3 text-emerald-300 shrink-0" />
+                              ) : segKind === 'trellis' ? (
+                                <Grid3X3 className="w-3 h-3 text-amber-300 shrink-0" />
+                              ) : (
+                                <Ruler className="w-3 h-3 text-stone-300 shrink-0" />
+                              )}
+                              <span>{seg.name ? seg.name : `${defaultLabel} Côté ${seg.edgeIndex + 1}`}</span>
+                              <span className="opacity-80">· {spanM}m</span>
+                              <span className="px-1 py-0.2 rounded bg-white/15 font-mono">H {heightM}m</span>
+                            </button>
+                          );
+                        })}
                       </div>
 
                       {/* 2) Interactive Côté 1..N Labels, Meter Graduations & Live Draft Preview */}

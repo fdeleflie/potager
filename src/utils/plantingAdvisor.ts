@@ -572,9 +572,11 @@ export function buildShadowScene(params: {
     const start = Math.max(0, Math.min(edge.lengthCm, Number(seg.startCm) || 0));
     const end = Math.max(start, Math.min(edge.lengthCm, Number(seg.endCm) || edge.lengthCm));
     if (end - start < 10) continue;
+    const borderKindLabel =
+      seg.kind === 'wall' ? 'Mur' : seg.kind === 'trellis' ? 'Palissage' : 'Haie';
     segments.push({
       id: seg.id,
-      label: seg.name || `Haie ${edge.label}`,
+      label: seg.name || `${borderKindLabel} ${edge.label}`,
       ax: edge.p1.x + edge.dirX * start,
       ay: edge.p1.y + edge.dirY * start,
       bx: edge.p1.x + edge.dirX * end,

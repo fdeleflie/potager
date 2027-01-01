@@ -1325,6 +1325,15 @@ function buildStructure3D(
     return root;
   }
 
+  // Always render greenhouses as glazed arches/gabled roofs — never let long proportions
+  // (like narrow tunnels) fall through to isLinearStructure or the stone polygon fallback.
+  if (kind === 'greenhouse') {
+    root.add(
+      buildGreenhouse(wM, dM, heightM, Boolean(structure.isTunnelArch), textures, isSoftwareGl)
+    );
+    return root;
+  }
+
   // Custom freeform polygon shapePoints
   if (Array.isArray(structure.shapePoints) && structure.shapePoints.length >= 3) {
     const shape = new THREE.Shape();
@@ -1424,6 +1433,11 @@ function buildStructure3D(
     return root;
   }
 
+  if (kind === 'building') {
+    root.add(buildBuilding(structure, wM, dM, heightM, textures));
+    return root;
+  }
+
   // Linear structures (fences, walls, hedges)
   if (isLinearStructure(structure) || kind === 'fence' || kind === 'wall' || kind === 'hedge') {
     const alongX = wM >= dM;
@@ -1432,18 +1446,6 @@ function buildStructure3D(
     const inner = buildLinearWallOrFence(structure, kind === 'wall' || kind === 'fence' || kind === 'hedge' ? kind : 'wall', len, thick, heightM, textures);
     if (!alongX) inner.rotation.y = Math.PI / 2;
     root.add(inner);
-    return root;
-  }
-
-  if (kind === 'greenhouse') {
-    root.add(
-      buildGreenhouse(wM, dM, heightM, Boolean(structure.isTunnelArch), textures, isSoftwareGl)
-    );
-    return root;
-  }
-
-  if (kind === 'building') {
-    root.add(buildBuilding(structure, wM, dM, heightM, textures));
     return root;
   }
 
@@ -1656,29 +1658,33 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     root.add(stake);
   }
 
-  // 4. Exterior border hedges along exact terrain edges
+  // 4. Exterior border elements (hedges, stone walls, wooden trellises) along exact terrain edges
   borderHedges.forEach((seg) => {
     const edge = edges.find((e) => e.index === seg.edgeIndex);
     if (!edge) return;
+    const segKind = seg.kind === 'wall' ? 'wall' : seg.kind === 'trellis' ? 'trellis' : 'hedge';
     const startCm = Math.max(0, Math.min(edge.lengthCm, Number(seg.startCm) || 0));
     const endCm = Math.max(startCm + 10, Math.min(edge.lengthCm, Number(seg.endCm) || edge.lengthCm));
     const segLenM = (endCm - startCm) / 100;
     const midCm = (startCm + endCm) / 2;
-    const offsetOutCm = 48; // sits just outside the parcel boundary
+    const offsetOutCm = segKind === 'wall' ? 16 : segKind === 'trellis' ? 10 : 48;
+    const thickM = segKind === 'wall' ? 0.28 : segKind === 'trellis' ? 0.12 : 0.9;
     const mx = edge.p1.x + edge.dirX * midCm + edge.outwardX * offsetOutCm;
     const mz = edge.p1.y + edge.dirY * midCm + edge.outwardY * offsetOutCm;
     const hM = Math.max(0.8, (Number(seg.heightCm) || 220) / 100);
     const fakeStruct: Structure = {
       id: seg.id,
       terrainId: '',
-      name: seg.name || 'Haie',
-      type: 'hedge',
+      name: seg.name || (segKind === 'wall' ? 'Mur' : segKind === 'trellis' ? 'Palissage' : 'Haie'),
+      type: segKind === 'wall' ? 'wall' : segKind === 'trellis' ? 'fence' : 'hedge',
       positions: [],
     };
-    const hedgeGroup = buildLinearWallOrFence(fakeStruct, 'hedge', segLenM, 0.9, hM, textures);
-    hedgeGroup.position.set((mx - centerXCm) / 100, 0, (mz - centerZCm) / 100);
-    hedgeGroup.rotation.y = -Math.atan2(edge.dirY, edge.dirX);
-    root.add(hedgeGroup);
+    const borderKind3D: 'wall' | 'fence' | 'hedge' =
+      segKind === 'wall' ? 'wall' : segKind === 'trellis' ? 'fence' : 'hedge';
+    const borderGroup = buildLinearWallOrFence(fakeStruct, borderKind3D, segLenM, thickM, hM, textures);
+    borderGroup.position.set((mx - centerXCm) / 100, 0, (mz - centerZCm) / 100);
+    borderGroup.rotation.y = -Math.atan2(edge.dirY, edge.dirX);
+    root.add(borderGroup);
   });
 
   // 5. Structures (walls, fences, sheds, greenhouses, paths, ponds, beds)

@@ -78,6 +78,7 @@ export interface BorderHedgeSegment {
   endCm: number;
   heightCm: number;
   name?: string;
+  kind?: 'hedge' | 'wall' | 'trellis';
 }
 
 export interface Tree {

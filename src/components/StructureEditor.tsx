@@ -129,9 +129,11 @@ export const StructureEditor = ({
   const isExclusionZone = structure.type === 'exclusion_zone';
   const isCircular = Boolean(structure.isCircular) && !hasPolygon;
   const isLinear = structure.type === 'fence' || structure.type === 'path' || structure.type === 'hedge';
+  const isVegetableGarden = structure.type === 'vegetable_garden';
   const supportsVerticalHeight =
     !isLandmark &&
     !isExclusionZone &&
+    !isVegetableGarden &&
     structure.type !== 'water' &&
     structure.type !== 'path' &&
     !structure.isBackground;
@@ -159,7 +161,9 @@ export const StructureEditor = ({
             ? "Modifier l'arbre d'ombrage"
             : isExclusionZone
               ? "Modifier la zone d'exclusion"
-              : "Modifier l'élément"}
+              : isVegetableGarden
+                ? 'Modifier la zone potagère'
+                : "Modifier l'élément"}
         </h4>
         <button 
           onClick={onClose}
@@ -183,7 +187,21 @@ export const StructureEditor = ({
         <label className="block text-sm font-medium text-stone-700 mb-1">Type</label>
         <select
           value={structure.type}
-          onChange={(e) => onUpdate({ type: e.target.value })}
+          onChange={(e) => {
+            const nextType = e.target.value;
+            if (nextType === 'vegetable_garden') {
+              setHeightCm(undefined);
+              onUpdate({
+                type: nextType,
+                heightCm: undefined,
+                isTranslucent: undefined,
+                isTunnelArch: undefined,
+                isCircular: undefined,
+              });
+            } else {
+              onUpdate({ type: nextType });
+            }
+          }}
           className="w-full px-3 py-2 rounded-lg border border-stone-200 focus:ring-2 focus:ring-emerald-500 outline-none bg-white"
         >
           <option value="building">Bâtiment / Abri</option>
@@ -194,6 +212,7 @@ export const StructureEditor = ({
           <option value="exclusion_zone">Zone d'exclusion (plantation interdite)</option>
           <option value="path">Allée / Terrasse</option>
           <option value="water">Point d'eau</option>
+          <option value="vegetable_garden">Zone potagère</option>
           <option value="landmark">Repère visuel</option>
           <option value="other">Autre</option>
         </select>
@@ -504,7 +523,7 @@ export const StructureEditor = ({
       <div>
         <label className="block text-sm font-medium text-stone-700 mb-1">Couleur</label>
         <div className="flex flex-wrap gap-2">
-          {['#78716c', '#059669', '#0284c7', '#7c3aed', '#db2777', '#ea580c', '#ca8a04'].map(c => (
+          {['#78716c', '#059669', '#0284c7', '#7c3aed', '#db2777', '#ea580c', '#ca8a04', '#a16207'].map(c => (
             <button
               key={c}
               onClick={() => onUpdate({ color: c })}
