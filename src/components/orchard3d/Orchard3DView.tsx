@@ -10,18 +10,23 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
+  CircleDot,
   Crosshair,
   Eye,
   Flower2,
   Footprints,
   Image as ImageIcon,
+  Leaf,
   Palette,
   RotateCcw,
   RotateCw,
   Ruler,
   Scale,
+  Snowflake,
   Sprout,
+  Sun,
   Tag,
+  Tags,
   Trees,
   X,
 } from 'lucide-react';
@@ -40,10 +45,16 @@ import {
 import {
   Orchard3DTreeAnchor,
   Orchard3DTreeData,
+  OrchardSeason,
   buildOrchard3DScene,
   normalizeSpeciesKey,
 } from './builders';
-import { createCardinalSprite, createOrchardTextureSet, OrchardTextureSet } from './textures';
+import {
+  createBadgeVisualMaterial,
+  createCardinalSprite,
+  createOrchardTextureSet,
+  OrchardTextureSet,
+} from './textures';
 
 export interface Orchard3DViewProps {
   terrainName: string;
@@ -96,6 +107,7 @@ const _raycaster = new THREE.Raycaster();
 const _arcStart = new THREE.Vector3();
 const _arcEnd = new THREE.Vector3();
 const _arcMid = new THREE.Vector3();
+const _camDir = new THREE.Vector3();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -123,6 +135,7 @@ function disposeObjectTree(obj: THREE.Object3D) {
     if (mesh.material) {
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       mats.forEach((m) => {
+        if (m.userData?.sharedBadgeMaterial) return;
         if (!disposedMats.has(m)) {
           disposedMats.add(m);
           const std = m as THREE.MeshStandardMaterial;
@@ -237,8 +250,11 @@ export default function Orchard3DView({
   const mountRef = useRef<HTMLDivElement>(null);
   const [cameraMode, setCameraMode] = useState<'orbit' | 'walk'>('orbit');
   const [growthMode, setGrowthMode] = useState<'adult' | 'young'>('adult');
+  const [season, setSeason] = useState<OrchardSeason>('summer');
   const [showBgImage, setShowBgImage] = useState<boolean>(false);
   const [showLabels, setShowLabels] = useState<boolean>(false);
+  const [showVarieties, setShowVarieties] = useState<boolean>(false);
+  const [showCatalogRings, setShowCatalogRings] = useState<boolean>(false);
   const [showLegend, setShowLegend] = useState<boolean>(false);
   const [activeSpeciesFilter, setActiveSpeciesFilter] = useState<string | null>(null);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
@@ -248,11 +264,18 @@ export default function Orchard3DView({
   const cameraModeRef = useRef<'orbit' | 'walk'>('orbit');
   const selectedPickRef = useRef<SelectedPick | null>(null);
   const showLabelsRef = useRef<boolean>(false);
+  const showVarietiesRef = useRef<boolean>(false);
+  const showCatalogRingsRef = useRef<boolean>(false);
+  const seasonRef = useRef<OrchardSeason>('summer');
   const activeSpeciesFilterRef = useRef<string | null>(null);
+  const compassDialRef = useRef<HTMLDivElement>(null);
   const resetViewFnRef = useRef<(() => void) | null>(null);
-  const rebuildSceneFnRef = useRef<((growth: 'adult' | 'young', bg: boolean) => void) | null>(null);
+  const alignNorthFnRef = useRef<(() => void) | null>(null);
+  const rebuildSceneFnRef = useRef<((growth: 'adult' | 'young', bg: boolean, activeSeason: OrchardSeason) => void) | null>(null);
   const updateSelectionVisualsFnRef = useRef<((pick: SelectedPick | null) => void) | null>(null);
-  const applySpeciesVisualsFnRef = useRef<((labelsVisible: boolean, filterKey: string | null) => void) | null>(null);
+  const applySpeciesVisualsFnRef = useRef<
+    ((labelsVisible: boolean, varietiesVisible: boolean, filterKey: string | null, ringsVisible: boolean) => void) | null
+  >(null);
   const focusTreeFnRef = useRef<((pickId: string, switchToOrbit?: boolean) => void) | null>(null);
   const rotateVinesInPlaceFnRef = useRef<((updates: Array<{ id: string; rotation: number }>) => void) | null>(null);
   const latestTreesRef = useRef<Orchard3DTreeData[]>(trees);
@@ -300,9 +323,11 @@ export default function Orchard3DView({
 
   useEffect(() => {
     showLabelsRef.current = showLabels;
+    showVarietiesRef.current = showVarieties;
+    showCatalogRingsRef.current = showCatalogRings;
     activeSpeciesFilterRef.current = activeSpeciesFilter;
-    applySpeciesVisualsFnRef.current?.(showLabels, activeSpeciesFilter);
-  }, [showLabels, activeSpeciesFilter]);
+    applySpeciesVisualsFnRef.current?.(showLabels, showVarieties, activeSpeciesFilter, showCatalogRings);
+  }, [showLabels, showVarieties, activeSpeciesFilter, showCatalogRings]);
 
   const allPlacedTrees = useMemo(() => trees.map((item) => item.tree), [trees]);
   const treeDataById = useMemo(() => {
@@ -409,8 +434,9 @@ export default function Orchard3DView({
   }, [selectedPick]);
 
   useEffect(() => {
-    rebuildSceneFnRef.current?.(growthMode, showBgImage);
-  }, [growthMode, showBgImage]);
+    seasonRef.current = season;
+    rebuildSceneFnRef.current?.(growthMode, showBgImage, season);
+  }, [growthMode, showBgImage, season]);
 
   useEffect(() => {
     const updates: Array<{ id: string; rotation: number }> = [];
@@ -495,7 +521,7 @@ export default function Orchard3DView({
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.02;
+    renderer.toneMappingExposure = 1.04;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     // User explicitly requested no real-time shadow management
     renderer.shadowMap.enabled = false;
@@ -518,9 +544,10 @@ export default function Orchard3DView({
     const textures: OrchardTextureSet = createOrchardTextureSet(renderer);
 
     // Horizon sky dome
+    const skyMat = new THREE.MeshBasicMaterial({ map: textures.skyMap, side: THREE.BackSide, fog: false });
     const skyDome = new THREE.Mesh(
       new THREE.SphereGeometry(220, 28, 16),
-      new THREE.MeshBasicMaterial({ map: textures.skyMap, side: THREE.BackSide, fog: false })
+      skyMat
     );
     scene.add(skyDome);
 
@@ -537,16 +564,16 @@ export default function Orchard3DView({
     const westDirZ = -eastDirZ;
 
     // Crisp sunlit daylight rig aligned to the parcel's true South/North axis (zero shadow maps)
-    const hemiLight = new THREE.HemisphereLight(0xb8dcff, 0x5c753d, 0.9);
+    const hemiLight = new THREE.HemisphereLight(0xc6e2ff, 0x4d6b34, 0.85);
     scene.add(hemiLight);
 
     const sunX = southDirX * 28 + eastDirX * 24;
     const sunZ = southDirZ * 28 + eastDirZ * 24;
-    const sunKey = new THREE.DirectionalLight(0xfff2d6, 2.0);
+    const sunKey = new THREE.DirectionalLight(0xfff1d0, 2.15);
     sunKey.position.set(sunX, 46, sunZ);
     scene.add(sunKey);
 
-    const fillBack = new THREE.DirectionalLight(0xbcd8f8, 0.45);
+    const fillBack = new THREE.DirectionalLight(0xa8ccf4, 0.48);
     fillBack.position.set(-sunX * 0.8, 20, -sunZ * 0.8);
     scene.add(fillBack);
 
@@ -714,19 +741,88 @@ export default function Orchard3DView({
     let activeTreeGroups: THREE.Group[] = [];
     let activeLabelsGroup: THREE.Group | null = null;
     const mutedTintColor = new THREE.Color(0xbac0b5);
+    const badgeMaterialCache = new Map<
+      string,
+      { material: THREE.SpriteMaterial; scaleX: number; scaleY: number }
+    >();
 
-    const applySpeciesVisuals = (labelsVisible: boolean, filterKey: string | null) => {
+    const getCachedBadgeVisual = (
+      primary: string,
+      colorHex: string,
+      secondary?: string
+    ) => {
+      const key = `${primary}|${secondary || ''}|${colorHex}`;
+      const existing = badgeMaterialCache.get(key);
+      if (existing) return existing;
+      const created = createBadgeVisualMaterial(primary, colorHex, secondary);
+      created.material.userData.sharedBadgeMaterial = true;
+      badgeMaterialCache.set(key, created);
+      return created;
+    };
+
+    const applySpeciesVisuals = (
+      labelsVisible: boolean,
+      varietiesVisible: boolean,
+      filterKey: string | null,
+      ringsVisible: boolean
+    ) => {
+      const effectiveSpecies = Boolean(labelsVisible || (filterKey && !varietiesVisible));
+      const effectiveVarieties = Boolean(varietiesVisible);
+      const anyBadgesActive = effectiveSpecies || effectiveVarieties;
+
       if (activeLabelsGroup) {
-        activeLabelsGroup.visible = Boolean(labelsVisible || filterKey);
-        activeLabelsGroup.children.forEach((child) => {
-          child.visible = !filterKey || child.userData?.speciesKey === filterKey;
-        });
+        activeLabelsGroup.visible = anyBadgesActive;
+        if (anyBadgesActive) {
+          activeLabelsGroup.children.forEach((child) => {
+            const sprite = child as THREE.Sprite;
+            const speciesLabel = String(sprite.userData?.speciesLabel || 'Arbre');
+            const varietyLabel = String(sprite.userData?.varietyLabel || '');
+            const badgeColor = String(sprite.userData?.badgeColor || '#10b981');
+            const matchesFilter = !filterKey || sprite.userData?.speciesKey === filterKey;
+
+            if (!matchesFilter) {
+              sprite.visible = false;
+              return;
+            }
+
+            let primary = '';
+            let secondary = '';
+            if (effectiveSpecies && effectiveVarieties) {
+              primary = speciesLabel;
+              secondary = varietyLabel;
+            } else if (effectiveVarieties) {
+              if (!varietyLabel) {
+                sprite.visible = false;
+                return;
+              }
+              primary = varietyLabel;
+            } else {
+              primary = speciesLabel;
+            }
+
+            sprite.visible = true;
+            const cached = getCachedBadgeVisual(primary, badgeColor, secondary || undefined);
+            if (sprite.material !== cached.material) {
+              const oldMat = sprite.material as THREE.SpriteMaterial;
+              if (oldMat && !oldMat.userData?.sharedBadgeMaterial) {
+                oldMat.map?.dispose();
+                oldMat.dispose();
+              }
+              sprite.material = cached.material;
+            }
+            sprite.scale.set(cached.scaleX, cached.scaleY, 1);
+          });
+        }
       }
 
       activeTreeGroups.forEach((group) => {
         const isMatch = !filterKey || group.userData?.speciesKey === filterKey;
+        const showRingForTree = ringsVisible || (Boolean(filterKey) && isMatch);
         group.traverse((child) => {
           const mesh = child as THREE.Mesh;
+          if (mesh.userData?.isCatalogMarkerMesh) {
+            mesh.visible = showRingForTree;
+          }
           if (!mesh.material) return;
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           mats.forEach((mat) => {
@@ -741,10 +837,10 @@ export default function Orchard3DView({
               const basic = mat as THREE.MeshBasicMaterial;
               if (isMatch) {
                 basic.color.copy(mat.userData.baseColor);
-                basic.opacity = basic.depthWrite ? 0.96 : 0.22;
+                basic.opacity = basic.depthWrite ? 0.84 : 0.12;
               } else {
                 basic.color.copy(mat.userData.baseColor).lerp(mutedTintColor, 0.72);
-                basic.opacity = basic.depthWrite ? 0.22 : 0.04;
+                basic.opacity = basic.depthWrite ? 0.2 : 0.03;
               }
             }
           });
@@ -752,7 +848,55 @@ export default function Orchard3DView({
       });
     };
 
-    const rebuild = (growth: 'adult' | 'young', bg: boolean) => {
+    const applySeasonAtmosphere = (activeSeason: OrchardSeason) => {
+      if (activeSeason === 'spring') {
+        scene.background = new THREE.Color(0xd2e9fb);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xd6ecfc);
+        skyMat.color.setHex(0xf7fbff);
+        hemiLight.color.setHex(0xd0ebff);
+        hemiLight.groundColor.setHex(0x5a7f3c);
+        hemiLight.intensity = 0.92;
+        sunKey.color.setHex(0xfff6e0);
+        sunKey.intensity = 2.1;
+        fillBack.color.setHex(0xb6d8fc);
+        fillBack.intensity = 0.5;
+      } else if (activeSeason === 'autumn') {
+        scene.background = new THREE.Color(0xe6decb);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xe6decb);
+        skyMat.color.setHex(0xffecd4);
+        hemiLight.color.setHex(0xf2dfc2);
+        hemiLight.groundColor.setHex(0x6b5a32);
+        hemiLight.intensity = 0.8;
+        sunKey.color.setHex(0xffddb0);
+        sunKey.intensity = 2.05;
+        fillBack.color.setHex(0x9cb8db);
+        fillBack.intensity = 0.42;
+      } else if (activeSeason === 'winter') {
+        scene.background = new THREE.Color(0xdce4ec);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xdce4ec);
+        skyMat.color.setHex(0xe4ecf4);
+        hemiLight.color.setHex(0xd4e2f0);
+        hemiLight.groundColor.setHex(0x636358);
+        hemiLight.intensity = 0.9;
+        sunKey.color.setHex(0xf4f7ff);
+        sunKey.intensity = 1.75;
+        fillBack.color.setHex(0xb8cbe0);
+        fillBack.intensity = 0.52;
+      } else {
+        scene.background = new THREE.Color(0xc7dff2);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xd8e8f4);
+        skyMat.color.setHex(0xffffff);
+        hemiLight.color.setHex(0xc6e2ff);
+        hemiLight.groundColor.setHex(0x4d6b34);
+        hemiLight.intensity = 0.85;
+        sunKey.color.setHex(0xfff1d0);
+        sunKey.intensity = 2.15;
+        fillBack.color.setHex(0xa8ccf4);
+        fillBack.intensity = 0.48;
+      }
+    };
+
+    const rebuild = (growth: 'adult' | 'young', bg: boolean, activeSeason: OrchardSeason) => {
       if (currentGroup) {
         scene.remove(currentGroup);
         disposeObjectTree(currentGroup);
@@ -762,6 +906,8 @@ export default function Orchard3DView({
         disposeObjectTree(cardinalGroup);
       }
 
+      applySeasonAtmosphere(activeSeason);
+
       const built = buildOrchard3DScene({
         terrain,
         trees: latestTreesRef.current,
@@ -770,7 +916,9 @@ export default function Orchard3DView({
         borderHedges,
         textures,
         growthMode: growth,
+        season: activeSeason,
         isSoftwareGl,
+        northAngle,
         backgroundImageUrl: bg ? backgroundImageUrl : undefined,
       });
       currentGroup = built.root;
@@ -814,11 +962,16 @@ export default function Orchard3DView({
       cardinalGroup.add(n, s, e, o);
       scene.add(cardinalGroup);
 
-      applySpeciesVisuals(showLabelsRef.current, activeSpeciesFilterRef.current);
+      applySpeciesVisuals(
+        showLabelsRef.current,
+        showVarietiesRef.current,
+        activeSpeciesFilterRef.current,
+        showCatalogRingsRef.current
+      );
       drawSelectionOverlay(selectedPickRef.current);
     };
 
-    rebuild(growthMode, showBgImage);
+    rebuild(growthMode, showBgImage, seasonRef.current);
     setInitialCameraForMode(cameraModeRef.current);
 
     if (!isSoftwareGl) {
@@ -828,14 +981,33 @@ export default function Orchard3DView({
     resetViewFnRef.current = () => {
       setInitialCameraForMode(cameraModeRef.current);
     };
-    rebuildSceneFnRef.current = (growth, bg) => {
-      rebuild(growth, bg);
+    alignNorthFnRef.current = () => {
+      if (cameraModeRef.current === 'walk') {
+        walkState.yaw = -northRad;
+        return;
+      }
+      const dx = camera.position.x - controls.target.x;
+      const dy = camera.position.y - controls.target.y;
+      const dz = camera.position.z - controls.target.z;
+      const horizDist = Math.max(4, Math.hypot(dx, dz));
+      focusGoal = {
+        active: true,
+        target: controls.target.clone(),
+        position: new THREE.Vector3(
+          controls.target.x - northDirX * horizDist,
+          controls.target.y + Math.max(2, dy),
+          controls.target.z - northDirZ * horizDist
+        ),
+      };
+    };
+    rebuildSceneFnRef.current = (growth, bg, activeSeason) => {
+      rebuild(growth, bg, activeSeason);
     };
     updateSelectionVisualsFnRef.current = (pick) => {
       drawSelectionOverlay(pick);
     };
-    applySpeciesVisualsFnRef.current = (labelsVisible, filterKey) => {
-      applySpeciesVisuals(labelsVisible, filterKey);
+    applySpeciesVisualsFnRef.current = (labelsVisible, varietiesVisible, filterKey, ringsVisible) => {
+      applySpeciesVisuals(labelsVisible, varietiesVisible, filterKey, ringsVisible);
     };
     rotateVinesInPlaceFnRef.current = (updates) => {
       const lookup = new Map(updates.map((u) => [u.id, u.rotation]));
@@ -1011,7 +1183,9 @@ export default function Orchard3DView({
       frameId = window.setTimeout(poll, 5);
     }
 
-    const tick = () => {
+      let lastCompassDeg = NaN;
+
+      const tick = () => {
       if (disposed) return;
       const delta = Math.min(0.05, clock.getDelta());
 
@@ -1071,6 +1245,25 @@ export default function Orchard3DView({
         camera.lookAt(_lookTarget);
       }
 
+      // Update live 3D HUD compass rotation directly on DOM ref (zero React re-renders)
+      if (compassDialRef.current) {
+        camera.getWorldDirection(_camDir);
+        const flen = Math.hypot(_camDir.x, _camDir.z);
+        if (flen > 1e-4) {
+          const fnx = _camDir.x / flen;
+          const fnz = _camDir.z / flen;
+          const rnx = -fnz;
+          const rnz = fnx;
+          const nRight = northDirX * rnx + northDirZ * rnz;
+          const nUp = northDirX * fnx + northDirZ * fnz;
+          const deg = (Math.atan2(nRight, nUp) * 180) / Math.PI;
+          if (!Number.isFinite(lastCompassDeg) || Math.abs(deg - lastCompassDeg) > 0.2) {
+            lastCompassDeg = deg;
+            compassDialRef.current.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+          }
+        }
+      }
+
       renderer.render(scene, camera);
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
@@ -1094,6 +1287,11 @@ export default function Orchard3DView({
       if (currentGroup) disposeObjectTree(currentGroup);
       if (cardinalGroup) disposeObjectTree(cardinalGroup);
       disposeObjectTree(skyDome);
+      badgeMaterialCache.forEach(({ material }) => {
+        material.map?.dispose();
+        material.dispose();
+      });
+      badgeMaterialCache.clear();
       textures.dispose();
       envTarget.dispose();
       renderer.dispose();
@@ -1209,16 +1407,89 @@ export default function Orchard3DView({
         })()}
       </div>
 
-      {/* Minimal top-right close button */}
-      <button
-        type="button"
-        onClick={onClose}
-        className="absolute top-4 right-4 inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-stone-900/92 hover:bg-stone-900 text-white text-xs font-semibold shadow-md transition-colors cursor-pointer"
-        title="Fermer la vue 3D (Échap)"
-      >
-        <X className="w-4 h-4" />
-        <span>Quitter la 3D</span>
-      </button>
+      {/* Top-right interactive 3D compass + close button */}
+      <div className="absolute top-4 right-4 flex items-center gap-2.5">
+        <button
+          type="button"
+          onClick={() => alignNorthFnRef.current?.()}
+          className="relative w-14 h-14 rounded-full bg-white/95 hover:bg-white border border-stone-200 shadow-md flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+          title="Boussole 3D en direct · Cliquer pour orienter la caméra face au Nord"
+          aria-label="Boussole 3D — Orienter face au Nord"
+        >
+          {/* Subtle top index pip showing camera forward direction */}
+          <div className="absolute top-0.5 left-1/2 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-stone-400" />
+          <div
+            ref={compassDialRef}
+            className="relative w-12 h-12 flex items-center justify-center"
+            style={{ willChange: 'transform' }}
+          >
+            <svg viewBox="0 0 64 64" className="w-full h-full">
+              <circle cx="32" cy="32" r="29" fill="none" stroke="#e7e5e4" strokeWidth="1.2" />
+              <line x1="32" y1="6" x2="32" y2="10" stroke="#dc2626" strokeWidth="1.8" strokeLinecap="round" />
+              <line x1="32" y1="54" x2="32" y2="58" stroke="#a8a29e" strokeWidth="1.4" strokeLinecap="round" />
+              <line x1="6" y1="32" x2="10" y2="32" stroke="#a8a29e" strokeWidth="1.4" strokeLinecap="round" />
+              <line x1="54" y1="32" x2="58" y2="32" stroke="#a8a29e" strokeWidth="1.4" strokeLinecap="round" />
+              <polygon points="32,16 36.2,32 27.8,32" fill="#dc2626" />
+              <polygon points="32,48 36.2,32 27.8,32" fill="#d6d3d1" />
+              <circle cx="32" cy="32" r="2.6" fill="#44403c" />
+              <text
+                x="32"
+                y="13.5"
+                textAnchor="middle"
+                fontSize="8.5"
+                fontWeight="800"
+                fill="#b91c1c"
+                style={{ fontFamily: 'system-ui, sans-serif' }}
+              >
+                N
+              </text>
+              <text
+                x="32"
+                y="53.5"
+                textAnchor="middle"
+                fontSize="7"
+                fontWeight="700"
+                fill="#78716c"
+                style={{ fontFamily: 'system-ui, sans-serif' }}
+              >
+                S
+              </text>
+              <text
+                x="52.5"
+                y="34.4"
+                textAnchor="middle"
+                fontSize="7"
+                fontWeight="700"
+                fill="#78716c"
+                style={{ fontFamily: 'system-ui, sans-serif' }}
+              >
+                E
+              </text>
+              <text
+                x="11.5"
+                y="34.4"
+                textAnchor="middle"
+                fontSize="7"
+                fontWeight="700"
+                fill="#78716c"
+                style={{ fontFamily: 'system-ui, sans-serif' }}
+              >
+                O
+              </text>
+            </svg>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-stone-900/92 hover:bg-stone-900 text-white text-xs font-semibold shadow-md transition-colors cursor-pointer"
+          title="Fermer la vue 3D (Échap)"
+        >
+          <X className="w-4 h-4" />
+          <span>Quitter la 3D</span>
+        </button>
+      </div>
 
       {/* Collapsible species legend panel (solid translucent card on left, no backdrop-blur) */}
       {showLegend && (
@@ -1284,7 +1555,7 @@ export default function Orchard3DView({
 
       {/* Selected tree info & pollination panel (solid translucent card, generous bottom margin) */}
       {selectedDetails && (
-        <div className="absolute top-16 right-4 w-[min(332px,calc(100vw-2rem))] max-h-[calc(100vh-148px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
+        <div className="absolute top-20 right-4 w-[min(332px,calc(100vw-2rem))] max-h-[calc(100vh-164px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
           {/* Card Header */}
           <div className="px-4 py-3 border-b border-stone-200/80 flex items-start justify-between gap-2 bg-stone-50/90">
             <div className="min-w-0 flex-1">
@@ -1707,7 +1978,7 @@ export default function Orchard3DView({
       <div
         className="fixed bottom-5 left-1/2 -translate-x-1/2 flex flex-col items-center transition-transform duration-300"
         style={{
-          maxWidth: 'min(960px, 94vw)',
+          maxWidth: 'min(1120px, 96vw)',
           transform: dockCollapsed
             ? 'translate(-50%, calc(100% - 30px))'
             : 'translate(-50%, 0)',
@@ -1784,7 +2055,40 @@ export default function Orchard3DView({
             </button>
           </div>
 
-          {/* Toggle floating species labels */}
+          {/* Season selector */}
+          <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+            {(
+              [
+                { id: 'spring', label: 'Printemps', icon: Flower2, activeClass: 'text-pink-600' },
+                { id: 'summer', label: 'Été', icon: Sun, activeClass: 'text-amber-500' },
+                { id: 'autumn', label: 'Automne', icon: Leaf, activeClass: 'text-orange-600' },
+                { id: 'winter', label: 'Hiver', icon: Snowflake, activeClass: 'text-sky-600' },
+              ] as const
+            ).map((s) => {
+              const Icon = s.icon;
+              const isActive = season === s.id;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setSeason(s.id)}
+                  className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                      : 'text-stone-500 hover:text-stone-800 font-medium'
+                  }`}
+                  title={`Afficher le verger en ${s.label.toLowerCase()}`}
+                >
+                  <Icon className={`w-3.5 h-3.5 ${isActive ? s.activeClass : 'text-stone-400'}`} />
+                  <span className="hidden sm:inline">{s.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="h-5 w-px bg-stone-200 shrink-0" />
+
+          {/* Toggle independent species & variety badges */}
           <button
             type="button"
             onClick={() => setShowLabels((v) => !v)}
@@ -1793,10 +2097,39 @@ export default function Orchard3DView({
                 ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
                 : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
             }`}
-            title="Afficher ou masquer les étiquettes des espèces au-dessus des arbres"
+            title="Afficher ou masquer les espèces au-dessus des arbres"
           >
             <Tag className="w-3.5 h-3.5" />
-            <span>Étiquettes</span>
+            <span>Espèces</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowVarieties((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+              showVarieties
+                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+            }`}
+            title="Afficher ou masquer indépendamment les variétés au-dessus des arbres"
+          >
+            <Tags className="w-3.5 h-3.5" />
+            <span>Variétés</span>
+          </button>
+
+          {/* Toggle discrete catalog color ground rings */}
+          <button
+            type="button"
+            onClick={() => setShowCatalogRings((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+              showCatalogRings
+                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+            }`}
+            title="Afficher ou masquer les anneaux de couleur du catalogue au pied des arbres"
+          >
+            <CircleDot className="w-3.5 h-3.5" />
+            <span>Anneaux</span>
           </button>
 
           {/* Toggle interactive species catalog legend */}

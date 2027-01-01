@@ -16,6 +16,11 @@ export interface OrchardTextureSet {
   foliageSilverBump: THREE.CanvasTexture;
   foliageNeedleMap: THREE.CanvasTexture;
   foliageNeedleBump: THREE.CanvasTexture;
+  leafSprigBroadleafMap: THREE.CanvasTexture;
+  leafSprigDenseMap: THREE.CanvasTexture;
+  leafSprigSilverMap: THREE.CanvasTexture;
+  leafSprigNeedleMap: THREE.CanvasTexture;
+  blossomSprigMap: THREE.CanvasTexture;
   stoneMap: THREE.CanvasTexture;
   stoneBump: THREE.CanvasTexture;
   woodMap: THREE.CanvasTexture;
@@ -27,6 +32,9 @@ export interface OrchardTextureSet {
   soilMap: THREE.CanvasTexture;
   soilBump: THREE.CanvasTexture;
   contactAoMap: THREE.CanvasTexture;
+  sunShadowMap: THREE.CanvasTexture;
+  mulchRingMap: THREE.CanvasTexture;
+  grassTuftMap: THREE.CanvasTexture;
   skyMap: THREE.CanvasTexture;
   dispose: () => void;
 }
@@ -87,10 +95,16 @@ function createGrassTextures(
   bctx.fillRect(0, 0, size, size);
 
   if (hasMowStripes) {
-    const stripeW = size / 4;
-    for (let i = 0; i < 4; i++) {
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,220,0.045)' : 'rgba(20,50,15,0.04)';
-      ctx.fillRect(i * stripeW, 0, stripeW, size);
+    // Soft organic meadow tone variation instead of rigid artificial stripes
+    const bandW = size / 2;
+    for (let i = 0; i < 2; i++) {
+      const gx = i * bandW + bandW * 0.5;
+      const g = ctx.createLinearGradient(i * bandW, 0, (i + 1) * bandW, size);
+      g.addColorStop(0, 'rgba(245, 248, 210, 0.028)');
+      g.addColorStop(0.5, 'rgba(30, 60, 20, 0.032)');
+      g.addColorStop(1, 'rgba(245, 248, 210, 0.025)');
+      ctx.fillStyle = g;
+      ctx.fillRect(gx - bandW * 0.5, 0, bandW, size);
     }
   }
 
@@ -365,6 +379,285 @@ function createFoliageTextures(
   ];
 }
 
+function createLeafSprigAlphaTexture(
+  seed: number,
+  variant: 'broadleaf' | 'dense' | 'silver' | 'needle',
+  anisotropy: number
+): THREE.CanvasTexture {
+  const size = 256;
+  const rand = mulberry32(seed);
+  const [c, ctx] = makeCanvas(size, size);
+  ctx.clearRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const cy = size * 0.52;
+
+  const drawPointedLeaf = (
+    x: number,
+    y: number,
+    ang: number,
+    len: number,
+    wid: number,
+    lum: number,
+    isSilver: boolean
+  ) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(ang);
+
+    // Subtle petiole stem
+    ctx.strokeStyle = 'rgba(122, 108, 76, 0.9)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.14, 0);
+    ctx.lineTo(len * 0.08, 0);
+    ctx.stroke();
+
+    // Pointed leaf silhouette with slight natural asymmetry
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(len * 0.28, -wid * 0.95, len * 0.72, -wid * 0.78, len, 0);
+    ctx.bezierCurveTo(len * 0.72, wid * 0.82, len * 0.28, wid * 0.95, 0, 0);
+    ctx.closePath();
+
+    const grad = ctx.createLinearGradient(0, -wid * 0.6, len, wid * 0.5);
+    const baseR = isSilver ? Math.min(255, lum + 10) : Math.max(0, lum - 10);
+    const baseG = Math.min(255, lum + (isSilver ? 16 : 22));
+    const baseB = isSilver ? Math.min(255, lum + 6) : Math.max(0, lum - 26);
+    const tipR = Math.min(255, baseR + 26);
+    const tipG = Math.min(255, baseG + 28);
+    const tipB = Math.min(255, baseB + 14);
+    grad.addColorStop(0, `rgb(${Math.max(0, baseR - 20)},${Math.max(0, baseG - 18)},${Math.max(0, baseB - 14)})`);
+    grad.addColorStop(0.55, `rgb(${baseR},${baseG},${baseB})`);
+    grad.addColorStop(1, `rgb(${tipR},${tipG},${tipB})`);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Crisp rim & central midrib vein for natural definition
+    ctx.strokeStyle = 'rgba(255, 255, 232, 0.26)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(len * 0.08, 0);
+    ctx.lineTo(len * 0.86, 0);
+    ctx.stroke();
+
+    ctx.restore();
+  };
+
+  if (variant === 'needle') {
+    // Branching evergreen twigs with dense feathered pine/spruce needle fans
+    const branches = 7;
+    for (let b = 0; b < branches; b++) {
+      const bAng = (b / branches) * Math.PI * 2 + (rand() - 0.5) * 0.35;
+      const bLen = 48 + rand() * 34;
+      const bx = cx + Math.cos(bAng) * bLen;
+      const by = cy + Math.sin(bAng) * bLen;
+      ctx.strokeStyle = '#7b6147';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+
+      const needlePairs = 26;
+      for (let n = 0; n < needlePairs; n++) {
+        const t = 0.16 + (n / needlePairs) * 0.84;
+        const sx = cx + (bx - cx) * t;
+        const sy = cy + (by - cy) * t;
+        const side = n % 2 === 0 ? 1 : -1;
+        const nAng = bAng + side * (0.42 + rand() * 0.45);
+        const nLen = 14 + rand() * 16;
+        const lum = 135 + Math.floor(rand() * 95);
+        ctx.strokeStyle = `rgb(${Math.max(0, lum - 20)},${Math.min(255, lum + 18)},${Math.max(0, lum - 16)})`;
+        ctx.lineWidth = 2.0 + rand() * 1.1;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + Math.cos(nAng) * nLen, sy + Math.sin(nAng) * nLen);
+        ctx.stroke();
+      }
+    }
+    // Dense inner needle burst
+    for (let i = 0; i < 110; i++) {
+      const ang = rand() * Math.PI * 2;
+      const r0 = rand() * 36;
+      const len = 14 + rand() * 20;
+      const lum = 120 + Math.floor(rand() * 105);
+      ctx.strokeStyle = `rgb(${Math.max(0, lum - 18)},${Math.min(255, lum + 16)},${Math.max(0, lum - 16)})`;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+      ctx.lineTo(cx + Math.cos(ang) * (r0 + len), cy + Math.sin(ang) * (r0 + len));
+      ctx.stroke();
+    }
+  } else {
+    // Organic woody twiglets radiating from center
+    const twigCount = variant === 'dense' ? 6 : 5;
+    const twigTips: Array<{ x: number; y: number; ang: number }> = [];
+    for (let t = 0; t < twigCount; t++) {
+      const ang = (t / twigCount) * Math.PI * 2 + (rand() - 0.5) * 0.4;
+      const tLen = 40 + rand() * 26;
+      const tx = cx + Math.cos(ang) * tLen;
+      const ty = cy + Math.sin(ang) * tLen;
+      ctx.strokeStyle = '#6f5940';
+      ctx.lineWidth = 2.8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.quadraticCurveTo(
+        cx + Math.cos(ang + 0.16) * tLen * 0.55,
+        cy + Math.sin(ang + 0.16) * tLen * 0.55,
+        tx,
+        ty
+      );
+      ctx.stroke();
+      twigTips.push({ x: tx, y: ty, ang });
+    }
+
+    const isSilver = variant === 'silver';
+    const leafCount = variant === 'dense' ? 54 : variant === 'silver' ? 48 : 38;
+    // Back shadowed layer then front sunlit layer so sprig reads with rich foliage depth
+    for (let i = 0; i < leafCount; i++) {
+      const isFront = i >= leafCount * 0.42;
+      const anchor = twigTips[i % twigTips.length];
+      const frac = 0.25 + rand() * 0.78;
+      const ox = cx + (anchor.x - cx) * frac + (rand() - 0.5) * 28;
+      const oy = cy + (anchor.y - cy) * frac + (rand() - 0.5) * 28;
+      const distFromCenter = Math.hypot(ox - cx, oy - cy);
+      if (distFromCenter > size * 0.34) continue;
+
+      const ang = anchor.ang + (rand() - 0.5) * 2.1;
+      const len =
+        variant === 'silver'
+          ? 24 + rand() * 16
+          : variant === 'dense'
+            ? 18 + rand() * 13
+            : 25 + rand() * 17;
+      const wid =
+        variant === 'silver'
+          ? len * (0.2 + rand() * 0.08)
+          : variant === 'dense'
+            ? len * (0.42 + rand() * 0.12)
+            : len * (0.46 + rand() * 0.14);
+
+      const lum = isFront
+        ? (isSilver ? 196 + Math.floor(rand() * 44) : 178 + Math.floor(rand() * 52))
+        : (isSilver ? 152 + Math.floor(rand() * 34) : 122 + Math.floor(rand() * 42));
+      drawPointedLeaf(ox, oy, ang, len, wid, lum, isSilver);
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, anisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createBlossomSprigAlphaTexture(seed: number, anisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const rand = mulberry32(seed);
+  const [c, ctx] = makeCanvas(size, size);
+  ctx.clearRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const cy = size * 0.52;
+
+  // Delicate dark spring twigs
+  const twigCount = 6;
+  const twigTips: Array<{ x: number; y: number; ang: number }> = [];
+  for (let t = 0; t < twigCount; t++) {
+    const ang = (t / twigCount) * Math.PI * 2 + (rand() - 0.5) * 0.42;
+    const tLen = 44 + rand() * 28;
+    const tx = cx + Math.cos(ang) * tLen;
+    const ty = cy + Math.sin(ang) * tLen;
+    ctx.strokeStyle = '#5f4936';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.quadraticCurveTo(
+      cx + Math.cos(ang + 0.14) * tLen * 0.55,
+      cy + Math.sin(ang + 0.14) * tLen * 0.55,
+      tx,
+      ty
+    );
+    ctx.stroke();
+    twigTips.push({ x: tx, y: ty, ang });
+  }
+
+  // Fresh young spring bud leaves mixed behind blossoms
+  for (let i = 0; i < 18; i++) {
+    const anchor = twigTips[i % twigTips.length];
+    const frac = 0.25 + rand() * 0.72;
+    const lx = cx + (anchor.x - cx) * frac + (rand() - 0.5) * 26;
+    const ly = cy + (anchor.y - cy) * frac + (rand() - 0.5) * 26;
+    if (Math.hypot(lx - cx, ly - cy) > size * 0.34) continue;
+    const ang = anchor.ang + (rand() - 0.5) * 1.8;
+    const len = 14 + rand() * 9;
+    const wid = len * 0.42;
+    ctx.save();
+    ctx.translate(lx, ly);
+    ctx.rotate(ang);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(len * 0.3, -wid, len * 0.75, -wid * 0.8, len, 0);
+    ctx.bezierCurveTo(len * 0.75, wid * 0.8, len * 0.3, wid, 0, 0);
+    ctx.fillStyle = `rgb(${128 + Math.floor(rand() * 30)},${174 + Math.floor(rand() * 30)},${82 + Math.floor(rand() * 20)})`;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Clustered 5-petal orchard blossoms (neutral bright ivory-white so material tint controls white vs. rose)
+  const blossomCount = 28;
+  for (let b = 0; b < blossomCount; b++) {
+    const anchor = twigTips[b % twigTips.length];
+    const frac = 0.2 + rand() * 0.84;
+    const bx = cx + (anchor.x - cx) * frac + (rand() - 0.5) * 32;
+    const by = cy + (anchor.y - cy) * frac + (rand() - 0.5) * 32;
+    if (Math.hypot(bx - cx, by - cy) > size * 0.35) continue;
+
+    const petalR = 7.5 + rand() * 5.2;
+    const rot = rand() * Math.PI * 2;
+    const shade = b < 11 ? 226 : 246;
+
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(rot);
+
+    // 5 rounded overlapping petals
+    for (let p = 0; p < 5; p++) {
+      const pa = (p / 5) * Math.PI * 2;
+      const px = Math.cos(pa) * petalR * 0.62;
+      const py = Math.sin(pa) * petalR * 0.62;
+      const pg = ctx.createRadialGradient(0, 0, 1, px, py, petalR * 0.85);
+      pg.addColorStop(0, `rgb(${Math.min(255, shade + 6)},${Math.max(0, shade - 18)},${Math.max(0, shade - 10)})`);
+      pg.addColorStop(1, `rgb(${shade},${shade},${shade})`);
+      ctx.fillStyle = pg;
+      ctx.beginPath();
+      ctx.arc(px, py, petalR * 0.56, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Warm golden stamen center
+    ctx.fillStyle = b < 11 ? '#d8a648' : '#f2c85b';
+    ctx.beginPath();
+    ctx.arc(0, 0, petalR * 0.24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, anisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function createStoneTextures(seed: number, anisotropy: number): [THREE.CanvasTexture, THREE.CanvasTexture] {
   const size = 256;
   const rand = mulberry32(seed);
@@ -569,6 +862,128 @@ function createContactAoTexture(anisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
+function createSunShadowTexture(anisotropy: number): THREE.CanvasTexture {
+  const size = 128;
+  const rand = mulberry32(1903);
+  const [c, ctx] = makeCanvas(size, size);
+  const cx = size / 2;
+  const cy = size / 2;
+  const grad = ctx.createRadialGradient(cx, cy, size * 0.06, cx, cy, size * 0.48);
+  grad.addColorStop(0, 'rgba(14, 28, 22, 0.34)');
+  grad.addColorStop(0.58, 'rgba(16, 32, 24, 0.24)');
+  grad.addColorStop(0.84, 'rgba(18, 34, 26, 0.10)');
+  grad.addColorStop(1, 'rgba(18, 34, 26, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle dappled canopy shadow variation
+  for (let i = 0; i < 24; i++) {
+    const a = rand() * Math.PI * 2;
+    const d = rand() * size * 0.28;
+    const r = 6 + rand() * 14;
+    const dg = ctx.createRadialGradient(cx + Math.cos(a) * d, cy + Math.sin(a) * d, 0, cx + Math.cos(a) * d, cy + Math.sin(a) * d, r);
+    dg.addColorStop(0, rand() < 0.55 ? 'rgba(12, 24, 20, 0.14)' : 'rgba(255, 255, 255, 0.05)');
+    dg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = dg;
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(a) * d, cy + Math.sin(a) * d, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, anisotropy);
+  return tex;
+}
+
+function createMulchRingTexture(anisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const rand = mulberry32(2307);
+  const [c, ctx] = makeCanvas(size, size);
+  const cx = size / 2;
+  const cy = size / 2;
+
+  const baseGrad = ctx.createRadialGradient(cx, cy, size * 0.06, cx, cy, size * 0.46);
+  baseGrad.addColorStop(0, 'rgba(72, 50, 34, 0.94)');
+  baseGrad.addColorStop(0.58, 'rgba(84, 58, 39, 0.86)');
+  baseGrad.addColorStop(0.82, 'rgba(92, 66, 44, 0.48)');
+  baseGrad.addColorStop(1, 'rgba(92, 66, 44, 0)');
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Fine woodchip / compost bark specks fading smoothly toward edge
+  for (let i = 0; i < 620; i++) {
+    const ang = rand() * Math.PI * 2;
+    const rFrac = Math.pow(rand(), 0.65) * 0.43;
+    const x = cx + Math.cos(ang) * rFrac * size;
+    const y = cy + Math.sin(ang) * rFrac * size;
+    const chipW = 2.5 + rand() * 5.5;
+    const chipH = 1.2 + rand() * 2.2;
+    const alpha = Math.max(0.08, 1 - rFrac / 0.45) * 0.78;
+    const tone = 56 + Math.floor(rand() * 58);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rand() * Math.PI);
+    ctx.fillStyle = `rgba(${tone + 26},${tone + 6},${Math.max(0, tone - 12)},${alpha})`;
+    ctx.fillRect(-chipW / 2, -chipH / 2, chipW, chipH);
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, anisotropy);
+  return tex;
+}
+
+function createGrassTuftTexture(anisotropy: number): THREE.CanvasTexture {
+  const size = 128;
+  const rand = mulberry32(3109);
+  const [c, ctx] = makeCanvas(size, size);
+  ctx.clearRect(0, 0, size, size);
+
+  const bladeCount = 26;
+  for (let i = 0; i < bladeCount; i++) {
+    const baseX = size * (0.2 + rand() * 0.6);
+    const baseY = size * 0.96;
+    const tipX = baseX + (baseX - size * 0.5) * 0.55 + (rand() - 0.5) * 28;
+    const tipY = size * (0.14 + rand() * 0.36);
+    const ctrlX = (baseX + tipX) * 0.5 + (rand() - 0.5) * 14;
+    const ctrlY = (baseY + tipY) * 0.5;
+    const wBase = 2.8 + rand() * 2.2;
+
+    const grad = ctx.createLinearGradient(baseX, baseY, tipX, tipY);
+    const shade = 92 + Math.floor(rand() * 68);
+    grad.addColorStop(0, `rgb(${Math.max(0, shade - 35)},${Math.max(0, shade - 8)},${Math.max(0, shade - 45)})`);
+    grad.addColorStop(0.65, `rgb(${shade},${Math.min(255, shade + 34)},${Math.max(0, shade - 28)})`);
+    grad.addColorStop(1, `rgb(${Math.min(255, shade + 38)},${Math.min(255, shade + 56)},${Math.max(0, shade - 8)})`);
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(baseX - wBase * 0.5, baseY);
+    ctx.quadraticCurveTo(ctrlX - wBase * 0.25, ctrlY, tipX, tipY);
+    ctx.quadraticCurveTo(ctrlX + wBase * 0.25, ctrlY, baseX + wBase * 0.5, baseY);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Occasional subtle wildflower dot near tips
+  for (let f = 0; f < 3; f++) {
+    const fx = size * (0.28 + rand() * 0.44);
+    const fy = size * (0.24 + rand() * 0.28);
+    ctx.fillStyle = f === 0 ? 'rgba(252, 248, 224, 0.94)' : 'rgba(246, 212, 86, 0.92)';
+    ctx.beginPath();
+    ctx.arc(fx, fy, 3.2 + rand() * 1.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, anisotropy);
+  return tex;
+}
+
 function createSkyTexture(anisotropy: number): THREE.CanvasTexture {
   const [c, ctx] = makeCanvas(512, 256);
   const grad = ctx.createLinearGradient(0, 0, 0, 256);
@@ -618,12 +1033,20 @@ export function createOrchardTextureSet(renderer: THREE.WebGLRenderer): OrchardT
   const [foliageDenseMap, foliageDenseBump] = createFoliageTextures(515, 'dense', anisotropy);
   const [foliageSilverMap, foliageSilverBump] = createFoliageTextures(525, 'silver', anisotropy);
   const [foliageNeedleMap, foliageNeedleBump] = createFoliageTextures(535, 'needle', anisotropy);
+  const leafSprigBroadleafMap = createLeafSprigAlphaTexture(545, 'broadleaf', anisotropy);
+  const leafSprigDenseMap = createLeafSprigAlphaTexture(555, 'dense', anisotropy);
+  const leafSprigSilverMap = createLeafSprigAlphaTexture(565, 'silver', anisotropy);
+  const leafSprigNeedleMap = createLeafSprigAlphaTexture(575, 'needle', anisotropy);
+  const blossomSprigMap = createBlossomSprigAlphaTexture(585, anisotropy);
   const [stoneMap, stoneBump] = createStoneTextures(606, anisotropy);
   const [woodMap, woodBump] = createWoodTextures(707, anisotropy);
   const [gravelMap, gravelBump] = createGravelTextures(808, anisotropy);
   const [roofTileMap, roofTileBump] = createRoofTileTextures(909, anisotropy);
   const [soilMap, soilBump] = createSoilTextures(1010, anisotropy);
   const contactAoMap = createContactAoTexture(anisotropy);
+  const sunShadowMap = createSunShadowTexture(anisotropy);
+  const mulchRingMap = createMulchRingTexture(anisotropy);
+  const grassTuftMap = createGrassTuftTexture(anisotropy);
   const skyMap = createSkyTexture(anisotropy);
 
   return {
@@ -642,6 +1065,11 @@ export function createOrchardTextureSet(renderer: THREE.WebGLRenderer): OrchardT
     foliageSilverBump,
     foliageNeedleMap,
     foliageNeedleBump,
+    leafSprigBroadleafMap,
+    leafSprigDenseMap,
+    leafSprigSilverMap,
+    leafSprigNeedleMap,
+    blossomSprigMap,
     stoneMap,
     stoneBump,
     woodMap,
@@ -653,6 +1081,9 @@ export function createOrchardTextureSet(renderer: THREE.WebGLRenderer): OrchardT
     soilMap,
     soilBump,
     contactAoMap,
+    sunShadowMap,
+    mulchRingMap,
+    grassTuftMap,
     skyMap,
     dispose: () => {
       [
@@ -671,6 +1102,11 @@ export function createOrchardTextureSet(renderer: THREE.WebGLRenderer): OrchardT
         foliageSilverBump,
         foliageNeedleMap,
         foliageNeedleBump,
+        leafSprigBroadleafMap,
+        leafSprigDenseMap,
+        leafSprigSilverMap,
+        leafSprigNeedleMap,
+        blossomSprigMap,
         stoneMap,
         stoneBump,
         woodMap,
@@ -682,6 +1118,9 @@ export function createOrchardTextureSet(renderer: THREE.WebGLRenderer): OrchardT
         soilMap,
         soilBump,
         contactAoMap,
+        sunShadowMap,
+        mulchRingMap,
+        grassTuftMap,
         skyMap,
       ].forEach((t) => t.dispose());
     },
@@ -712,20 +1151,35 @@ export function createCardinalSprite(label: string, isNorth = false): THREE.Spri
   return sprite;
 }
 
-export function createSpeciesBadgeSprite(label: string, colorHex: string): THREE.Sprite {
-  const cleanLabel = (label || 'Arbre').trim();
-  const display = cleanLabel.length > 18 ? `${cleanLabel.slice(0, 17)}…` : cleanLabel;
-  const w = 320;
-  const h = 80;
+export function createBadgeVisualMaterial(
+  primaryLabel: string,
+  colorHex: string,
+  secondaryLabel?: string
+): { material: THREE.SpriteMaterial; scaleX: number; scaleY: number } {
+  const cleanPrimary = (primaryLabel || 'Arbre').trim();
+  const displayPrimary = cleanPrimary.length > 21 ? `${cleanPrimary.slice(0, 20)}…` : cleanPrimary;
+  const cleanSecondary = (secondaryLabel || '').trim();
+  const displaySecondary =
+    cleanSecondary.length > 24 ? `${cleanSecondary.slice(0, 23)}…` : cleanSecondary;
+  const hasTwoLines = Boolean(displaySecondary);
+
+  const w = 360;
+  const h = hasTwoLines ? 108 : 80;
   const [canvas, ctx] = makeCanvas(w, h);
 
-  ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
-  const textW = Math.min(230, ctx.measureText(display).width);
-  const pillW = Math.max(132, textW + 78);
-  const pillH = 58;
+  ctx.font = 'bold 32px system-ui, -apple-system, sans-serif';
+  const w1 = Math.min(270, ctx.measureText(displayPrimary).width);
+  let w2 = 0;
+  if (hasTwoLines) {
+    ctx.font = '600 24px system-ui, -apple-system, sans-serif';
+    w2 = Math.min(270, ctx.measureText(displaySecondary).width);
+  }
+  const textW = Math.max(w1, w2);
+  const pillW = Math.max(140, Math.min(w - 16, textW + 78));
+  const pillH = hasTwoLines ? 86 : 58;
   const x = (w - pillW) / 2;
   const y = (h - pillH) / 2;
-  const r = pillH / 2;
+  const r = hasTwoLines ? 26 : pillH / 2;
 
   // Soft shadow backing
   ctx.fillStyle = 'rgba(28, 25, 23, 0.24)';
@@ -749,23 +1203,45 @@ export function createSpeciesBadgeSprite(label: string, colorHex: string): THREE
   ctx.arc(x + 30, h / 2, 13, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.fillStyle = '#1c1917';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(display, x + 54, h / 2 + 1, pillW - 72);
+
+  if (hasTwoLines) {
+    ctx.font = 'bold 30px system-ui, -apple-system, sans-serif';
+    ctx.fillStyle = '#1c1917';
+    ctx.fillText(displayPrimary, x + 54, h / 2 - 15, pillW - 72);
+
+    ctx.font = '600 24px system-ui, -apple-system, sans-serif';
+    ctx.fillStyle = '#065f46';
+    ctx.fillText(displaySecondary, x + 54, h / 2 + 17, pillW - 72);
+  } else {
+    ctx.font = 'bold 32px system-ui, -apple-system, sans-serif';
+    ctx.fillStyle = '#1c1917';
+    ctx.fillText(displayPrimary, x + 54, h / 2 + 1, pillW - 72);
+  }
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.userData.ownedByObject = true;
-  const mat = new THREE.SpriteMaterial({
+  const material = new THREE.SpriteMaterial({
     map: tex,
     transparent: true,
     depthTest: false,
     depthWrite: false,
     fog: false,
   });
-  const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(4.0, 1.0, 1);
+
+  return {
+    material,
+    scaleX: 4.3,
+    scaleY: hasTwoLines ? 1.29 : 0.96,
+  };
+}
+
+export function createSpeciesBadgeSprite(label: string, colorHex: string): THREE.Sprite {
+  const { material, scaleX, scaleY } = createBadgeVisualMaterial(label, colorHex);
+  const sprite = new THREE.Sprite(material);
+  sprite.scale.set(scaleX, scaleY, 1);
   sprite.renderOrder = 20;
   return sprite;
 }
