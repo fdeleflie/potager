@@ -14,6 +14,194 @@ export interface Orchard3DTreeData {
 }
 
 export type OrchardSeason = 'spring' | 'summer' | 'autumn' | 'winter';
+export type OrchardTimeOfDay = 'morning' | 'noon' | 'evening';
+
+export interface OrchardSunRig {
+  sunDirX: number;
+  sunDirY: number;
+  sunDirZ: number;
+  shadowDirX: number;
+  shadowDirZ: number;
+  shadowYaw: number;
+  shadowLengthFactor: number;
+  shadowOpacityMul: number;
+  elevationDeg: number;
+}
+
+export function computeOrchardSunRig(
+  northAngleDeg: number,
+  season: OrchardSeason,
+  timeOfDay: OrchardTimeOfDay
+): OrchardSunRig {
+  const normalizedNorthDeg = (((Number(northAngleDeg) || 0) % 360) + 360) % 360;
+  const northRad = (normalizedNorthDeg * Math.PI) / 180;
+  const northDirX = Math.sin(northRad);
+  const northDirZ = -Math.cos(northRad);
+  const eastDirX = Math.cos(northRad);
+  const eastDirZ = Math.sin(northRad);
+  const southDirX = -northDirX;
+  const southDirZ = -northDirZ;
+
+  // Realistic Northern Hemisphere (~47°N) solar azimuth & elevation by season & time of day
+  let southWeight = 0.96;
+  let eastWeight = 0.28;
+  let elevationDeg = 55;
+  let shadowOpacityMul = 1.0;
+
+  if (timeOfDay === 'morning') {
+    shadowOpacityMul = 0.88;
+    if (season === 'spring') {
+      southWeight = 0.25;
+      eastWeight = 0.97;
+      elevationDeg = 22;
+    } else if (season === 'summer') {
+      southWeight = 0.1;
+      eastWeight = 0.99;
+      elevationDeg = 30;
+    } else if (season === 'autumn') {
+      southWeight = 0.36;
+      eastWeight = 0.93;
+      elevationDeg = 20;
+    } else {
+      southWeight = 0.56;
+      eastWeight = 0.83;
+      elevationDeg = 14;
+    }
+  } else if (timeOfDay === 'evening') {
+    shadowOpacityMul = 0.95;
+    if (season === 'spring') {
+      southWeight = 0.25;
+      eastWeight = -0.97;
+      elevationDeg = 20;
+    } else if (season === 'summer') {
+      southWeight = 0.08;
+      eastWeight = -0.99;
+      elevationDeg = 25;
+    } else if (season === 'autumn') {
+      southWeight = 0.36;
+      eastWeight = -0.93;
+      elevationDeg = 18;
+    } else {
+      southWeight = 0.56;
+      eastWeight = -0.83;
+      elevationDeg = 13;
+    }
+  } else {
+    // Solar noon (slightly SSE for sculpted 3D relief)
+    shadowOpacityMul = 1.0;
+    southWeight = 0.98;
+    eastWeight = 0.18;
+    elevationDeg =
+      season === 'spring'
+        ? 48
+        : season === 'summer'
+          ? 64
+          : season === 'autumn'
+            ? 42
+            : 23;
+  }
+
+  const rawHorizX = southDirX * southWeight + eastDirX * eastWeight;
+  const rawHorizZ = southDirZ * southWeight + eastDirZ * eastWeight;
+  const rawHorizLen = Math.hypot(rawHorizX, rawHorizZ) || 1;
+  const hx = rawHorizX / rawHorizLen;
+  const hz = rawHorizZ / rawHorizLen;
+
+  const elevRad = THREE.MathUtils.degToRad(elevationDeg);
+  const cosElev = Math.cos(elevRad);
+  const sinElev = Math.sin(elevRad);
+
+  const shadowDirX = -hx;
+  const shadowDirZ = -hz;
+  const shadowYaw = Math.atan2(shadowDirX, shadowDirZ);
+  // 1 / tan(elevation) clamped for readable, non-infinite shadows across the orchard
+  const shadowLengthFactor = THREE.MathUtils.clamp(cosElev / Math.max(0.24, sinElev), 0.48, 2.55);
+
+  return {
+    sunDirX: hx * cosElev,
+    sunDirY: sinElev,
+    sunDirZ: hz * cosElev,
+    shadowDirX,
+    shadowDirZ,
+    shadowYaw,
+    shadowLengthFactor,
+    shadowOpacityMul,
+    elevationDeg,
+  };
+}
+
+function buildProjectedRectShadowGeometry(
+  cxM: number,
+  czM: number,
+  wM: number,
+  dM: number,
+  yawRad: number,
+  shiftX: number,
+  shiftZ: number,
+  yM = 0.014
+): THREE.BufferGeometry | null {
+  const hw = wM / 2;
+  const hd = dM / 2;
+  const cos = Math.cos(yawRad);
+  const sin = Math.sin(yawRad);
+  const corners = [
+    [-hw, -hd],
+    [hw, -hd],
+    [hw, hd],
+    [-hw, hd],
+  ];
+  const pts: Array<{ x: number; z: number }> = [];
+  for (const [lx, lz] of corners) {
+    const wx = cxM + lx * cos + lz * sin;
+    const wz = czM - lx * sin + lz * cos;
+    pts.push({ x: wx, z: wz });
+    pts.push({ x: wx + shiftX, z: wz + shiftZ });
+  }
+  pts.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.z - b.z));
+  const cross = (
+    o: { x: number; z: number },
+    a: { x: number; z: number },
+    b: { x: number; z: number }
+  ) => (a.x - o.x) * (b.z - o.z) - (a.z - o.z) * (b.x - o.x);
+
+  const lower: Array<{ x: number; z: number }> = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Array<{ x: number; z: number }> = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  const hull = lower.concat(upper);
+  if (hull.length < 3) return null;
+
+  const verts: number[] = [];
+  const uvs: number[] = [];
+  const norms: number[] = [];
+  const o = hull[0];
+  for (let i = 1; i < hull.length - 1; i++) {
+    const a = hull[i];
+    const b = hull[i + 1];
+    // (o, b, a) guarantees strict +Y upward normal in right-handed Three.js XZ plane
+    verts.push(o.x, yM, o.z, b.x, yM, b.z, a.x, yM, a.z);
+    uvs.push(0, 0, 1, 0, 0, 1);
+    norms.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(norms, 3));
+  return geom;
+}
 
 export interface Orchard3DBuildOptions {
   terrain: TerrainGeometry;
@@ -25,6 +213,7 @@ export interface Orchard3DBuildOptions {
   textures: OrchardTextureSet;
   growthMode: 'adult' | 'young';
   season?: OrchardSeason;
+  timeOfDay?: OrchardTimeOfDay;
   isSoftwareGl: boolean;
   backgroundImageUrl?: string;
 }
@@ -1221,7 +1410,10 @@ function classifyStructure(structure: Structure): {
   if (type === 'landmark') return { kind: 'landmark' };
   if (type === 'water' || /(bassin|mare|piscine|etang|eau|puits|cuve)/.test(label)) return { kind: 'water' };
   if (type === 'path' || /(allee|chemin|terrasse|dalle|pavage|gravier|parking)/.test(label)) return { kind: 'path' };
-  if (type === 'vegetable_garden' || /(zone potag|potager|potagere)/.test(label)) return { kind: 'vegetable_garden' };
+  if (type === 'raised_bed' || type === 'bed') return { kind: 'bed' };
+  if (type === 'vegetable_garden') return { kind: 'vegetable_garden' };
+  if (/(carre|bac|compost|butte|planche|jardiniere)/.test(label)) return { kind: 'bed' };
+  if (/(zone potag|potager|potagere)/.test(label)) return { kind: 'vegetable_garden' };
   if (type === 'hedge' || /(haie|brise-vent|arbuste)/.test(label)) return { kind: 'hedge' };
   if (type === 'greenhouse' || /(serre|tunnel|verriere|chassis|maraich)/.test(label)) return { kind: 'greenhouse' };
   if (type === 'fence' || /(cloture|barriere|grillage|palissade|portail)/.test(label)) return { kind: 'fence' };
@@ -1229,7 +1421,6 @@ function classifyStructure(structure: Structure): {
   if (type === 'building' || /(maison|cabanon|abri|hangar|garage|grange|atelier|poulailler|pergola)/.test(label)) {
     return { kind: 'building' };
   }
-  if (/(carre|bac|compost|butte|planche|jardiniere)/.test(label)) return { kind: 'bed' };
   return { kind: 'wall' };
 }
 
@@ -1451,48 +1642,311 @@ function buildLinearWallOrFence(
 }
 
 function buildGreenhouse(
+  structure: Structure,
   wM: number,
   dM: number,
   hM: number,
   isTunnel: boolean,
   textures: OrchardTextureSet,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  season: OrchardSeason = 'summer'
 ): THREE.Group {
   const g = new THREE.Group();
+  const rand = seededRand(hashString(`${structure.id}-gh-${season}`));
+
   const metalMat = new THREE.MeshStandardMaterial({
-    color: 0xcfd6dc,
+    color: 0xbec7ce,
     metalness: 0.82,
     roughness: 0.28,
   });
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0xe6f4f8,
-    transparent: true,
-    opacity: isTunnel ? 0.42 : isSoftwareGl ? 0.34 : 0.45,
-    roughness: isTunnel ? 0.28 : 0.08,
+  const darkMetalMat = new THREE.MeshStandardMaterial({
+    color: 0x5c6670,
+    metalness: 0.68,
+    roughness: 0.36,
+  });
+  const curbMat = new THREE.MeshStandardMaterial({
+    map: textures.stoneMap,
+    bumpMap: textures.stoneBump,
+    bumpScale: 0.025,
+    color: 0xc5beb2,
+    roughness: 0.9,
     metalness: 0.0,
-    clearcoat: 0.9,
-    clearcoatRoughness: 0.1,
+  });
+  // Clear tinted glazing so interior crop rows and stakes remain clearly visible
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: isTunnel ? 0xeaf4f7 : 0xd9eef7,
+    transparent: true,
+    opacity: isTunnel ? 0.24 : isSoftwareGl ? 0.22 : 0.26,
+    roughness: isTunnel ? 0.24 : 0.08,
+    metalness: 0.04,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
+  const soilTex = textures.soilMap.clone();
+  soilTex.needsUpdate = true;
+  soilTex.userData.ownedByObject = true;
+  soilTex.repeat.set(Math.max(1, wM / 1.8), Math.max(1, dM / 1.8));
   const soilMat = new THREE.MeshStandardMaterial({
-    map: textures.soilMap,
+    map: soilTex,
     bumpMap: textures.soilBump,
     bumpScale: 0.04,
-    roughness: 0.95,
+    color: season === 'winter' ? 0x624833 : 0x6c4c33,
+    roughness: 0.96,
+    metalness: 0.0,
+  });
+  const bedBoardMat = new THREE.MeshStandardMaterial({
+    map: textures.woodMap,
+    color: 0x8b6540,
+    roughness: 0.86,
+    metalness: 0.0,
+  });
+  const stakeMat = new THREE.MeshStandardMaterial({
+    color: 0xc4a46a,
+    roughness: 0.82,
+    metalness: 0.0,
+  });
+  const pathMat = new THREE.MeshStandardMaterial({
+    map: textures.gravelMap,
+    color: 0xcfc6b5,
+    roughness: 0.94,
     metalness: 0.0,
   });
 
-  // Interior cultivated soil strip
-  const floor = new THREE.Mesh(new THREE.BoxGeometry(wM * 0.94, 0.05, dM * 0.92), soilMat);
-  floor.position.y = 0.025;
-  g.add(floor);
+  // Interior orientation & shared ground pad
+  const alongX = wM >= dM;
+  const len = alongX ? wM : dM;
+  const span = alongX ? dM : wM;
+
+  const floorPad = new THREE.Mesh(
+    new THREE.BoxGeometry(wM * 0.96, 0.04, dM * 0.96),
+    span >= 2.2 ? pathMat : soilMat
+  );
+  floorPad.position.y = 0.02;
+  g.add(floorPad);
+
+  // Build interior cultivation beds, bamboo stakes, and season-aware crops
+  const innerLen = Math.max(0.5, len - 0.52);
+  const innerSpan = Math.max(0.5, span - 0.36);
+  const bedCount = innerSpan >= 4.2 ? 3 : innerSpan >= 1.9 ? 2 : 1;
+  const bedConfigs: Array<{ crossCenter: number; bedWidth: number }> = [];
+
+  if (bedCount === 1) {
+    bedConfigs.push({ crossCenter: 0, bedWidth: innerSpan * 0.86 });
+  } else if (bedCount === 2) {
+    const walkway = Math.max(0.45, Math.min(0.85, innerSpan * 0.24));
+    const bw = (innerSpan - walkway) / 2;
+    bedConfigs.push(
+      { crossCenter: -(walkway / 2 + bw / 2), bedWidth: bw },
+      { crossCenter: walkway / 2 + bw / 2, bedWidth: bw }
+    );
+  } else {
+    const bw = innerSpan * 0.24;
+    bedConfigs.push(
+      { crossCenter: -innerSpan * 0.35, bedWidth: bw },
+      { crossCenter: 0, bedWidth: bw * 0.95 },
+      { crossCenter: innerSpan * 0.35, bedWidth: bw }
+    );
+  }
+
+  const stakeGeoms: THREE.BufferGeometry[] = [];
+  const wireGeoms: THREE.BufferGeometry[] = [];
+  const foliageGeoms: THREE.BufferGeometry[] = [];
+  const fruitGeoms: THREE.BufferGeometry[] = [];
+  const fleeceGeoms: THREE.BufferGeometry[] = [];
+
+  const cropColorHex =
+    season === 'spring'
+      ? 0x67a842
+      : season === 'summer'
+        ? 0x3f8430
+        : season === 'autumn'
+          ? 0x6e8534
+          : 0x4b7444;
+  const fruitColorHex = season === 'autumn' ? 0xd96b2b : 0xd9382c;
+  const maxCropH = Math.max(0.65, Math.min(hM * 0.56, 1.48));
+  const bedH = 0.14;
+
+  const placeLocalBox = (
+    geomList: THREE.BufferGeometry[],
+    sx: number,
+    sy: number,
+    sz: number,
+    lx: number,
+    ly: number,
+    lz: number
+  ) => {
+    const box = new THREE.BoxGeometry(sx, sy, sz);
+    box.translate(lx, ly, lz);
+    geomList.push(box);
+  };
+
+  bedConfigs.forEach((bc, bIdx) => {
+    const bedW = alongX ? innerLen : bc.bedWidth;
+    const bedD = alongX ? bc.bedWidth : innerLen;
+    const bx = alongX ? 0 : bc.crossCenter;
+    const bz = alongX ? bc.crossCenter : 0;
+
+    // Timber border + raised soil slab
+    const border = new THREE.Mesh(new THREE.BoxGeometry(bedW, bedH, bedD), bedBoardMat);
+    border.position.set(bx, bedH / 2 + 0.03, bz);
+    g.add(border);
+
+    const soilTop = new THREE.Mesh(
+      new THREE.BoxGeometry(Math.max(0.15, bedW - 0.1), 0.04, Math.max(0.15, bedD - 0.1)),
+      soilMat
+    );
+    soilTop.position.set(bx, bedH + 0.04, bz);
+    g.add(soilTop);
+
+    // Sub-rows of stakes & plants inside each bed
+    const rowStepU = season === 'winter' ? 0.85 : 0.62;
+    const crossOffsets = bc.bedWidth >= 0.95 ? [-bc.bedWidth * 0.24, bc.bedWidth * 0.24] : [0];
+    const startU = -innerLen / 2 + 0.34;
+    const endU = innerLen / 2 - 0.34;
+
+    crossOffsets.forEach((co, rIdx) => {
+      const hasTallStakes =
+        season !== 'winter' &&
+        (season === 'summer' || (season === 'autumn' && bIdx % 2 === 0) || (season === 'spring' && rIdx === 0));
+
+      if (hasTallStakes && endU - startU > 0.6) {
+        const wireH = bedH + maxCropH * (season === 'spring' ? 0.42 : 0.72);
+        const wireLen = endU - startU;
+        const wx = alongX ? 0 : bc.crossCenter + co;
+        const wz = alongX ? bc.crossCenter + co : 0;
+        placeLocalBox(
+          wireGeoms,
+          alongX ? wireLen : 0.018,
+          0.018,
+          alongX ? 0.018 : wireLen,
+          wx,
+          wireH,
+          wz
+        );
+      }
+
+      for (let u = startU; u <= endU + 0.01; u += rowStepU) {
+        const px = alongX ? u : bc.crossCenter + co;
+        const pz = alongX ? bc.crossCenter + co : u;
+
+        if (hasTallStakes) {
+          const sH = maxCropH * (0.85 + rand() * 0.2);
+          const stake = new THREE.CylinderGeometry(0.018, 0.022, sH, 5);
+          stake.rotateZ((rand() - 0.5) * 0.07);
+          stake.rotateX((rand() - 0.5) * 0.07);
+          stake.translate(px, bedH + sH / 2 + 0.02, pz);
+          stakeGeoms.push(stake);
+
+          // Leafy plant volumes climbing the stake
+          const tiers = season === 'spring' ? 1 : season === 'summer' ? 3 : 2;
+          for (let t = 0; t < tiers; t++) {
+            const frac = (t + 0.6) / (tiers + 0.5);
+            const r = season === 'spring' ? 0.14 : 0.17 + (1 - frac) * 0.07;
+            const puff = new THREE.IcosahedronGeometry(r, 0);
+            puff.scale(1.0 + rand() * 0.25, 0.8 + rand() * 0.35, 1.0 + rand() * 0.25);
+            puff.translate(
+              px + (rand() - 0.5) * 0.06,
+              bedH + 0.08 + frac * maxCropH * (season === 'spring' ? 0.45 : 0.78),
+              pz + (rand() - 0.5) * 0.06
+            );
+            foliageGeoms.push(puff);
+
+            if ((season === 'summer' || (season === 'autumn' && rand() > 0.45)) && rand() > 0.28) {
+              const fruit = new THREE.SphereGeometry(0.042, 5, 4);
+              fruit.translate(
+                px + (rand() - 0.5) * 0.22,
+                bedH + 0.12 + frac * maxCropH * 0.72,
+                pz + (rand() - 0.5) * 0.22
+              );
+              fruitGeoms.push(fruit);
+            }
+          }
+        } else {
+          // Low winter greens or spring lettuce tufts
+          const puff = new THREE.IcosahedronGeometry(season === 'winter' ? 0.14 : 0.17, 0);
+          puff.scale(1.1, 0.58 + rand() * 0.22, 1.1);
+          puff.translate(px + (rand() - 0.5) * 0.04, bedH + 0.12, pz + (rand() - 0.5) * 0.04);
+          foliageGeoms.push(puff);
+        }
+      }
+    });
+
+    // Subtle fleece cloche / mini hoop cover on one winter bed
+    if (season === 'winter' && bIdx === 0 && innerLen > 1.4) {
+      const miniR = Math.min(0.46, bc.bedWidth * 0.44);
+      const miniShell = new THREE.CylinderGeometry(miniR, miniR, innerLen * 0.78, 10, 1, true, 0, Math.PI);
+      miniShell.rotateZ(Math.PI / 2);
+      if (!alongX) miniShell.rotateY(Math.PI / 2);
+      miniShell.translate(bx, bedH + 0.05, bz);
+      fleeceGeoms.push(miniShell);
+    }
+  });
+
+  const mergedStakes = safeMergeGeometries(stakeGeoms);
+  if (mergedStakes) g.add(new THREE.Mesh(mergedStakes, stakeMat));
+  const mergedWires = safeMergeGeometries(wireGeoms);
+  if (mergedWires) g.add(new THREE.Mesh(mergedWires, darkMetalMat));
+  const mergedFoliage = safeMergeGeometries(foliageGeoms);
+  if (mergedFoliage) {
+    g.add(
+      new THREE.Mesh(
+        mergedFoliage,
+        new THREE.MeshStandardMaterial({
+          map: textures.foliageDenseMap,
+          color: cropColorHex,
+          roughness: 0.85,
+          metalness: 0.0,
+        })
+      )
+    );
+  }
+  const mergedFruits = safeMergeGeometries(fruitGeoms);
+  if (mergedFruits) {
+    g.add(
+      new THREE.Mesh(
+        mergedFruits,
+        new THREE.MeshStandardMaterial({
+          color: fruitColorHex,
+          roughness: 0.42,
+          metalness: 0.0,
+        })
+      )
+    );
+  }
+  const mergedFleece = safeMergeGeometries(fleeceGeoms);
+  if (mergedFleece) {
+    const fleeceMesh = new THREE.Mesh(
+      mergedFleece,
+      new THREE.MeshStandardMaterial({
+        color: 0xf4f6f0,
+        transparent: true,
+        opacity: 0.48,
+        roughness: 0.8,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    fleeceMesh.renderOrder = 2;
+    g.add(fleeceMesh);
+  }
+
+  // Small terracotta pots near the doorway for grounded scale
+  if (len >= 2.2 && span >= 1.8) {
+    const potMat = new THREE.MeshStandardMaterial({ color: 0xbf6844, roughness: 0.78, metalness: 0.0 });
+    for (let i = 0; i < 2; i++) {
+      const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.1, 0.24, 8), potMat);
+      const offAlong = len / 2 - 0.38;
+      const offCross = (i === 0 ? -1 : 1) * Math.min(0.45, span * 0.24);
+      if (alongX) pot.position.set(offAlong, 0.16, offCross);
+      else pot.position.set(offCross, 0.16, offAlong);
+      g.add(pot);
+    }
+  }
 
   if (isTunnel) {
     // True arched polyethylene tunnel along the longer axis
-    const alongX = wM >= dM;
-    const len = alongX ? wM : dM;
-    const span = alongX ? dM : wM;
     const archR = span / 2;
     const archHScale = Math.max(0.6, Math.min(1.6, hM / Math.max(0.8, archR)));
 
@@ -1501,12 +1955,14 @@ function buildGreenhouse(
     shell.rotation.z = Math.PI / 2;
     shell.scale.set(archHScale, 1, 1);
     shell.position.y = 0;
-    shell.renderOrder = 3;
+    shell.renderOrder = 4;
     if (!alongX) shell.rotation.y = Math.PI / 2;
     g.add(shell);
 
-    // End caps
+    // End caps & timber/metal doorway frame
     const endGeom = new THREE.CircleGeometry(archR, 20, 0, Math.PI);
+    const doorW = Math.min(0.95, span * 0.34);
+    const doorH = Math.min(1.88, hM * 0.74);
     [-len / 2, len / 2].forEach((offset) => {
       const cap = new THREE.Mesh(endGeom, glassMat);
       cap.scale.set(1, archHScale, 1);
@@ -1516,12 +1972,27 @@ function buildGreenhouse(
       } else {
         cap.position.z = offset;
       }
-      cap.renderOrder = 3;
+      cap.renderOrder = 4;
       g.add(cap);
+
+      // Door jambs & lintel
+      [-doorW / 2, doorW / 2].forEach((sideOff) => {
+        const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.05, doorH, 0.05), metalMat);
+        if (alongX) jamb.position.set(offset, doorH / 2, sideOff);
+        else jamb.position.set(sideOff, doorH / 2, offset);
+        g.add(jamb);
+      });
+      const lintel = new THREE.Mesh(
+        new THREE.BoxGeometry(alongX ? 0.055 : doorW + 0.05, 0.055, alongX ? doorW + 0.05 : 0.055),
+        metalMat
+      );
+      if (alongX) lintel.position.set(offset, doorH, 0);
+      else lintel.position.set(0, doorH, offset);
+      g.add(lintel);
     });
 
-    // Steel hoop ribs
-    const ribCount = Math.max(3, Math.round(len / 1.8) + 1);
+    // Steel hoop ribs & longitudinal purlins
+    const ribCount = Math.max(3, Math.round(len / 1.75) + 1);
     for (let i = 0; i < ribCount; i++) {
       const off = -len / 2 + (i / (ribCount - 1)) * len;
       const hoop = new THREE.Mesh(new THREE.TorusGeometry(archR, 0.032, 6, 24, Math.PI), metalMat);
@@ -1534,49 +2005,122 @@ function buildGreenhouse(
       }
       g.add(hoop);
     }
+
+    // Ridge & side purlin bars connecting all hoops
+    [Math.PI / 2, Math.PI * 0.25, Math.PI * 0.75].forEach((theta) => {
+      const pCross = Math.cos(theta) * archR;
+      const pY = Math.sin(theta) * archR * archHScale;
+      const purlin = new THREE.Mesh(
+        new THREE.BoxGeometry(alongX ? len : 0.03, 0.03, alongX ? 0.03 : len),
+        metalMat
+      );
+      if (alongX) purlin.position.set(0, pY, pCross);
+      else purlin.position.set(pCross, pY, 0);
+      g.add(purlin);
+    });
     return g;
   }
 
-  // Classic rectangular glazed greenhouse with pitched roof & aluminium frame
+  // Classic rectangular glazed greenhouse with low dwarf curb, pitched roof & mullions
+  const curbH = Math.min(0.28, hM * 0.14);
   const wallH = hM * 0.68;
   const ridgeH = hM;
-  const walls = new THREE.Mesh(new THREE.BoxGeometry(wM, wallH, dM), glassMat);
-  walls.position.y = wallH / 2;
-  walls.renderOrder = 3;
+  const roofRise = Math.max(0.28, ridgeH - wallH);
+
+  // Low perimeter masonry curb
+  const curbGeoms: THREE.BufferGeometry[] = [];
+  placeLocalBox(curbGeoms, wM + 0.06, curbH, 0.08, 0, curbH / 2, -dM / 2);
+  placeLocalBox(curbGeoms, wM + 0.06, curbH, 0.08, 0, curbH / 2, dM / 2);
+  placeLocalBox(curbGeoms, 0.08, curbH, dM, -wM / 2, curbH / 2, 0);
+  placeLocalBox(curbGeoms, 0.08, curbH, dM, wM / 2, curbH / 2, 0);
+  const mergedCurb = safeMergeGeometries(curbGeoms);
+  if (mergedCurb) g.add(new THREE.Mesh(mergedCurb, curbMat));
+
+  // Translucent glass walls above curb
+  const glassWallH = Math.max(0.3, wallH - curbH);
+  const walls = new THREE.Mesh(new THREE.BoxGeometry(wM, glassWallH, dM), glassMat);
+  walls.position.y = curbH + glassWallH / 2;
+  walls.renderOrder = 4;
   g.add(walls);
 
-  // Corner & ridge framing
-  [
-    [-wM / 2, -dM / 2],
-    [wM / 2, -dM / 2],
-    [-wM / 2, dM / 2],
-    [wM / 2, dM / 2],
-  ].forEach(([cx, cz]) => {
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.06, wallH, 0.06), metalMat);
-    post.position.set(cx, wallH / 2, cz);
-    g.add(post);
-  });
-  // Perimeter eave frame
-  const eave = new THREE.Mesh(new THREE.BoxGeometry(wM + 0.06, 0.06, dM + 0.06), metalMat);
-  eave.position.y = wallH;
-  eave.visible = false;
-  g.add(eave);
+  // Frame posts, mullions & roof rafters merged into one metal draw call
+  const frameGeoms: THREE.BufferGeometry[] = [];
+  const baySpacing = Math.max(0.9, Math.min(1.45, len / Math.max(2, Math.round(len / 1.15))));
+  const bayCount = Math.max(2, Math.round(len / baySpacing));
+  const halfSpan = span / 2;
+  const rafterLen = Math.hypot(halfSpan, roofRise);
+  const rafterAngle = Math.atan2(roofRise, halfSpan);
+
+  for (let i = 0; i <= bayCount; i++) {
+    const u = -len / 2 + (i / bayCount) * len;
+    const postThick = i === 0 || i === bayCount ? 0.06 : 0.036;
+    [-halfSpan, halfSpan].forEach((c) => {
+      const px = alongX ? u : c;
+      const pz = alongX ? c : u;
+      placeLocalBox(frameGeoms, postThick, wallH, postThick, px, wallH / 2, pz);
+    });
+
+    // Matching sloped roof rafters meeting at the ridge
+    [-1, 1].forEach((sideSign) => {
+      const rGeom = new THREE.BoxGeometry(alongX ? postThick * 0.9 : rafterLen, 0.04, alongX ? rafterLen : postThick * 0.9);
+      if (alongX) {
+        rGeom.rotateX(sideSign * rafterAngle);
+        rGeom.translate(u, wallH + roofRise / 2, sideSign * (halfSpan / 2));
+      } else {
+        rGeom.rotateZ(-sideSign * rafterAngle);
+        rGeom.translate(sideSign * (halfSpan / 2), wallH + roofRise / 2, u);
+      }
+      frameGeoms.push(rGeom);
+    });
+  }
+
+  // Eave beams, mid transom bar & ridge beam
   [-dM / 2, dM / 2].forEach((z) => {
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(wM + 0.04, 0.06, 0.06), metalMat);
-    beam.position.set(0, wallH, z);
-    g.add(beam);
+    placeLocalBox(frameGeoms, wM + 0.06, 0.06, 0.06, 0, wallH, z);
+    placeLocalBox(frameGeoms, wM + 0.02, 0.03, 0.03, 0, curbH + glassWallH * 0.52, z);
   });
   [-wM / 2, wM / 2].forEach((x) => {
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, dM + 0.04), metalMat);
-    beam.position.set(x, wallH, 0);
-    g.add(beam);
+    placeLocalBox(frameGeoms, 0.06, 0.06, dM + 0.06, x, wallH, 0);
+    placeLocalBox(frameGeoms, 0.03, 0.03, dM + 0.02, x, curbH + glassWallH * 0.52, 0);
   });
+  placeLocalBox(
+    frameGeoms,
+    alongX ? len + 0.06 : 0.07,
+    0.07,
+    alongX ? 0.07 : len + 0.06,
+    0,
+    wallH + roofRise,
+    0
+  );
+
+  // End-gable door frame on front end
+  const ghDoorW = Math.min(0.86, span * 0.36);
+  const ghDoorH = Math.min(wallH * 0.94, 1.92);
+  [-ghDoorW / 2, ghDoorW / 2].forEach((c) => {
+    placeLocalBox(
+      frameGeoms,
+      0.045,
+      ghDoorH,
+      0.045,
+      alongX ? len / 2 + 0.01 : c,
+      ghDoorH / 2,
+      alongX ? c : len / 2 + 0.01
+    );
+  });
+  placeLocalBox(
+    frameGeoms,
+    alongX ? 0.05 : ghDoorW + 0.05,
+    0.05,
+    alongX ? ghDoorW + 0.05 : 0.05,
+    alongX ? len / 2 + 0.01 : 0,
+    ghDoorH,
+    alongX ? 0 : len / 2 + 0.01
+  );
+
+  const mergedFrames = safeMergeGeometries(frameGeoms);
+  if (mergedFrames) g.add(new THREE.Mesh(mergedFrames, metalMat));
 
   // Gabled glass roof
-  const alongX = wM >= dM;
-  const span = alongX ? dM : wM;
-  const len = alongX ? wM : dM;
-  const roofRise = Math.max(0.25, ridgeH - wallH);
   const shape = new THREE.Shape();
   shape.moveTo(-span / 2, 0);
   shape.lineTo(span / 2, 0);
@@ -1586,16 +2130,22 @@ function buildGreenhouse(
   roofGeom.translate(0, 0, -len / 2);
   const roof = new THREE.Mesh(roofGeom, glassMat);
   roof.position.y = wallH;
-  roof.renderOrder = 3;
+  roof.renderOrder = 4;
   if (alongX) roof.rotation.y = Math.PI / 2;
   g.add(roof);
 
-  const ridgeBeam = new THREE.Mesh(
-    new THREE.BoxGeometry(alongX ? len + 0.05 : 0.07, 0.07, alongX ? 0.07 : len + 0.05),
-    metalMat
-  );
-  ridgeBeam.position.y = wallH + roofRise;
-  g.add(ridgeBeam);
+  // Subtle ajar roof vent panel near ridge for realistic detail
+  const ventGeom = new THREE.BoxGeometry(alongX ? Math.min(1.1, len * 0.25) : 0.56, 0.03, alongX ? 0.56 : Math.min(1.1, len * 0.25));
+  const ventMesh = new THREE.Mesh(ventGeom, glassMat);
+  if (alongX) {
+    ventMesh.rotation.x = rafterAngle - 0.22;
+    ventMesh.position.set(len * 0.14, wallH + roofRise - 0.09, 0.24);
+  } else {
+    ventMesh.rotation.z = -(rafterAngle - 0.22);
+    ventMesh.position.set(0.24, wallH + roofRise - 0.09, len * 0.14);
+  }
+  ventMesh.renderOrder = 4;
+  g.add(ventMesh);
 
   return g;
 }
@@ -1605,100 +2155,556 @@ function buildBuilding(
   wM: number,
   dM: number,
   hM: number,
-  textures: OrchardTextureSet
+  textures: OrchardTextureSet,
+  season: OrchardSeason = 'summer'
 ): THREE.Group {
   const g = new THREE.Group();
+  const inner = new THREE.Group();
   const label = normText(`${structure.name || ''} ${structure.type || ''}`);
   const isWood = /(cabanon|abri|bois|chalet|poulailler|atelier|pergola)/.test(label);
+  const isBarnLike = /(garage|hangar|grange|atelier|cabanon|abri|remise)/.test(label);
+  const rand = seededRand(hashString(`${structure.id}-bld-${season}`));
+
+  // Canonical local frame: long axis along X (length L), gable span along Z (depth S)
+  const alongX = wM >= dM;
+  const L = alongX ? wM : dM;
+  const S = alongX ? dM : wM;
+  if (!alongX) {
+    inner.rotation.y = Math.PI / 2;
+  }
+
+  const baseY = 0.12;
+  const wallH = Math.max(1.6, hM * 0.68);
+  const eaveY = baseY + wallH;
+  const roofRise = Math.max(0.55, hM - wallH);
+  const overhang = 0.28;
+  const span = S + overhang * 2;
+  const len = L + overhang * 2;
+  const slopeLen = Math.hypot(span / 2, roofRise);
+  const slopeAngle = Math.atan2(roofRise, span / 2);
+
+  // Clone wall texture so repeats scale realistically on long facades
+  const wallTex = (isWood ? textures.woodMap : textures.stoneMap).clone();
+  wallTex.needsUpdate = true;
+  wallTex.userData.ownedByObject = true;
+  wallTex.repeat.set(Math.max(1, L / 3.2), Math.max(1, wallH / 2.6));
+  const wallBump = (isWood ? textures.woodBump : textures.stoneBump).clone();
+  wallBump.needsUpdate = true;
+  wallBump.userData.ownedByObject = true;
+  wallBump.repeat.copy(wallTex.repeat);
 
   const wallMat = new THREE.MeshStandardMaterial({
-    map: isWood ? textures.woodMap : textures.stoneMap,
-    bumpMap: isWood ? textures.woodBump : textures.stoneBump,
-    bumpScale: 0.035,
+    map: wallTex,
+    bumpMap: wallBump,
+    bumpScale: isWood ? 0.032 : 0.04,
     color: structure.color && structure.color !== 'transparent'
-      ? new THREE.Color(structure.color).lerp(new THREE.Color(isWood ? 0xc8a378 : 0xebe4d6), 0.6)
-      : isWood ? 0xbd9568 : 0xe5ddd0,
-    roughness: isWood ? 0.85 : 0.88,
+      ? new THREE.Color(structure.color).lerp(new THREE.Color(isWood ? 0xc69f72 : 0xe9e1d2), 0.62)
+      : isWood ? 0xb98f60 : 0xe4dbcc,
+    roughness: isWood ? 0.84 : 0.88,
     metalness: 0.0,
   });
 
   const roofTex = textures.roofTileMap.clone();
   roofTex.needsUpdate = true;
   roofTex.userData.ownedByObject = true;
-  roofTex.repeat.set(Math.max(1, wM / 2.2), Math.max(1, dM / 2.2));
+  roofTex.repeat.set(Math.max(1, len / 2.2), Math.max(1, span / 2.2));
   const roofMat = new THREE.MeshStandardMaterial({
     map: roofTex,
     bumpMap: textures.roofTileBump,
-    bumpScale: 0.045,
-    color: 0xd98060,
+    bumpScale: 0.048,
+    color: 0xd97d5b,
     roughness: 0.72,
-    metalness: 0.05,
+    metalness: 0.04,
   });
 
-  const wallH = hM * 0.68;
+  const stoneTrimMat = new THREE.MeshStandardMaterial({
+    map: textures.stoneMap,
+    bumpMap: textures.stoneBump,
+    bumpScale: 0.025,
+    color: isWood ? 0x8d8578 : 0xd6cec0,
+    roughness: 0.88,
+    metalness: 0.0,
+  });
+  const plinthMat = new THREE.MeshStandardMaterial({
+    map: textures.stoneMap,
+    color: 0x857f76,
+    roughness: 0.93,
+    metalness: 0.0,
+  });
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: isWood ? 0xefe9dc : 0xf4f1ea,
+    roughness: 0.58,
+    metalness: 0.0,
+  });
+  const darkTimberMat = new THREE.MeshStandardMaterial({
+    map: textures.woodMap,
+    color: 0x5c3e24,
+    roughness: 0.82,
+    metalness: 0.0,
+  });
+  const doorMat = new THREE.MeshStandardMaterial({
+    map: textures.woodMap,
+    bumpMap: textures.woodBump,
+    bumpScale: 0.022,
+    color: isWood ? 0x6f4a2a : 0x5a412d,
+    roughness: 0.74,
+    metalness: 0.02,
+  });
+  const shutterColor = isWood
+    ? 0x4f6848
+    : rand() > 0.45
+      ? 0x637f6b // classic French sage green
+      : 0x62778c; // heritage slate blue
+  const shutterMat = new THREE.MeshStandardMaterial({
+    color: shutterColor,
+    roughness: 0.72,
+    metalness: 0.02,
+  });
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x2f485b,
+    roughness: 0.08,
+    metalness: 0.35,
+    reflectivity: 0.9,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.08,
+  });
+  const zincMat = new THREE.MeshStandardMaterial({
+    color: 0x6e7881,
+    roughness: 0.38,
+    metalness: 0.72,
+  });
+  const hardwareMat = new THREE.MeshStandardMaterial({
+    color: 0x3b352f,
+    roughness: 0.35,
+    metalness: 0.78,
+  });
+  const terracottaMat = new THREE.MeshStandardMaterial({
+    color: 0xb96242,
+    roughness: 0.76,
+    metalness: 0.0,
+  });
+
+  // Geometry collectors merged per material to keep draw calls low
+  const trimParts: THREE.BufferGeometry[] = [];
+  const timberParts: THREE.BufferGeometry[] = [];
+  const frameParts: THREE.BufferGeometry[] = [];
+  const shutterParts: THREE.BufferGeometry[] = [];
+  const glassParts: THREE.BufferGeometry[] = [];
+  const doorParts: THREE.BufferGeometry[] = [];
+  const zincParts: THREE.BufferGeometry[] = [];
+  const hardwareParts: THREE.BufferGeometry[] = [];
+  const terracottaParts: THREE.BufferGeometry[] = [];
+  const flowerLeafParts: THREE.BufferGeometry[] = [];
+  const flowerBloomParts: THREE.BufferGeometry[] = [];
+
+  const pushMatrixGeom = (
+    list: THREE.BufferGeometry[],
+    geom: THREE.BufferGeometry,
+    mat4: THREE.Matrix4
+  ) => {
+    geom.applyMatrix4(mat4);
+    list.push(geom);
+  };
+
+  const _m = new THREE.Matrix4();
+  const _q = new THREE.Quaternion();
+  const _e = new THREE.Euler();
+  const _p = new THREE.Vector3();
+  const _s = new THREE.Vector3(1, 1, 1);
+
+  const pushBox = (
+    list: THREE.BufferGeometry[],
+    bw: number,
+    bh: number,
+    bd: number,
+    x: number,
+    y: number,
+    z: number,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    _e.set(rx, ry, rz);
+    _q.setFromEuler(_e);
+    _p.set(x, y, z);
+    _m.compose(_p, _q, _s);
+    pushMatrixGeom(list, new THREE.BoxGeometry(bw, bh, bd), _m);
+  };
+
+  // Helper to place geometry inside a facade frame (origin at facade center base, outward normal +Z)
+  const makeFacadeMatrix = (cx: number, cz: number, rotY: number) => {
+    const fm = new THREE.Matrix4();
+    fm.compose(
+      new THREE.Vector3(cx, baseY, cz),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rotY, 0)),
+      new THREE.Vector3(1, 1, 1)
+    );
+    return fm;
+  };
+
+  const pushFacadeBox = (
+    list: THREE.BufferGeometry[],
+    facadeMat: THREE.Matrix4,
+    bw: number,
+    bh: number,
+    bd: number,
+    lx: number,
+    ly: number,
+    lz: number,
+    rz = 0
+  ) => {
+    _e.set(0, 0, rz);
+    _q.setFromEuler(_e);
+    _p.set(lx, ly, lz);
+    _m.compose(_p, _q, _s);
+    _m.premultiply(facadeMat);
+    pushMatrixGeom(list, new THREE.BoxGeometry(bw, bh, bd), _m);
+  };
+
+  const addWindow = (
+    facadeMat: THREE.Matrix4,
+    lx: number,
+    ly: number,
+    winW: number,
+    winH: number,
+    withShutters: boolean,
+    withFlowerBox: boolean
+  ) => {
+    // Stone/timber surround & projecting sill
+    pushFacadeBox(trimParts, facadeMat, winW + 0.14, 0.08, 0.09, lx, ly + winH / 2 + 0.04, 0.02); // lintel
+    pushFacadeBox(trimParts, facadeMat, 0.07, winH + 0.04, 0.07, lx - winW / 2 - 0.035, ly, 0.015); // left jamb
+    pushFacadeBox(trimParts, facadeMat, 0.07, winH + 0.04, 0.07, lx + winW / 2 + 0.035, ly, 0.015); // right jamb
+    pushFacadeBox(trimParts, facadeMat, winW + 0.2, 0.065, 0.15, lx, ly - winH / 2 - 0.032, 0.055); // projecting sill
+
+    // White/cream inner frame & muntins (petits-bois)
+    pushFacadeBox(frameParts, facadeMat, winW, 0.045, 0.055, lx, ly + winH / 2 - 0.022, 0.02);
+    pushFacadeBox(frameParts, facadeMat, winW, 0.045, 0.055, lx, ly - winH / 2 + 0.022, 0.02);
+    pushFacadeBox(frameParts, facadeMat, 0.045, winH, 0.055, lx - winW / 2 + 0.022, ly, 0.02);
+    pushFacadeBox(frameParts, facadeMat, 0.045, winH, 0.055, lx + winW / 2 - 0.022, ly, 0.02);
+    pushFacadeBox(frameParts, facadeMat, 0.026, winH - 0.06, 0.045, lx, ly, 0.034); // center vertical muntin
+    pushFacadeBox(frameParts, facadeMat, winW - 0.06, 0.026, 0.045, lx, ly + winH * 0.06, 0.034); // upper cross muntin
+    if (winH >= 0.95) {
+      pushFacadeBox(frameParts, facadeMat, winW - 0.06, 0.022, 0.045, lx, ly - winH * 0.22, 0.034);
+    }
+
+    // Recessed reflective glass pane
+    pushFacadeBox(glassParts, facadeMat, winW - 0.07, winH - 0.07, 0.02, lx, ly, 0.018);
+
+    // Open hinged wooden shutters with subtle louver bars
+    if (withShutters) {
+      const shW = Math.min(0.46, winW * 0.48);
+      const shH = winH + 0.02;
+      [-1, 1].forEach((side) => {
+        const sx = lx + side * (winW / 2 + 0.05 + shW / 2);
+        pushFacadeBox(shutterParts, facadeMat, shW, shH, 0.038, sx, ly, 0.038);
+        // Horizontal slat trim strips for crisp relief
+        pushFacadeBox(shutterParts, facadeMat, shW + 0.012, 0.04, 0.05, sx, ly + shH * 0.36, 0.044);
+        pushFacadeBox(shutterParts, facadeMat, shW + 0.012, 0.04, 0.05, sx, ly, 0.044);
+        pushFacadeBox(shutterParts, facadeMat, shW + 0.012, 0.04, 0.05, sx, ly - shH * 0.36, 0.044);
+        // Small wrought-iron hinge straps
+        pushFacadeBox(hardwareParts, facadeMat, 0.08, 0.025, 0.015, sx - side * (shW * 0.32), ly + shH * 0.28, 0.06);
+        pushFacadeBox(hardwareParts, facadeMat, 0.08, 0.025, 0.015, sx - side * (shW * 0.32), ly - shH * 0.28, 0.06);
+      });
+    }
+
+    // Terracotta flower box with seasonal foliage/blooms on stone buildings
+    if (withFlowerBox) {
+      const boxW = Math.min(winW + 0.06, 0.92);
+      const boxY = ly - winH / 2 + 0.02;
+      pushFacadeBox(terracottaParts, facadeMat, boxW, 0.13, 0.14, lx, boxY, 0.1);
+      const clumpCount = Math.max(3, Math.round(boxW / 0.22));
+      for (let i = 0; i < clumpCount; i++) {
+        const fx = lx - boxW * 0.36 + (boxW * 0.72 * i) / Math.max(1, clumpCount - 1);
+        const foliageG = new THREE.IcosahedronGeometry(0.068 + rand() * 0.018, 0);
+        const fm = new THREE.Matrix4().compose(
+          new THREE.Vector3(fx, boxY + 0.095, 0.105),
+          new THREE.Quaternion(),
+          new THREE.Vector3(1.15, 0.8, 0.9)
+        );
+        fm.premultiply(facadeMat);
+        pushMatrixGeom(flowerLeafParts, foliageG, fm);
+
+        if (season !== 'winter') {
+          const bloomG = new THREE.SphereGeometry(0.032, 5, 4);
+          const bm = new THREE.Matrix4().compose(
+            new THREE.Vector3(fx + (rand() - 0.5) * 0.04, boxY + 0.14, 0.13),
+            new THREE.Quaternion(),
+            new THREE.Vector3(1, 0.9, 1)
+          );
+          bm.premultiply(facadeMat);
+          pushMatrixGeom(flowerBloomParts, bloomG, bm);
+        }
+      }
+    }
+  };
+
+  // --- Plinth & main walls ---
   const plinth = new THREE.Mesh(
-    new THREE.BoxGeometry(wM + 0.14, 0.18, dM + 0.14),
-    new THREE.MeshStandardMaterial({ color: 0x8b867e, roughness: 0.92, metalness: 0.0 })
+    new THREE.BoxGeometry(L + 0.16, 0.18, S + 0.16),
+    plinthMat
   );
   plinth.position.y = 0.09;
-  g.add(plinth);
+  inner.add(plinth);
 
-  const body = new THREE.Mesh(new THREE.BoxGeometry(wM, wallH, dM), wallMat);
-  body.position.y = wallH / 2 + 0.12;
-  g.add(body);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(L, wallH, S), wallMat);
+  body.position.y = baseY + wallH / 2;
+  inner.add(body);
 
-  // Gabled terracotta roof with overhang
-  const alongX = wM >= dM;
-  const span = (alongX ? dM : wM) + 0.55;
-  const len = (alongX ? wM : dM) + 0.55;
-  const roofRise = Math.max(0.55, hM - wallH);
-  const shape = new THREE.Shape();
-  shape.moveTo(-span / 2, 0);
-  shape.lineTo(span / 2, 0);
-  shape.lineTo(0, roofRise);
-  shape.closePath();
-  const roofGeom = new THREE.ExtrudeGeometry(shape, { depth: len, bevelEnabled: true, bevelSize: 0.03, bevelThickness: 0.03, bevelSegments: 1 });
+  // Corner quoins (masonry) or vertical dark timber corner posts (wood sheds)
+  if (isWood) {
+    [-1, 1].forEach((sx) => {
+      [-1, 1].forEach((sz) => {
+        pushBox(timberParts, 0.12, wallH + 0.04, 0.12, sx * (L / 2 + 0.01), baseY + wallH / 2, sz * (S / 2 + 0.01));
+      });
+    });
+  } else {
+    const quoinStep = 0.34;
+    const quoinCount = Math.max(3, Math.floor(wallH / quoinStep));
+    [-1, 1].forEach((sx) => {
+      [-1, 1].forEach((sz) => {
+        for (let i = 0; i < quoinCount; i++) {
+          const qy = baseY + (i + 0.5) * (wallH / quoinCount);
+          const longX = i % 2 === 0;
+          pushBox(
+            trimParts,
+            longX ? 0.34 : 0.22,
+            (wallH / quoinCount) * 0.86,
+            longX ? 0.22 : 0.34,
+            sx * (L / 2 - (longX ? 0.13 : 0.07) + 0.025),
+            qy,
+            sz * (S / 2 - (longX ? 0.07 : 0.13) + 0.025)
+          );
+        }
+      });
+    });
+  }
+
+  // Eaves cornice / fascia along both long facades
+  [-1, 1].forEach((sz) => {
+    pushBox(isWood ? timberParts : trimParts, L + 0.14, 0.1, 0.1, 0, eaveY - 0.03, sz * (S / 2 + 0.04));
+  });
+
+  // --- Gabled terracotta roof, bargeboards, ridge cap & gutters ---
+  const roofShape = new THREE.Shape();
+  roofShape.moveTo(-span / 2, 0);
+  roofShape.lineTo(span / 2, 0);
+  roofShape.lineTo(0, roofRise);
+  roofShape.closePath();
+  const roofGeom = new THREE.ExtrudeGeometry(roofShape, {
+    depth: len,
+    bevelEnabled: true,
+    bevelSize: 0.03,
+    bevelThickness: 0.03,
+    bevelSegments: 1,
+  });
   roofGeom.translate(0, 0, -len / 2);
   const roof = new THREE.Mesh(roofGeom, roofMat);
-  roof.position.y = wallH + 0.12;
-  if (alongX) roof.rotation.y = Math.PI / 2;
-  g.add(roof);
+  roof.position.y = eaveY;
+  roof.rotation.y = Math.PI / 2;
+  inner.add(roof);
 
-  // Simple timber door & window accents on front face
-  const doorH = Math.min(2.05, wallH * 0.82);
-  const doorW = Math.min(0.95, (alongX ? wM : dM) * 0.32);
-  const doorMat = new THREE.MeshStandardMaterial({ color: 0x5c3e26, roughness: 0.78, metalness: 0.0 });
-  const door = new THREE.Mesh(new THREE.BoxGeometry(doorW, doorH, 0.08), doorMat);
-  if (alongX) {
-    door.position.set(0, doorH / 2 + 0.12, dM / 2 + 0.01);
+  // Terracotta ridge cap tiles along peak
+  const ridgeTileCount = Math.max(4, Math.round(len / 0.55));
+  for (let i = 0; i < ridgeTileCount; i++) {
+    const rx = -len / 2 + (i + 0.5) * (len / ridgeTileCount);
+    const cap = new THREE.CylinderGeometry(0.11, 0.11, (len / ridgeTileCount) * 0.96, 8, 1, false, 0, Math.PI);
+    _m.compose(
+      new THREE.Vector3(rx, eaveY + roofRise + 0.015, 0),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, Math.PI / 2)),
+      new THREE.Vector3(1, 1, 1)
+    );
+    pushMatrixGeom(terracottaParts, cap, _m);
+  }
+
+  // Timber bargeboards along gable roof edges
+  [-1, 1].forEach((sx) => {
+    [-1, 1].forEach((sz) => {
+      pushBox(
+        timberParts,
+        0.07,
+        0.13,
+        slopeLen + 0.06,
+        sx * (len / 2 + 0.01),
+        eaveY + roofRise / 2 - 0.02,
+        sz * (span / 4),
+        sz * slopeAngle,
+        0,
+        0
+      );
+    });
+  });
+
+  // Zinc half-round gutters along both eaves & vertical downspouts at front/back corners
+  [-1, 1].forEach((sz) => {
+    const gutter = new THREE.CylinderGeometry(0.055, 0.055, len + 0.06, 8, 1, false, Math.PI, Math.PI);
+    _m.compose(
+      new THREE.Vector3(0, eaveY - 0.02, sz * (span / 2 + 0.035)),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, Math.PI / 2)),
+      new THREE.Vector3(1, 1, 1)
+    );
+    pushMatrixGeom(zincParts, gutter, _m);
+
+    // Downspout on right corner
+    const dsX = L / 2 - 0.08;
+    const dsZ = sz * (S / 2 + 0.06);
+    const pipe = new THREE.CylinderGeometry(0.036, 0.036, wallH + 0.02, 8);
+    _m.compose(
+      new THREE.Vector3(dsX, baseY + wallH / 2, dsZ),
+      new THREE.Quaternion(),
+      new THREE.Vector3(1, 1, 1)
+    );
+    pushMatrixGeom(zincParts, pipe, _m);
+    // Connecting elbow at eaves
+    pushBox(zincParts, 0.06, 0.06, overhang + 0.08, dsX, eaveY - 0.04, sz * (S / 2 + overhang / 2 + 0.02));
+  });
+
+  // Stone chimney stack + terracotta pot on larger masonry buildings
+  if (!isWood && L >= 4.5 && hM >= 2.9) {
+    const chX = L * 0.28;
+    const chZ = -S * 0.16;
+    const chBaseY = eaveY + roofRise * 0.45;
+    const chH = roofRise * 0.72 + 0.78;
+    pushBox(trimParts, 0.68, chH, 0.58, chX, chBaseY + chH / 2, chZ);
+    pushBox(trimParts, 0.82, 0.1, 0.72, chX, chBaseY + chH + 0.05, chZ);
+    const flue = new THREE.CylinderGeometry(0.11, 0.13, 0.36, 10);
+    _m.compose(
+      new THREE.Vector3(chX, chBaseY + chH + 0.26, chZ),
+      new THREE.Quaternion(),
+      new THREE.Vector3(1, 1, 1)
+    );
+    pushMatrixGeom(terracottaParts, flue, _m);
+  }
+
+  // --- Front Facade (+Z): detailed door + balanced windows ---
+  const frontMat = makeFacadeMatrix(0, S / 2, 0);
+  const backMat = makeFacadeMatrix(0, -S / 2, Math.PI);
+  const rightMat = makeFacadeMatrix(L / 2, 0, Math.PI / 2);
+  const leftMat = makeFacadeMatrix(-L / 2, 0, -Math.PI / 2);
+
+  const isDoubleDoor = isBarnLike && L >= 3.2;
+  const doorH = Math.min(isDoubleDoor ? 2.25 : 2.1, wallH * 0.82);
+  const doorW = Math.min(isDoubleDoor ? 1.85 : 1.0, L * (isDoubleDoor ? 0.42 : 0.3));
+  const doorX = L >= 6.5 && !isDoubleDoor ? -L * 0.14 : 0;
+
+  // Door surround frame, lintel & doorstep
+  pushFacadeBox(trimParts, frontMat, doorW + 0.18, 0.12, 0.11, doorX, doorH + 0.06, 0.025);
+  pushFacadeBox(trimParts, frontMat, 0.09, doorH + 0.04, 0.09, doorX - doorW / 2 - 0.045, doorH / 2, 0.02);
+  pushFacadeBox(trimParts, frontMat, 0.09, doorH + 0.04, 0.09, doorX + doorW / 2 + 0.045, doorH / 2, 0.02);
+  pushFacadeBox(trimParts, frontMat, doorW + 0.32, 0.09, 0.36, doorX, 0.02, 0.16); // doorstep
+
+  // Door leaf / leaves
+  pushFacadeBox(doorParts, frontMat, doorW, doorH, 0.075, doorX, doorH / 2, 0.015);
+  if (isDoubleDoor) {
+    // Center seam & twin Z-braces on wooden barn doors
+    pushFacadeBox(hardwareParts, frontMat, 0.025, doorH - 0.04, 0.02, doorX, doorH / 2, 0.058);
+    [-1, 1].forEach((side) => {
+      const leafX = doorX + side * (doorW / 4);
+      const braceW = doorW / 2 - 0.12;
+      pushFacadeBox(timberParts, frontMat, braceW, 0.07, 0.03, leafX, doorH * 0.22, 0.055);
+      pushFacadeBox(timberParts, frontMat, braceW, 0.07, 0.03, leafX, doorH * 0.78, 0.055);
+      pushFacadeBox(timberParts, frontMat, 0.06, doorH * 0.62, 0.028, leafX, doorH * 0.5, 0.055, side * 0.52);
+      pushFacadeBox(hardwareParts, frontMat, 0.03, 0.14, 0.04, doorX + side * 0.09, doorH * 0.48, 0.075);
+    });
   } else {
-    door.rotation.y = Math.PI / 2;
-    door.position.set(wM / 2 + 0.01, doorH / 2 + 0.12, 0);
-  }
-  g.add(door);
-
-  // Glass window beside the door if large enough
-  if ((alongX ? wM : dM) > 3.2 && wallH > 1.8) {
-    const winFrame = new THREE.Mesh(
-      new THREE.BoxGeometry(0.88, 0.78, 0.07),
-      new THREE.MeshStandardMaterial({ color: 0xf5f5f0, roughness: 0.55, metalness: 0.0 })
-    );
-    const winGlass = new THREE.Mesh(
-      new THREE.BoxGeometry(0.74, 0.64, 0.09),
-      new THREE.MeshStandardMaterial({ color: 0x89b3cc, roughness: 0.12, metalness: 0.55 })
-    );
-    if (alongX) {
-      winFrame.position.set(wM * 0.27, wallH * 0.58 + 0.12, dM / 2 + 0.01);
-      winGlass.position.copy(winFrame.position);
-    } else {
-      winFrame.rotation.y = Math.PI / 2;
-      winGlass.rotation.y = Math.PI / 2;
-      winFrame.position.set(wM / 2 + 0.01, wallH * 0.58 + 0.12, dM * 0.27);
-      winGlass.position.copy(winFrame.position);
+    // House door: upper glazed pane with muntins & brass/iron handle
+    const paneW = doorW * 0.54;
+    const paneH = doorH * 0.32;
+    const paneY = doorH * 0.68;
+    pushFacadeBox(frameParts, frontMat, paneW + 0.06, paneH + 0.06, 0.035, doorX, paneY, 0.052);
+    pushFacadeBox(glassParts, frontMat, paneW, paneH, 0.025, doorX, paneY, 0.06);
+    pushFacadeBox(frameParts, frontMat, 0.022, paneH, 0.032, doorX, paneY, 0.068);
+    pushFacadeBox(frameParts, frontMat, paneW, 0.022, 0.032, doorX, paneY, 0.068);
+    // Lower raised wood panel
+    pushFacadeBox(timberParts, frontMat, doorW * 0.62, doorH * 0.3, 0.028, doorX, doorH * 0.24, 0.055);
+    // Handle
+    pushFacadeBox(hardwareParts, frontMat, 0.09, 0.028, 0.045, doorX + doorW * 0.32, doorH * 0.47, 0.072);
+    // Small door canopy / hood on stone houses
+    if (!isWood && L >= 5.2 && wallH >= 2.6) {
+      pushFacadeBox(zincParts, frontMat, doorW + 0.55, 0.06, 0.52, doorX, doorH + 0.28, 0.25);
+      pushFacadeBox(timberParts, frontMat, 0.06, 0.26, 0.36, doorX - doorW / 2 - 0.14, doorH + 0.14, 0.16);
+      pushFacadeBox(timberParts, frontMat, 0.06, 0.26, 0.36, doorX + doorW / 2 + 0.14, doorH + 0.14, 0.16);
     }
-    g.add(winFrame, winGlass);
   }
 
+  // Windows along front & back walls
+  const winW = isWood ? Math.min(0.82, L * 0.22) : Math.min(1.06, L * 0.24);
+  const winH = isWood ? Math.min(0.76, wallH * 0.34) : Math.min(1.18, wallH * 0.42);
+  const groundWinY = isWood ? wallH * 0.56 : Math.min(wallH * 0.52, 1.52);
+  const twoStories = !isWood && wallH >= 4.4;
+  const upperWinY = twoStories ? wallH * 0.78 : groundWinY;
+  const slotStep = isWood ? 3.2 : 2.95;
+
+  const frontSlots = Math.max(2, Math.floor((L - 1.1) / slotStep));
+  for (let i = 0; i < frontSlots; i++) {
+    const wx = -L / 2 + 0.95 + ((L - 1.9) * (frontSlots === 1 ? 0.5 : i / (frontSlots - 1)));
+    const overlapsDoor = Math.abs(wx - doorX) < doorW / 2 + winW / 2 + (isWood ? 0.35 : 0.65);
+    if (!overlapsDoor) {
+      addWindow(frontMat, wx, groundWinY, winW, winH, !isWood || L >= 3.6, !isWood);
+    }
+    if (twoStories) {
+      addWindow(frontMat, wx, upperWinY, winW * 0.92, winH * 0.88, true, false);
+    }
+  }
+
+  if (L >= 3.0) {
+    const backSlots = Math.max(1, Math.min(5, Math.floor((L - 1.0) / slotStep)));
+    for (let i = 0; i < backSlots; i++) {
+      const wx = backSlots === 1 ? 0 : -L / 2 + 1.0 + ((L - 2.0) * i) / (backSlots - 1);
+      addWindow(backMat, wx, groundWinY, winW, winH, !isWood || L >= 4.0, !isWood && i % 2 === 0);
+      if (twoStories) {
+        addWindow(backMat, wx, upperWinY, winW * 0.92, winH * 0.88, true, false);
+      }
+    }
+  }
+
+  // Gable end windows (+X and -X) and small attic vent/window if tall roof
+  if (S >= 2.8 && wallH >= 2.0) {
+    [rightMat, leftMat].forEach((gm, idx) => {
+      const gw = Math.min(0.92, S * 0.28);
+      const gh = Math.min(1.05, wallH * 0.38);
+      if (S >= 5.8) {
+        addWindow(gm, -S * 0.22, groundWinY, gw, gh, !isWood, !isWood && idx === 0);
+        addWindow(gm, S * 0.22, groundWinY, gw, gh, !isWood, !isWood && idx === 0);
+      } else {
+        addWindow(gm, 0, groundWinY, gw, gh, !isWood, !isWood && idx === 0);
+      }
+      if (roofRise >= 1.15) {
+        addWindow(gm, 0, wallH + roofRise * 0.38, Math.min(0.62, S * 0.16), Math.min(0.58, roofRise * 0.36), false, false);
+      }
+    });
+  }
+
+  const addMerged = (parts: THREE.BufferGeometry[], mat: THREE.Material) => {
+    const merged = safeMergeGeometries(parts);
+    if (merged) {
+      inner.add(new THREE.Mesh(merged, mat));
+    }
+  };
+
+  addMerged(trimParts, stoneTrimMat);
+  addMerged(timberParts, darkTimberMat);
+  addMerged(frameParts, frameMat);
+  addMerged(shutterParts, shutterMat);
+  addMerged(glassParts, glassMat);
+  addMerged(doorParts, doorMat);
+  addMerged(zincParts, zincMat);
+  addMerged(hardwareParts, hardwareMat);
+  addMerged(terracottaParts, terracottaMat);
+
+  if (flowerLeafParts.length > 0) {
+    const leafMat = new THREE.MeshStandardMaterial({
+      color: season === 'autumn' ? 0x5c6e34 : season === 'winter' ? 0x3b5836 : 0x487936,
+      roughness: 0.85,
+      metalness: 0.0,
+    });
+    addMerged(flowerLeafParts, leafMat);
+  }
+  if (flowerBloomParts.length > 0) {
+    const bloomColor = season === 'spring' ? 0xe98ca3 : season === 'autumn' ? 0xc96c35 : 0xd43d4c;
+    addMerged(flowerBloomParts, new THREE.MeshStandardMaterial({ color: bloomColor, roughness: 0.6 }));
+  }
+
+  g.add(inner);
   return g;
 }
 
@@ -1723,10 +2729,11 @@ function buildVegetableGarden3D(
   structure: Structure,
   wM: number,
   dM: number,
-  textures: OrchardTextureSet
+  textures: OrchardTextureSet,
+  season: OrchardSeason = 'summer'
 ): THREE.Group {
   const g = new THREE.Group();
-  const rand = seededRand(hashString(structure.id));
+  const rand = seededRand(hashString(`${structure.id}-vg-${season}`));
   const hasPolygon = Array.isArray(structure.shapePoints) && structure.shapePoints.length >= 3;
 
   // Determine footprint in local meters (centered around 0,0)
@@ -1760,16 +2767,24 @@ function buildVegetableGarden3D(
   soilTex.userData.ownedByObject = true;
   soilTex.repeat.set(hasPolygon ? 0.52 : Math.max(1, spanX / 2.2), hasPolygon ? 0.52 : Math.max(1, spanZ / 2.2));
 
+  const soilTint =
+    season === 'spring'
+      ? 0x7a593c
+      : season === 'autumn'
+        ? 0x6f5136
+        : season === 'winter'
+          ? 0x503c2c
+          : 0x68482f;
   const soilMat = new THREE.MeshStandardMaterial({
     map: soilTex,
     bumpMap: textures.soilBump,
     bumpScale: 0.05,
-    color: 0x6f4e33,
-    roughness: 0.96,
+    color: soilTint,
+    roughness: season === 'winter' ? 0.98 : 0.95,
     metalness: 0.0,
   });
   const moundMat = new THREE.MeshStandardMaterial({
-    color: 0x5c3e26,
+    color: season === 'winter' ? 0x453324 : season === 'spring' ? 0x67492e : 0x593c24,
     roughness: 0.97,
     metalness: 0.0,
   });
@@ -1798,9 +2813,11 @@ function buildVegetableGarden3D(
   soilBase.position.y = 0.008;
   g.add(soilBase);
 
-  // Low timber border frame tracing every edge
+  // Low timber border frame + corner posts merged cleanly
   const borderH = 0.14;
   const borderThick = 0.09;
+  const borderParts: THREE.BufferGeometry[] = [];
+  const _m = new THREE.Matrix4();
   for (let i = 0; i < polyXZ.length; i++) {
     const a = polyXZ[i];
     const b = polyXZ[(i + 1) % polyXZ.length];
@@ -1808,44 +2825,85 @@ function buildVegetableGarden3D(
     const dz = b.z - a.z;
     const segLen = Math.hypot(dx, dz);
     if (segLen < 0.08) continue;
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(segLen + borderThick, borderH, borderThick), timberMat);
-    beam.position.set((a.x + b.x) / 2, borderH / 2 + 0.01, (a.z + b.z) / 2);
-    beam.rotation.y = -Math.atan2(dz, dx);
-    g.add(beam);
+    const beam = new THREE.BoxGeometry(segLen + borderThick, borderH, borderThick);
+    _m.compose(
+      new THREE.Vector3((a.x + b.x) / 2, borderH / 2 + 0.01, (a.z + b.z) / 2),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(0, -Math.atan2(dz, dx), 0)),
+      new THREE.Vector3(1, 1, 1)
+    );
+    beam.applyMatrix4(_m);
+    borderParts.push(beam);
+
+    const post = new THREE.BoxGeometry(0.11, borderH + 0.06, 0.11);
+    post.translate(a.x, (borderH + 0.06) / 2 + 0.01, a.z);
+    borderParts.push(post);
+  }
+  const mergedBorder = safeMergeGeometries(borderParts);
+  if (mergedBorder) {
+    g.add(new THREE.Mesh(mergedBorder, timberMat));
   }
 
-  // Parallel raised crop beds & low leafy plants along the longer axis
+  // Parallel raised crop beds & seasonal crops along the longer axis
   const alongX = spanX >= spanZ;
   const crossMin = alongX ? minZ : minX;
   const crossMax = alongX ? maxZ : maxX;
   const runMin = alongX ? minX : minZ;
   const runMax = alongX ? maxX : maxZ;
-  const rowSpacing = Math.max(0.95, Math.min(1.25, (crossMax - crossMin) / Math.max(2, Math.round((crossMax - crossMin) / 1.1))));
-  const inset = 0.42;
+  const crossSpan = crossMax - crossMin;
+  const runSpan = runMax - runMin;
 
-  const cropMats = [0x5d8f34, 0x4b7a2c, 0x73a13e, 0x3e6b2a].map(
-    (col) =>
-      new THREE.MeshStandardMaterial({
-        map: textures.foliageDenseMap,
-        bumpMap: textures.foliageDenseBump,
-        bumpScale: 0.03,
-        color: col,
-        roughness: 0.88,
-        metalness: 0.0,
-      })
-  );
-  const accentMats = [0xd44f3c, 0xd97d31].map(
-    (col) => new THREE.MeshStandardMaterial({ color: col, roughness: 0.48, metalness: 0.0 })
-  );
-  const tuftGeom = new THREE.IcosahedronGeometry(0.18, 1);
-  const moundGeom = new THREE.BoxGeometry(alongX ? 0.56 : 0.48, 0.1, alongX ? 0.48 : 0.56);
-  const accentGeom = new THREE.SphereGeometry(0.05, 6, 5);
+  // Narrow central gravel walkway for wider rectangular vegetable gardens
+  const hasCenterWalkway = !hasPolygon && crossSpan >= 2.8 && runSpan >= 1.8;
+  const walkwayHalfW = 0.24;
+  if (hasCenterWalkway) {
+    const walkTex = textures.gravelMap.clone();
+    walkTex.needsUpdate = true;
+    walkTex.userData.ownedByObject = true;
+    walkTex.repeat.set(alongX ? Math.max(1, runSpan / 1.5) : 0.6, alongX ? 0.6 : Math.max(1, runSpan / 1.5));
+    const walkMat = new THREE.MeshStandardMaterial({
+      map: walkTex,
+      bumpMap: textures.gravelBump,
+      bumpScale: 0.025,
+      color: 0xd4cbb8,
+      roughness: 0.95,
+      metalness: 0.0,
+    });
+    const walkLen = Math.max(0.4, runSpan - borderThick * 2);
+    const walkMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(alongX ? walkLen : walkwayHalfW * 2, 0.032, alongX ? walkwayHalfW * 2 : walkLen),
+      walkMat
+    );
+    walkMesh.position.y = 0.056;
+    g.add(walkMesh);
+  }
+
+  const rowSpacing = Math.max(0.88, Math.min(1.18, crossSpan / Math.max(2, Math.round(crossSpan / 1.02))));
+  const inset = 0.36;
+
+  // Season-driven crop palettes
+  const paletteBySeason: Record<OrchardSeason, number[]> = {
+    spring: [0x6fa842, 0x80b54d, 0x5c9438, 0x90be5f],
+    summer: [0x4c822b, 0x3b6e28, 0x629635, 0x3f7531],
+    autumn: [0x587f47, 0x6b823c, 0x8b7e34, 0x486d4f],
+    winter: [0x4c6e59, 0x567358, 0x617a5f, 0x44614f],
+  };
+  const cropColors = paletteBySeason[season];
+  const cropBuckets: THREE.BufferGeometry[][] = cropColors.map(() => []);
+
+  const moundParts: THREE.BufferGeometry[] = [];
+  const stakeParts: THREE.BufferGeometry[] = [];
+  const redFruitParts: THREE.BufferGeometry[] = [];
+  const orangeFruitParts: THREE.BufferGeometry[] = [];
+  const blossomParts: THREE.BufferGeometry[] = [];
+  const strawParts: THREE.BufferGeometry[] = [];
+  const fleeceParts: THREE.BufferGeometry[] = [];
+  const hoopParts: THREE.BufferGeometry[] = [];
 
   const isInsideWithMargin = (x: number, z: number): boolean => {
     if (!hasPolygon) {
-      return x > minX + 0.34 && x < maxX - 0.34 && z > minZ + 0.34 && z < maxZ - 0.34;
+      return x > minX + 0.32 && x < maxX - 0.32 && z > minZ + 0.32 && z < maxZ - 0.32;
     }
-    const r = 0.28;
+    const r = 0.26;
     return (
       pointInPolygonXZ(x, z, polyXZ) &&
       pointInPolygonXZ(x + r, z, polyXZ) &&
@@ -1855,41 +2913,310 @@ function buildVegetableGarden3D(
     );
   };
 
+  const addMiniTunnel = (crossCoord: number, uStart: number, uEnd: number, radius: number) => {
+    const segLen = uEnd - uStart;
+    if (segLen < 0.75) return;
+    const uMid = (uStart + uEnd) / 2;
+    const archGeom = new THREE.CylinderGeometry(radius, radius, segLen, 10, 1, true, 0, Math.PI);
+    archGeom.rotateZ(Math.PI / 2);
+    if (alongX) {
+      archGeom.translate(uMid, 0.06, crossCoord);
+    } else {
+      archGeom.rotateY(Math.PI / 2);
+      archGeom.translate(crossCoord, 0.06, uMid);
+    }
+    fleeceParts.push(archGeom);
+
+    const hoopCount = Math.max(2, Math.round(segLen / 0.68) + 1);
+    for (let h = 0; h < hoopCount; h++) {
+      const uh = uStart + (segLen * h) / Math.max(1, hoopCount - 1);
+      const torus = new THREE.TorusGeometry(radius + 0.008, 0.011, 5, 12, Math.PI);
+      if (alongX) {
+        _m.compose(
+          new THREE.Vector3(uh, 0.06, crossCoord),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI / 2, 0)),
+          new THREE.Vector3(1, 1, 1)
+        );
+      } else {
+        _m.compose(
+          new THREE.Vector3(crossCoord, 0.06, uh),
+          new THREE.Quaternion(),
+          new THREE.Vector3(1, 1, 1)
+        );
+      }
+      torus.applyMatrix4(_m);
+      hoopParts.push(torus);
+    }
+  };
+
   let rowIdx = 0;
-  for (let c = crossMin + inset + 0.25; c <= crossMax - inset - 0.15; c += rowSpacing) {
-    const rowMat = cropMats[rowIdx % cropMats.length];
-    const hasAccents = rowIdx % 3 === 1;
-    let plantIdx = 0;
-    for (let u = runMin + inset + 0.22; u <= runMax - inset - 0.12; u += 0.54) {
+  for (let c = crossMin + inset + 0.22; c <= crossMax - inset - 0.14; c += rowSpacing) {
+    if (hasCenterWalkway && Math.abs(c) < walkwayHalfW + 0.3) continue;
+
+    // Collect valid plant stations along this row
+    const stations: Array<{ px: number; pz: number; u: number }> = [];
+    const stepU = season === 'summer' ? 0.56 : 0.52;
+    for (let u = runMin + inset + 0.22; u <= runMax - inset - 0.14; u += stepU) {
       const px = alongX ? u : c;
       const pz = alongX ? c : u;
       if (!isInsideWithMargin(px, pz)) continue;
-
-      const mound = new THREE.Mesh(moundGeom, moundMat);
-      mound.position.set(px, 0.095, pz);
-      g.add(mound);
-
-      const tuft = new THREE.Mesh(tuftGeom, rowMat);
-      const sx = 0.95 + rand() * 0.36;
-      const sy = 0.58 + rand() * 0.42;
-      const sz = 0.95 + rand() * 0.36;
-      tuft.scale.set(sx, sy, sz);
-      tuft.position.set(px + (rand() - 0.5) * 0.06, 0.16 + 0.12 * sy, pz + (rand() - 0.5) * 0.06);
-      tuft.rotation.y = rand() * Math.PI * 2;
-      g.add(tuft);
-
-      if (hasAccents && plantIdx % 2 === 0 && rand() > 0.32) {
-        const acc = new THREE.Mesh(accentGeom, accentMats[(rowIdx + plantIdx) % accentMats.length]);
-        acc.position.set(
-          tuft.position.x + (rand() - 0.5) * 0.14,
-          tuft.position.y + 0.05 + rand() * 0.08,
-          tuft.position.z + (rand() - 0.5) * 0.14
-        );
-        g.add(acc);
-      }
-      plantIdx++;
+      stations.push({ px, pz, u });
     }
+    if (stations.length === 0) continue;
+
+    // Choose row crop type per season
+    const isStakedRow = (season === 'summer' || season === 'autumn') && rowIdx % 3 === 0;
+    const isPumpkinRow = season === 'autumn' && rowIdx % 3 === 1;
+    const isTunnelRow =
+      (season === 'winter' && rowIdx % 2 === 0 && stations.length >= 2) ||
+      (season === 'spring' && rowIdx === 0 && stations.length >= 3);
+
+    if (isTunnelRow) {
+      const uStart = stations[0].u - 0.12;
+      const uEnd =
+        season === 'spring'
+          ? stations[Math.min(stations.length - 1, Math.max(1, Math.floor(stations.length * 0.55)))].u + 0.12
+          : stations[stations.length - 1].u + 0.12;
+      addMiniTunnel(c, uStart, uEnd, season === 'winter' ? 0.33 : 0.28);
+    }
+
+    // Continuous bamboo cross-wire for staked summer tomato/bean rows
+    if (season === 'summer' && isStakedRow && stations.length >= 2) {
+      const first = stations[0];
+      const last = stations[stations.length - 1];
+      const wireLen = Math.hypot(last.px - first.px, last.pz - first.pz);
+      if (wireLen > 0.4) {
+        [0.72, 1.18].forEach((wy) => {
+          const bar = new THREE.CylinderGeometry(0.011, 0.011, wireLen, 5);
+          _m.compose(
+            new THREE.Vector3((first.px + last.px) / 2, wy, (first.pz + last.pz) / 2),
+            new THREE.Quaternion().setFromEuler(
+              new THREE.Euler(alongX ? 0 : Math.PI / 2, 0, alongX ? Math.PI / 2 : 0)
+            ),
+            new THREE.Vector3(1, 1, 1)
+          );
+          bar.applyMatrix4(_m);
+          stakeParts.push(bar);
+        });
+      }
+    }
+
+    const bucketIdx = rowIdx % cropBuckets.length;
+    stations.forEach(({ px, pz }, plantIdx) => {
+      // Raised earth mound under each station
+      const mound = new THREE.BoxGeometry(alongX ? 0.5 : 0.44, 0.085, alongX ? 0.44 : 0.5);
+      mound.translate(px, 0.088, pz);
+      moundParts.push(mound);
+
+      // Autumn & winter straw mulch patches
+      if (season === 'winter' || (season === 'autumn' && (isPumpkinRow || rand() > 0.42))) {
+        const straw = new THREE.BoxGeometry(
+          alongX ? 0.48 : 0.42,
+          0.022,
+          alongX ? 0.42 : 0.48
+        );
+        straw.translate(px + (rand() - 0.5) * 0.03, 0.138, pz + (rand() - 0.5) * 0.03);
+        strawParts.push(straw);
+      }
+
+      if (season === 'spring') {
+        // Fresh crisp seedling & lettuce rosettes + low starter stakes
+        const sy = 0.36 + rand() * 0.24;
+        const tuft = new THREE.IcosahedronGeometry(0.145 + rand() * 0.025, 1);
+        _m.compose(
+          new THREE.Vector3(px + (rand() - 0.5) * 0.05, 0.13 + sy * 0.08, pz + (rand() - 0.5) * 0.05),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand() * Math.PI * 2, 0)),
+          new THREE.Vector3(0.95 + rand() * 0.2, sy, 0.95 + rand() * 0.2)
+        );
+        tuft.applyMatrix4(_m);
+        cropBuckets[bucketIdx].push(tuft);
+
+        if (plantIdx === 0 || plantIdx === stations.length - 1) {
+          const stake = new THREE.CylinderGeometry(0.014, 0.018, 0.42, 5);
+          stake.translate(px, 0.28, pz);
+          stakeParts.push(stake);
+        }
+        if (rowIdx % 2 === 1 && rand() > 0.48) {
+          const blossom = new THREE.SphereGeometry(0.032, 5, 4);
+          blossom.translate(px + (rand() - 0.5) * 0.12, 0.22 + rand() * 0.04, pz + (rand() - 0.5) * 0.12);
+          blossomParts.push(blossom);
+        }
+      } else if (season === 'summer') {
+        if (isStakedRow) {
+          // Tall staked tomato/bean vine with bamboo stake & red fruit
+          const stakeH = 1.25 + rand() * 0.2;
+          const stake = new THREE.CylinderGeometry(0.015, 0.021, stakeH, 5);
+          stake.translate(px, stakeH / 2 + 0.06, pz);
+          stakeParts.push(stake);
+
+          for (let tier = 0; tier < 3; tier++) {
+            const bush = new THREE.IcosahedronGeometry(0.18 - tier * 0.022, 1);
+            _m.compose(
+              new THREE.Vector3(px + (rand() - 0.5) * 0.07, 0.34 + tier * 0.28, pz + (rand() - 0.5) * 0.07),
+              new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand() * Math.PI * 2, 0)),
+              new THREE.Vector3(1.0 + rand() * 0.2, 0.85 + rand() * 0.2, 1.0 + rand() * 0.2)
+            );
+            bush.applyMatrix4(_m);
+            cropBuckets[bucketIdx].push(bush);
+
+            if (rand() > 0.28) {
+              const tomato = new THREE.SphereGeometry(0.044, 6, 5);
+              tomato.translate(
+                px + (rand() > 0.5 ? 1 : -1) * (0.1 + rand() * 0.06),
+                0.34 + tier * 0.25 + (rand() - 0.5) * 0.08,
+                pz + (rand() > 0.5 ? 1 : -1) * (0.09 + rand() * 0.06)
+              );
+              redFruitParts.push(tomato);
+            }
+          }
+        } else {
+          // Lush bushy zucchini / cabbage / chard mounds
+          const sy = 0.65 + rand() * 0.38;
+          const tuft = new THREE.IcosahedronGeometry(0.195, 1);
+          _m.compose(
+            new THREE.Vector3(px + (rand() - 0.5) * 0.06, 0.14 + sy * 0.13, pz + (rand() - 0.5) * 0.06),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand() * Math.PI * 2, 0)),
+            new THREE.Vector3(1.05 + rand() * 0.3, sy, 1.05 + rand() * 0.3)
+          );
+          tuft.applyMatrix4(_m);
+          cropBuckets[bucketIdx].push(tuft);
+
+          if (rowIdx % 3 === 1 && rand() > 0.36) {
+            const marigold = new THREE.SphereGeometry(0.042, 6, 5);
+            marigold.translate(px + (rand() - 0.5) * 0.16, 0.25 + rand() * 0.08, pz + (rand() - 0.5) * 0.16);
+            orangeFruitParts.push(marigold);
+          }
+        }
+      } else if (season === 'autumn') {
+        if (isPumpkinRow) {
+          // Plump orange pumpkins/squashes with russet foliage
+          if (plantIdx % 2 === 0 || rand() > 0.35) {
+            const pr = 0.13 + rand() * 0.045;
+            const pumpkin = new THREE.SphereGeometry(pr, 9, 7);
+            _m.compose(
+              new THREE.Vector3(px + (rand() - 0.5) * 0.08, 0.14 + pr * 0.68, pz + (rand() - 0.5) * 0.08),
+              new THREE.Quaternion(),
+              new THREE.Vector3(1.18, 0.72, 1.18)
+            );
+            pumpkin.applyMatrix4(_m);
+            orangeFruitParts.push(pumpkin);
+          }
+          const leaf = new THREE.IcosahedronGeometry(0.14, 1);
+          _m.compose(
+            new THREE.Vector3(px + 0.1, 0.19, pz - 0.08),
+            new THREE.Quaternion(),
+            new THREE.Vector3(1.2, 0.42, 1.1)
+          );
+          leaf.applyMatrix4(_m);
+          cropBuckets[(bucketIdx + 1) % cropBuckets.length].push(leaf);
+        } else if (isStakedRow) {
+          // End-of-season stakes with sparse remaining foliage
+          const stakeH = 1.12 + rand() * 0.18;
+          const stake = new THREE.CylinderGeometry(0.015, 0.02, stakeH, 5);
+          stake.translate(px, stakeH / 2 + 0.06, pz);
+          stakeParts.push(stake);
+
+          if (rand() > 0.25) {
+            const tuft = new THREE.IcosahedronGeometry(0.145, 1);
+            _m.compose(
+              new THREE.Vector3(px, 0.46 + rand() * 0.2, pz),
+              new THREE.Quaternion(),
+              new THREE.Vector3(0.9, 1.05, 0.9)
+            );
+            tuft.applyMatrix4(_m);
+            cropBuckets[2].push(tuft);
+          }
+        } else {
+          // Blue-green autumn cabbages & leeks
+          const tuft = new THREE.IcosahedronGeometry(0.185, 1);
+          _m.compose(
+            new THREE.Vector3(px + (rand() - 0.5) * 0.05, 0.22, pz + (rand() - 0.5) * 0.05),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand() * Math.PI * 2, 0)),
+            new THREE.Vector3(1.02 + rand() * 0.2, 0.62 + rand() * 0.18, 1.02 + rand() * 0.2)
+          );
+          tuft.applyMatrix4(_m);
+          cropBuckets[3].push(tuft);
+        }
+      } else {
+        // Winter: hardy low greens under fleece tunnels, sparse herbs on open straw beds
+        if (isTunnelRow || rand() > 0.58) {
+          const hardy = new THREE.IcosahedronGeometry(0.115 + rand() * 0.02, 0);
+          _m.compose(
+            new THREE.Vector3(px + (rand() - 0.5) * 0.06, 0.175, pz + (rand() - 0.5) * 0.06),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand() * Math.PI * 2, 0)),
+            new THREE.Vector3(1.0, 0.55 + rand() * 0.25, 1.0)
+          );
+          hardy.applyMatrix4(_m);
+          cropBuckets[bucketIdx].push(hardy);
+        }
+      }
+    });
+
     rowIdx++;
+  }
+
+  const mergedMounds = safeMergeGeometries(moundParts);
+  if (mergedMounds) g.add(new THREE.Mesh(mergedMounds, moundMat));
+
+  cropBuckets.forEach((parts, idx) => {
+    const merged = safeMergeGeometries(parts);
+    if (!merged) return;
+    const mat = new THREE.MeshStandardMaterial({
+      map: textures.foliageDenseMap,
+      bumpMap: textures.foliageDenseBump,
+      bumpScale: 0.028,
+      color: cropColors[idx],
+      roughness: 0.88,
+      metalness: 0.0,
+    });
+    g.add(new THREE.Mesh(merged, mat));
+  });
+
+  const mergedStraw = safeMergeGeometries(strawParts);
+  if (mergedStraw) {
+    g.add(new THREE.Mesh(mergedStraw, new THREE.MeshStandardMaterial({ color: 0xc2a460, roughness: 0.96 })));
+  }
+
+  const mergedStakes = safeMergeGeometries(stakeParts);
+  if (mergedStakes) {
+    const stakeColor = season === 'autumn' ? 0x998055 : 0xb59a66;
+    g.add(new THREE.Mesh(mergedStakes, new THREE.MeshStandardMaterial({ color: stakeColor, roughness: 0.86 })));
+  }
+
+  const mergedRed = safeMergeGeometries(redFruitParts);
+  if (mergedRed) {
+    g.add(new THREE.Mesh(mergedRed, new THREE.MeshStandardMaterial({ color: 0xd13c2e, roughness: 0.4 })));
+  }
+
+  const mergedOrange = safeMergeGeometries(orangeFruitParts);
+  if (mergedOrange) {
+    g.add(new THREE.Mesh(mergedOrange, new THREE.MeshStandardMaterial({ color: 0xd97524, roughness: 0.52 })));
+  }
+
+  const mergedBlossom = safeMergeGeometries(blossomParts);
+  if (mergedBlossom) {
+    g.add(new THREE.Mesh(mergedBlossom, new THREE.MeshStandardMaterial({ color: 0xf4e8ec, roughness: 0.7 })));
+  }
+
+  const mergedHoops = safeMergeGeometries(hoopParts);
+  if (mergedHoops) {
+    g.add(new THREE.Mesh(mergedHoops, new THREE.MeshStandardMaterial({ color: 0x737d85, metalness: 0.72, roughness: 0.35 })));
+  }
+
+  const mergedFleece = safeMergeGeometries(fleeceParts);
+  if (mergedFleece) {
+    const fleeceMat = new THREE.MeshPhysicalMaterial({
+      color: season === 'winter' ? 0xf2f4f0 : 0xeef7f4,
+      transparent: true,
+      opacity: season === 'winter' ? 0.58 : 0.4,
+      roughness: season === 'winter' ? 0.65 : 0.18,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const fleeceMesh = new THREE.Mesh(mergedFleece, fleeceMat);
+    fleeceMesh.renderOrder = 3;
+    g.add(fleeceMesh);
   }
 
   return g;
@@ -1922,7 +3249,7 @@ function buildStructure3D(
   root.rotation.y = (-rotDeg * Math.PI) / 180;
 
   if (kind === 'vegetable_garden') {
-    root.add(buildVegetableGarden3D(structure, wM, dM, textures));
+    root.add(buildVegetableGarden3D(structure, wM, dM, textures, season));
     return root;
   }
 
@@ -1930,7 +3257,7 @@ function buildStructure3D(
   // (like narrow tunnels) fall through to isLinearStructure or the stone polygon fallback.
   if (kind === 'greenhouse') {
     root.add(
-      buildGreenhouse(wM, dM, heightM, Boolean(structure.isTunnelArch), textures, isSoftwareGl)
+      buildGreenhouse(structure, wM, dM, heightM, Boolean(structure.isTunnelArch), textures, isSoftwareGl, season)
     );
     return root;
   }
@@ -1957,31 +3284,45 @@ function buildStructure3D(
           ? new THREE.MeshPhysicalMaterial({ color: 0x3b82a6, roughness: 0.08, metalness: 0.1, clearcoat: 1 })
           : kind === 'hedge'
             ? new THREE.MeshStandardMaterial({ map: textures.foliageMap, bumpMap: textures.foliageBump, bumpScale: 0.05, color: 0x456e31, roughness: 0.88 })
-            : new THREE.MeshStandardMaterial({
-                map: textures.stoneMap,
-                color: structure.color && structure.color !== 'transparent' ? structure.color : 0xcfc7b8,
-                roughness: 0.85,
-              });
+            : kind === 'bed'
+              ? new THREE.MeshStandardMaterial({
+                  map: textures.woodMap,
+                  bumpMap: textures.woodBump,
+                  bumpScale: 0.025,
+                  color: 0x9c7248,
+                  roughness: 0.88,
+                })
+              : new THREE.MeshStandardMaterial({
+                  map: textures.stoneMap,
+                  color: structure.color && structure.color !== 'transparent' ? structure.color : 0xcfc7b8,
+                  roughness: 0.85,
+                });
     const mesh = new THREE.Mesh(geom, mat);
     mesh.position.y = kind === 'path' || kind === 'water' ? 0.02 : 0;
     root.add(mesh);
     return root;
   }
 
-  // Flat ground elements
+  // Flat ground elements & detailed garden structures
   if (kind === 'path') {
+    const pathLabel = normText(`${structure.name || ''} ${structure.type || ''}`);
+    const isFlagstone = /(pavage|dalle|terrasse|pas japonais|pas|pave)/.test(pathLabel);
     const gravelTex = textures.gravelMap.clone();
     gravelTex.needsUpdate = true;
     gravelTex.userData.ownedByObject = true;
     gravelTex.repeat.set(Math.max(1, wM / 2), Math.max(1, dM / 2));
+    const baseSurfaceColor =
+      structure.color && structure.color !== 'transparent'
+        ? new THREE.Color(structure.color).lerp(new THREE.Color(isFlagstone ? 0xcac3b4 : 0xd8cfc0), 0.72)
+        : isFlagstone
+          ? 0xc4bdb0
+          : 0xd6cdb8;
     const mat = new THREE.MeshStandardMaterial({
-      map: gravelTex,
-      bumpMap: textures.gravelBump,
-      bumpScale: 0.03,
-      color: structure.color && structure.color !== 'transparent'
-        ? new THREE.Color(structure.color).lerp(new THREE.Color(0xd8cfc0), 0.72)
-        : 0xd6cdb8,
-      roughness: 0.95,
+      map: isFlagstone ? textures.stoneMap : gravelTex,
+      bumpMap: isFlagstone ? textures.stoneBump : textures.gravelBump,
+      bumpScale: isFlagstone ? 0.024 : 0.03,
+      color: baseSurfaceColor,
+      roughness: isFlagstone ? 0.88 : 0.95,
       metalness: 0.0,
     });
     const mesh = structure.isCircular
@@ -1989,53 +3330,509 @@ function buildStructure3D(
       : new THREE.Mesh(new THREE.BoxGeometry(wM, 0.04, dM), mat);
     mesh.position.y = 0.025;
     root.add(mesh);
+
+    const curbMat = new THREE.MeshStandardMaterial({
+      map: textures.stoneMap,
+      bumpMap: textures.stoneBump,
+      bumpScale: 0.02,
+      color: 0xa39b8c,
+      roughness: 0.9,
+    });
+
+    if (structure.isCircular) {
+      const r = Math.max(0.25, wM / 2);
+      if (r >= 0.45) {
+        const curb = new THREE.Mesh(new THREE.TorusGeometry(r, 0.045, 6, 28), curbMat);
+        curb.rotation.x = Math.PI / 2;
+        curb.position.y = 0.038;
+        root.add(curb);
+      }
+    } else {
+      const alongX = wM >= dM;
+      const longLen = Math.max(wM, dM);
+      const shortLen = Math.min(wM, dM);
+      if (longLen >= 0.7 && shortLen >= 0.32) {
+        const curbParts: THREE.BufferGeometry[] = [];
+        const curbThick = 0.065;
+        const curbH = 0.065;
+        if (alongX) {
+          for (const sz of [-1, 1]) {
+            const c = new THREE.BoxGeometry(wM + curbThick, curbH, curbThick);
+            c.translate(0, curbH / 2 + 0.005, sz * (dM / 2 + curbThick * 0.42));
+            curbParts.push(c);
+          }
+        } else {
+          for (const sx of [-1, 1]) {
+            const c = new THREE.BoxGeometry(curbThick, curbH, dM + curbThick);
+            c.translate(sx * (wM / 2 + curbThick * 0.42), curbH / 2 + 0.005, 0);
+            curbParts.push(c);
+          }
+        }
+        const mergedCurbs = safeMergeGeometries(curbParts);
+        if (mergedCurbs) root.add(new THREE.Mesh(mergedCurbs, curbMat));
+      }
+
+      // Flagstone / stepping-stone pavers when path is a terrace or paved walk
+      if (isFlagstone && longLen >= 0.65 && shortLen >= 0.4) {
+        const rand = seededRand(hashString(`${structure.id}-pavers`));
+        const paverParts: THREE.BufferGeometry[] = [];
+        const stepX = Math.max(0.42, Math.min(0.75, wM / Math.max(1, Math.round(wM / 0.56))));
+        const stepZ = Math.max(0.42, Math.min(0.75, dM / Math.max(1, Math.round(dM / 0.56))));
+        const cols = Math.max(1, Math.floor((wM - 0.08) / stepX));
+        const rows = Math.max(1, Math.floor((dM - 0.08) / stepZ));
+        for (let ix = 0; ix < cols; ix++) {
+          for (let iz = 0; iz < rows; iz++) {
+            const px = -wM / 2 + (ix + 0.5) * (wM / cols) + (rand() - 0.5) * 0.04;
+            const pz = -dM / 2 + (iz + 0.5) * (dM / rows) + (rand() - 0.5) * 0.04;
+            const pw = Math.max(0.22, (wM / cols) * (0.76 + rand() * 0.12));
+            const pd = Math.max(0.22, (dM / rows) * (0.76 + rand() * 0.12));
+            const stone = new THREE.BoxGeometry(pw, 0.025, pd);
+            stone.rotateY((rand() - 0.5) * 0.06);
+            stone.translate(px, 0.05, pz);
+            paverParts.push(stone);
+          }
+        }
+        const mergedPavers = safeMergeGeometries(paverParts);
+        if (mergedPavers) {
+          root.add(
+            new THREE.Mesh(
+              mergedPavers,
+              new THREE.MeshStandardMaterial({
+                map: textures.stoneMap,
+                bumpMap: textures.stoneBump,
+                bumpScale: 0.02,
+                color: 0xb7afa0,
+                roughness: 0.84,
+              })
+            )
+          );
+        }
+      }
+    }
     return root;
   }
 
   if (kind === 'water') {
-    const rimMat = new THREE.MeshStandardMaterial({ map: textures.stoneMap, color: 0xb5ae9e, roughness: 0.85 });
+    const waterLabel = normText(`${structure.name || ''} ${structure.type || ''}`);
+    const isWell = /(puits)/.test(waterLabel);
+    const isTank = /(cuve|recuperateur|citern|tonneau)/.test(waterLabel);
+    const isPool = /(piscine)/.test(waterLabel);
+
+    const stoneMat = new THREE.MeshStandardMaterial({
+      map: textures.stoneMap,
+      bumpMap: textures.stoneBump,
+      bumpScale: 0.025,
+      color: 0xb2ab9b,
+      roughness: 0.85,
+    });
     const waterMat = new THREE.MeshPhysicalMaterial({
-      color: 0x3a89ad,
+      color: isPool ? 0x3ba4cc : 0x2c788e,
       roughness: 0.06,
       metalness: 0.12,
       clearcoat: 1.0,
       clearcoatRoughness: 0.05,
     });
-    if (structure.isCircular) {
-      const r = Math.max(wM, dM) / 2;
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(r, 0.14, 8, 32), rimMat);
+
+    if (isWell) {
+      const r = Math.min(1.05, Math.max(0.45, Math.max(wM, dM) / 2));
+      const wallH = 0.78;
+      const coping = new THREE.Mesh(new THREE.CylinderGeometry(r, r * 1.04, wallH, 20, 1, false), stoneMat);
+      coping.position.y = wallH / 2;
+      const innerWater = new THREE.Mesh(new THREE.CircleGeometry(r * 0.78, 20), waterMat);
+      innerWater.rotation.x = -Math.PI / 2;
+      innerWater.position.y = wallH + 0.015;
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(r * 0.9, 0.1, 8, 24), stoneMat);
       rim.rotation.x = Math.PI / 2;
-      rim.position.y = 0.06;
-      const surface = new THREE.Mesh(new THREE.CircleGeometry(r, 32), waterMat);
+      rim.position.y = wallH;
+      root.add(coping, innerWater, rim);
+
+      const postMat = new THREE.MeshStandardMaterial({ map: textures.woodMap, color: 0x6f5035, roughness: 0.86 });
+      const postH = 1.25;
+      for (const sx of [-1, 1]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.08, postH, 0.08), postMat);
+        post.position.set(sx * (r * 0.82), wallH + postH / 2 - 0.05, 0);
+        root.add(post);
+      }
+      const roofMat = new THREE.MeshStandardMaterial({ map: textures.roofTileMap, color: 0xb65d3d, roughness: 0.8 });
+      const roofSpan = r * 2.15;
+      for (const sz of [-1, 1]) {
+        const slope = new THREE.Mesh(new THREE.BoxGeometry(roofSpan, 0.06, r * 1.15), roofMat);
+        slope.position.set(0, wallH + postH + 0.08, sz * r * 0.45);
+        slope.rotation.x = sz * 0.48;
+        root.add(slope);
+      }
+      return root;
+    }
+
+    if (isTank) {
+      const isBarrel = /(tonneau)/.test(waterLabel);
+      const r = Math.min(1.3, Math.max(0.32, Math.max(wM, dM) / 2));
+      const tankH = Math.min(1.85, Math.max(0.85, heightM || 1.15));
+      const bodyMat = new THREE.MeshStandardMaterial({
+        map: isBarrel ? textures.woodMap : undefined,
+        color: isBarrel ? 0x7c5838 : 0x425b49,
+        roughness: isBarrel ? 0.84 : 0.48,
+      });
+      const body = new THREE.Mesh(
+        new THREE.CylinderGeometry(isBarrel ? r * 0.92 : r, isBarrel ? r * 0.92 : r, tankH, 18),
+        bodyMat
+      );
+      body.position.y = tankH / 2;
+      root.add(body);
+
+      const hoopMat = new THREE.MeshStandardMaterial({ color: 0x3f4347, metalness: 0.45, roughness: 0.55 });
+      [0.2, 0.52, 0.86].forEach((frac) => {
+        const hoop = new THREE.Mesh(new THREE.TorusGeometry((isBarrel ? r * 0.94 : r) + 0.015, 0.02, 6, 20), hoopMat);
+        hoop.rotation.x = Math.PI / 2;
+        hoop.position.y = tankH * frac;
+        root.add(hoop);
+      });
+      const lid = new THREE.Mesh(
+        new THREE.CylinderGeometry(r * 0.35, r * 0.35, 0.04, 12),
+        new THREE.MeshStandardMaterial({ color: 0x2f3532, roughness: 0.65 })
+      );
+      lid.position.y = tankH + 0.02;
+      root.add(lid);
+      return root;
+    }
+
+    const pondRadius = Math.max(wM, dM) / 2;
+    if (structure.isCircular) {
+      const basinBottom = new THREE.Mesh(
+        new THREE.CircleGeometry(Math.max(0.2, pondRadius * 0.96), 28),
+        new THREE.MeshStandardMaterial({ color: 0x1a3034, roughness: 0.95 })
+      );
+      basinBottom.rotation.x = -Math.PI / 2;
+      basinBottom.position.y = 0.015;
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(pondRadius, 0.14, 8, 32), stoneMat);
+      rim.rotation.x = Math.PI / 2;
+      rim.position.y = 0.075;
+      const surface = new THREE.Mesh(new THREE.CircleGeometry(Math.max(0.18, pondRadius * 0.95), 32), waterMat);
       surface.rotation.x = -Math.PI / 2;
-      surface.position.y = 0.055;
-      root.add(rim, surface);
+      surface.position.y = 0.068;
+      root.add(basinBottom, rim, surface);
     } else {
-      const rim = new THREE.Mesh(new THREE.BoxGeometry(wM + 0.25, 0.09, dM + 0.25), rimMat);
-      rim.position.y = 0.045;
+      const curbThick = Math.min(0.22, Math.max(0.1, Math.min(wM, dM) * 0.12));
+      const curbH = 0.11;
+      const curbParts: THREE.BufferGeometry[] = [];
+      const topC = new THREE.BoxGeometry(wM + curbThick * 2, curbH, curbThick);
+      topC.translate(0, curbH / 2, -(dM / 2 + curbThick / 2));
+      const botC = new THREE.BoxGeometry(wM + curbThick * 2, curbH, curbThick);
+      botC.translate(0, curbH / 2, dM / 2 + curbThick / 2);
+      const leftC = new THREE.BoxGeometry(curbThick, curbH, dM);
+      leftC.translate(-(wM / 2 + curbThick / 2), curbH / 2, 0);
+      const rightC = new THREE.BoxGeometry(curbThick, curbH, dM);
+      rightC.translate(wM / 2 + curbThick / 2, curbH / 2, 0);
+      curbParts.push(topC, botC, leftC, rightC);
+      const mergedCurb = safeMergeGeometries(curbParts);
+      if (mergedCurb) root.add(new THREE.Mesh(mergedCurb, stoneMat));
+
+      const basinFloor = new THREE.Mesh(
+        new THREE.PlaneGeometry(wM, dM),
+        new THREE.MeshStandardMaterial({ color: isPool ? 0x1e5c78 : 0x192e33, roughness: 0.9 })
+      );
+      basinFloor.rotation.x = -Math.PI / 2;
+      basinFloor.position.y = 0.012;
       const surface = new THREE.Mesh(new THREE.PlaneGeometry(wM, dM), waterMat);
       surface.rotation.x = -Math.PI / 2;
-      surface.position.y = 0.098;
-      root.add(rim, surface);
+      surface.position.y = 0.074;
+      root.add(basinFloor, surface);
+    }
+
+    // Natural pond details (river stones, lily pads, blossoms & edge reeds) for non-swimming-pool basins
+    if (!isPool && Math.min(wM, dM) >= 0.7) {
+      const rand = seededRand(hashString(`${structure.id}-pond-${season}`));
+      const waterY = structure.isCircular ? 0.076 : 0.082;
+      const padParts: THREE.BufferGeometry[] = [];
+      const flowerParts: THREE.BufferGeometry[] = [];
+      const stoneParts: THREE.BufferGeometry[] = [];
+      const reedParts: THREE.BufferGeometry[] = [];
+
+      const padCount = Math.min(7, Math.max(2, Math.floor((wM * dM) / 1.4)));
+      if (season !== 'winter') {
+        for (let i = 0; i < padCount; i++) {
+          let lx = 0;
+          let lz = 0;
+          if (structure.isCircular) {
+            const ang = rand() * Math.PI * 2;
+            const dist = pondRadius * (0.18 + rand() * 0.55);
+            lx = Math.cos(ang) * dist;
+            lz = Math.sin(ang) * dist;
+          } else {
+            lx = (rand() - 0.5) * Math.max(0.2, wM - 0.45);
+            lz = (rand() - 0.5) * Math.max(0.2, dM - 0.45);
+          }
+          const pr = 0.09 + rand() * 0.08;
+          const pad = new THREE.CylinderGeometry(pr, pr, 0.012, 9);
+          pad.translate(lx, waterY, lz);
+          padParts.push(pad);
+
+          if ((season === 'spring' || season === 'summer') && rand() > 0.48) {
+            const flower = new THREE.DodecahedronGeometry(0.042, 0);
+            flower.scale(1.1, 0.65, 1.1);
+            flower.translate(lx + (rand() - 0.5) * 0.04, waterY + 0.025, lz + (rand() - 0.5) * 0.04);
+            flowerParts.push(flower);
+          }
+        }
+      }
+
+      // Edge river stones & cattail reeds along the bank
+      const bankCount = Math.min(6, Math.max(2, Math.floor((wM + dM) / 1.5)));
+      for (let i = 0; i < bankCount; i++) {
+        let bx = 0;
+        let bz = 0;
+        if (structure.isCircular) {
+          const ang = (i / bankCount) * Math.PI * 2 + rand() * 0.5;
+          bx = Math.cos(ang) * (pondRadius + 0.06);
+          bz = Math.sin(ang) * (pondRadius + 0.06);
+        } else {
+          const cornerSignX = i % 2 === 0 ? -1 : 1;
+          const cornerSignZ = i % 4 < 2 ? -1 : 1;
+          bx = cornerSignX * (wM * 0.46 + (rand() - 0.5) * 0.14);
+          bz = cornerSignZ * (dM * 0.46 + (rand() - 0.5) * 0.14);
+        }
+        const pebble = new THREE.DodecahedronGeometry(0.09 + rand() * 0.07, 0);
+        pebble.scale(1.3, 0.62, 1.05);
+        pebble.rotateY(rand() * Math.PI);
+        pebble.translate(bx, 0.07, bz);
+        stoneParts.push(pebble);
+
+        if (i < 3) {
+          const stalks = season === 'winter' ? 3 : 5;
+          for (let s = 0; s < stalks; s++) {
+            const h = (season === 'spring' ? 0.34 : 0.52) + rand() * 0.28;
+            const stalk = new THREE.CylinderGeometry(0.011, 0.017, h, 5);
+            stalk.rotateZ((rand() - 0.5) * 0.22);
+            stalk.rotateX((rand() - 0.5) * 0.22);
+            stalk.translate(bx + (rand() - 0.5) * 0.16, h / 2 + 0.03, bz + (rand() - 0.5) * 0.16);
+            reedParts.push(stalk);
+          }
+        }
+      }
+
+      const mergedPads = safeMergeGeometries(padParts);
+      if (mergedPads) {
+        root.add(
+          new THREE.Mesh(
+            mergedPads,
+            new THREE.MeshStandardMaterial({
+              color: season === 'autumn' ? 0x6f8441 : 0x458038,
+              roughness: 0.65,
+            })
+          )
+        );
+      }
+      const mergedFlowers = safeMergeGeometries(flowerParts);
+      if (mergedFlowers) {
+        root.add(new THREE.Mesh(mergedFlowers, new THREE.MeshStandardMaterial({ color: 0xf7dde4, roughness: 0.45 })));
+      }
+      const mergedStones = safeMergeGeometries(stoneParts);
+      if (mergedStones) root.add(new THREE.Mesh(mergedStones, stoneMat));
+      const mergedReeds = safeMergeGeometries(reedParts);
+      if (mergedReeds) {
+        root.add(
+          new THREE.Mesh(
+            mergedReeds,
+            new THREE.MeshStandardMaterial({
+              color: season === 'winter' ? 0x877652 : season === 'autumn' ? 0x9b8644 : 0x527d39,
+              roughness: 0.88,
+            })
+          )
+        );
+      }
     }
     return root;
   }
 
   if (kind === 'bed') {
-    const woodMat = new THREE.MeshStandardMaterial({ map: textures.woodMap, bumpMap: textures.woodBump, bumpScale: 0.02, color: 0xaa8054, roughness: 0.86 });
-    const soilMat = new THREE.MeshStandardMaterial({ map: textures.soilMap, bumpMap: textures.soilBump, bumpScale: 0.05, roughness: 0.96 });
-    const bedH = Math.min(0.45, Math.max(0.22, heightM));
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(wM, bedH, dM), woodMat);
-    frame.position.y = bedH / 2;
-    const soil = new THREE.Mesh(new THREE.PlaneGeometry(Math.max(0.1, wM - 0.14), Math.max(0.1, dM - 0.14)), soilMat);
+    const bedLabel = normText(`${structure.name || ''} ${structure.type || ''}`);
+    const isCompost = /(compost)/.test(bedLabel);
+    const woodMat = new THREE.MeshStandardMaterial({
+      map: textures.woodMap,
+      bumpMap: textures.woodBump,
+      bumpScale: 0.025,
+      color: isCompost ? 0x8b6b47 : 0xaa8054,
+      roughness: 0.88,
+    });
+    const postMat = new THREE.MeshStandardMaterial({
+      map: textures.woodMap,
+      color: 0x6b4e34,
+      roughness: 0.9,
+    });
+
+    if (isCompost) {
+      const binH = Math.min(1.05, Math.max(0.75, heightM || 0.88));
+      const bays = wM >= 1.55 ? 2 : 1;
+      const bayW = wM / bays;
+      const plankParts: THREE.BufferGeometry[] = [];
+      const postParts: THREE.BufferGeometry[] = [];
+      const humusParts: THREE.BufferGeometry[] = [];
+
+      // Corner & divider timber posts
+      for (let b = 0; b <= bays; b++) {
+        const px = -wM / 2 + b * bayW;
+        for (const sz of [-1, 1]) {
+          const post = new THREE.BoxGeometry(0.065, binH + 0.04, 0.065);
+          post.translate(px, (binH + 0.04) / 2, sz * (dM / 2 - 0.03));
+          postParts.push(post);
+        }
+      }
+
+      // Slatted wooden planks with breathing gaps on sides, back, and lower front
+      const slatCount = 4;
+      const slatH = (binH * 0.72) / slatCount;
+      for (let s = 0; s < slatCount; s++) {
+        const sy = 0.08 + s * (binH / slatCount);
+        const backSlat = new THREE.BoxGeometry(wM, slatH, 0.03);
+        backSlat.translate(0, sy, -(dM / 2 - 0.02));
+        plankParts.push(backSlat);
+
+        for (const sx of [-1, 1]) {
+          const sideSlat = new THREE.BoxGeometry(0.03, slatH, dM);
+          sideSlat.translate(sx * (wM / 2 - 0.02), sy, 0);
+          plankParts.push(sideSlat);
+        }
+        if (bays === 2) {
+          const midSlat = new THREE.BoxGeometry(0.03, slatH, dM);
+          midSlat.translate(0, sy, 0);
+          plankParts.push(midSlat);
+        }
+        // Leave top front slat open for easy turning/access
+        if (s < slatCount - 1) {
+          const frontSlat = new THREE.BoxGeometry(wM, slatH, 0.03);
+          frontSlat.translate(0, sy, dM / 2 - 0.02);
+          plankParts.push(frontSlat);
+        }
+      }
+
+      // Rich dark compost humus mound inside each bay
+      for (let b = 0; b < bays; b++) {
+        const cx = -wM / 2 + (b + 0.5) * bayW;
+        const fillH = binH * (b === 0 ? 0.68 : 0.52);
+        const mound = new THREE.BoxGeometry(Math.max(0.2, bayW - 0.1), fillH, Math.max(0.2, dM - 0.1));
+        mound.translate(cx, fillH / 2, 0);
+        humusParts.push(mound);
+      }
+
+      const mergedPosts = safeMergeGeometries(postParts);
+      if (mergedPosts) root.add(new THREE.Mesh(mergedPosts, postMat));
+      const mergedPlanks = safeMergeGeometries(plankParts);
+      if (mergedPlanks) root.add(new THREE.Mesh(mergedPlanks, woodMat));
+      const mergedHumus = safeMergeGeometries(humusParts);
+      if (mergedHumus) {
+        root.add(
+          new THREE.Mesh(
+            mergedHumus,
+            new THREE.MeshStandardMaterial({
+              map: textures.soilMap,
+              bumpMap: textures.soilBump,
+              bumpScale: 0.06,
+              color: 0x3b2a1c,
+              roughness: 0.98,
+            })
+          )
+        );
+      }
+      return root;
+    }
+
+    const soilMat = new THREE.MeshStandardMaterial({
+      map: textures.soilMap,
+      bumpMap: textures.soilBump,
+      bumpScale: 0.05,
+      color: season === 'winter' ? 0x564130 : season === 'spring' ? 0x7a593c : 0x69482e,
+      roughness: 0.96,
+    });
+    const bedH = rawHeightCm > 0 ? Math.min(0.85, Math.max(0.22, heightM)) : 0.35;
+    const wallT = Math.min(0.06, Math.min(wM, dM) * 0.12);
+    const frameParts: THREE.BufferGeometry[] = [];
+    const frontW = new THREE.BoxGeometry(wM, bedH, wallT);
+    frontW.translate(0, bedH / 2, dM / 2 - wallT / 2);
+    const backW = new THREE.BoxGeometry(wM, bedH, wallT);
+    backW.translate(0, bedH / 2, -(dM / 2 - wallT / 2));
+    const leftW = new THREE.BoxGeometry(wallT, bedH, Math.max(0.05, dM - wallT * 2));
+    leftW.translate(-(wM / 2 - wallT / 2), bedH / 2, 0);
+    const rightW = new THREE.BoxGeometry(wallT, bedH, Math.max(0.05, dM - wallT * 2));
+    rightW.translate(wM / 2 - wallT / 2, bedH / 2, 0);
+    frameParts.push(frontW, backW, leftW, rightW);
+    const mergedFrame = safeMergeGeometries(frameParts);
+    if (mergedFrame) root.add(new THREE.Mesh(mergedFrame, woodMat));
+
+    const postParts: THREE.BufferGeometry[] = [];
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const corner = new THREE.BoxGeometry(wallT * 1.45, bedH + 0.03, wallT * 1.45);
+        corner.translate(sx * (wM / 2 - wallT * 0.6), (bedH + 0.03) / 2, sz * (dM / 2 - wallT * 0.6));
+        postParts.push(corner);
+      }
+    }
+    const mergedCorners = safeMergeGeometries(postParts);
+    if (mergedCorners) root.add(new THREE.Mesh(mergedCorners, postMat));
+
+    const soilH = Math.max(0.08, bedH - 0.05);
+    const soil = new THREE.Mesh(
+      new THREE.PlaneGeometry(Math.max(0.1, wM - wallT * 2), Math.max(0.1, dM - wallT * 2)),
+      soilMat
+    );
     soil.rotation.x = -Math.PI / 2;
-    soil.position.y = bedH + 0.01;
-    root.add(frame, soil);
+    soil.position.y = soilH;
+    root.add(soil);
+
+    // Subtle seasonal planting on raised beds large enough to read
+    if (wM * dM >= 0.45 && Math.min(wM, dM) >= 0.42) {
+      const rand = seededRand(hashString(`${structure.id}-bed-${season}`));
+      const leafParts: THREE.BufferGeometry[] = [];
+      const bloomParts: THREE.BufferGeometry[] = [];
+      const cols = Math.max(1, Math.floor((wM - 0.24) / 0.48));
+      const rows = Math.max(1, Math.floor((dM - 0.24) / 0.48));
+      for (let ix = 0; ix < cols; ix++) {
+        for (let iz = 0; iz < rows; iz++) {
+          if (season === 'winter' && rand() > 0.45) continue;
+          const bx = cols === 1 ? 0 : -(wM - 0.36) / 2 + ((wM - 0.36) * ix) / (cols - 1);
+          const bz = rows === 1 ? 0 : -(dM - 0.36) / 2 + ((dM - 0.36) * iz) / (rows - 1);
+          const r = season === 'spring' ? 0.12 : season === 'winter' ? 0.1 : 0.155;
+          const tuft = new THREE.IcosahedronGeometry(r, 1);
+          const sy = season === 'spring' ? 0.45 : season === 'winter' ? 0.48 : 0.72;
+          const mat4 = new THREE.Matrix4().compose(
+            new THREE.Vector3(bx + (rand() - 0.5) * 0.05, soilH + r * sy * 0.65, bz + (rand() - 0.5) * 0.05),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand() * Math.PI * 2, 0)),
+            new THREE.Vector3(1.0 + rand() * 0.2, sy, 1.0 + rand() * 0.2)
+          );
+          tuft.applyMatrix4(mat4);
+          leafParts.push(tuft);
+          if (season !== 'winter' && rand() > 0.45) {
+            const dot = new THREE.SphereGeometry(0.036, 5, 4);
+            dot.translate(bx + (rand() - 0.5) * 0.08, soilH + r * sy + 0.04, bz + (rand() - 0.5) * 0.08);
+            bloomParts.push(dot);
+          }
+        }
+      }
+      const mergedLeaves = safeMergeGeometries(leafParts);
+      if (mergedLeaves) {
+        const leafColor =
+          season === 'spring' ? 0x73aa45 : season === 'autumn' ? 0x6c823d : season === 'winter' ? 0x486652 : 0x4f8431;
+        root.add(
+          new THREE.Mesh(
+            mergedLeaves,
+            new THREE.MeshStandardMaterial({
+              map: textures.foliageDenseMap,
+              color: leafColor,
+              roughness: 0.88,
+            })
+          )
+        );
+      }
+      const mergedBlooms = safeMergeGeometries(bloomParts);
+      if (mergedBlooms) {
+        const bloomColor = season === 'spring' ? 0xeb9cb0 : season === 'autumn' ? 0xd47528 : 0xd4403a;
+        root.add(new THREE.Mesh(mergedBlooms, new THREE.MeshStandardMaterial({ color: bloomColor, roughness: 0.55 })));
+      }
+    }
     return root;
   }
 
   if (kind === 'building') {
-    root.add(buildBuilding(structure, wM, dM, heightM, textures));
+    root.add(buildBuilding(structure, wM, dM, heightM, textures, season));
     return root;
   }
 
@@ -2070,6 +3867,8 @@ export interface Orchard3DTreeAnchor {
   heightM: number;
   radiusM: number;
   spreadM: number;
+  adultRadiusM: number;
+  adultSpreadM: number;
 }
 
 export interface BuiltOrchardScene {
@@ -2083,6 +3882,7 @@ export interface BuiltOrchardScene {
   treeAnchors: Map<string, Orchard3DTreeAnchor>;
   treeGroups: THREE.Group[];
   speciesLabelsGroup: THREE.Group;
+  updateSunShadows: (sunRig: OrchardSunRig, timeOfDay: OrchardTimeOfDay) => void;
 }
 
 export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchardScene {
@@ -2096,6 +3896,7 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     textures,
     growthMode,
     season = 'summer',
+    timeOfDay = 'noon',
     isSoftwareGl,
     backgroundImageUrl,
   } = options;
@@ -2142,21 +3943,8 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
           ? 0x5c5347
           : 0x4f783a;
 
-  // Compute true sun & shadow direction matching Orchard3DView's directional sunKey
-  const normalizedNorthDeg = (((Number(northAngle) || 0) % 360) + 360) % 360;
-  const northRad = (normalizedNorthDeg * Math.PI) / 180;
-  const northDirX = Math.sin(northRad);
-  const northDirZ = -Math.cos(northRad);
-  const eastDirX = Math.cos(northRad);
-  const eastDirZ = Math.sin(northRad);
-  const southDirX = -northDirX;
-  const southDirZ = -northDirZ;
-  const sunHorizX = southDirX * 28 + eastDirX * 24;
-  const sunHorizZ = southDirZ * 28 + eastDirZ * 24;
-  const sunHorizLen = Math.hypot(sunHorizX, sunHorizZ) || 1;
-  const shadowDirX = -sunHorizX / sunHorizLen;
-  const shadowDirZ = -sunHorizZ / sunHorizLen;
-  const shadowYaw = Math.atan2(shadowDirX, shadowDirZ);
+  // Compute initial sun & shadow rig aligned to true parcel compass + season + time of day
+  const initialSunRig = computeOrchardSunRig(northAngle, season, timeOfDay);
 
   const edges = getTerrainEdges(terrain);
   const ptsCm: Array<{ x: number; y: number }> =
@@ -2218,94 +4006,274 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
   // 2. Layered rolling countryside ridges (2 gentle concentric rings melting into horizon fog)
   const innerHillMat = new THREE.MeshStandardMaterial({ color: seasonInnerHill, roughness: 0.96, metalness: 0.0 });
   const outerHillMat = new THREE.MeshStandardMaterial({ color: seasonOuterHill, roughness: 0.96, metalness: 0.0 });
-  const hillRingRadius = Math.max(76, spanM * 2.1);
+  const hillRingRadius = Math.max(76, spanM * 2.05);
+  const hillAnchors: Array<{ x: number; z: number; hH: number; r: number }> = [];
   for (let i = 0; i < 18; i++) {
     const ang = (i / 18) * Math.PI * 2 + (i % 2) * 0.14;
-    const hR = 22 + (i % 3) * 9;
-    const hH = 5.5 + ((i * 7) % 5) * 1.8;
+    const hR = 24 + (i % 3) * 10;
+    const hH = 5.0 + ((i * 7) % 5) * 1.6;
+    const distR = hillRingRadius + (i % 2 === 0 ? 0 : 28);
+    const hx = Math.cos(ang) * distR;
+    const hz = Math.sin(ang) * distR;
     const hill = new THREE.Mesh(
       new THREE.SphereGeometry(hR, 14, 8),
       i % 2 === 0 ? innerHillMat : outerHillMat
     );
-    const distR = hillRingRadius + (i % 2 === 0 ? 0 : 28);
-    hill.position.set(Math.cos(ang) * distR, -hR * 0.64 + hH, Math.sin(ang) * distR);
+    hill.position.set(hx, -hR * 0.64 + hH, hz);
     hill.rotation.y = ang + Math.PI / 2;
-    hill.scale.set(2.3, 0.52, 1.35);
+    hill.scale.set(2.4, 0.5, 1.4);
     root.add(hill);
+    hillAnchors.push({ x: hx, z: hz, hH, r: hR });
   }
 
-  // Batched distant countryside treeline groves (multi-lobe natural trees in just 2 draw calls)
+  // Batched distant countryside woodland groves (bosquets feuillus + conifères + lisières + ombres douces)
   const bgRand = seededRand(8421);
   const bgTrunkParts: THREE.BufferGeometry[] = [];
-  const bgCrownParts: THREE.BufferGeometry[] = [];
-  const bgRingMin = Math.max(widthM, depthM) * 0.85 + 10;
-  const bgCount = isSoftwareGl ? 14 : 26;
+  const bgConiferParts: THREE.BufferGeometry[] = [];
+  const bgShadowSources: Array<{ x: number; z: number; h: number; spread: number }> = [];
+  const bgContactSources: Array<{ x: number; z: number; r: number }> = [];
+  const bgPalette: Record<OrchardSeason, number[]> = {
+    spring: [0x68954f, 0x7ca95c, 0x598245],
+    summer: [0x547944, 0x658b4f, 0x496b3c],
+    autumn: [0x968544, 0xb2823d, 0x72834b],
+    winter: [0x676557, 0x566850, 0x757061],
+  };
+  const groveColors = bgPalette[season];
+  const bgCrownBuckets: THREE.BufferGeometry[][] = groveColors.map(() => []);
+  const bgFarSilhouettes: THREE.BufferGeometry[] = [];
+  const bgRingMin = Math.max(widthM, depthM) * 0.72 + 17;
   const bgQ = new THREE.Quaternion();
   const bgE = new THREE.Euler();
   const bgM = new THREE.Matrix4();
   const bgP = new THREE.Vector3();
   const bgS = new THREE.Vector3();
 
-  for (let i = 0; i < bgCount; i++) {
-    const ang = (i / bgCount) * Math.PI * 2 + (bgRand() - 0.5) * 0.28;
-    const dist = bgRingMin + bgRand() * 34;
-    const gx = Math.cos(ang) * dist;
-    const gz = Math.sin(ang) * dist;
-    if (Math.abs(gx) < widthM * 0.58 + 5.5 && Math.abs(gz) < depthM * 0.58 + 5.5) continue;
+  // Mid-distance clustered woodland groves with soft undergrowth & mixed silhouettes
+  const groveCount = isSoftwareGl ? 8 : 12;
+  for (let gIdx = 0; gIdx < groveCount; gIdx++) {
+    const baseAng = (gIdx / groveCount) * Math.PI * 2 + (bgRand() - 0.5) * 0.24;
+    const baseDist = bgRingMin + 5 + bgRand() * 28;
+    const cx = Math.cos(baseAng) * baseDist;
+    const cz = Math.sin(baseAng) * baseDist;
+    if (Math.abs(cx) < widthM * 0.56 + 10 && Math.abs(cz) < depthM * 0.56 + 10) continue;
 
-    const th = 5.2 + bgRand() * 5.2;
-    const tr = 1.9 + bgRand() * 1.6;
-    const trunkG = createTaperedBranchGeometry(
-      [
-        new THREE.Vector3(gx, 0, gz),
-        new THREE.Vector3(gx + (bgRand() - 0.5) * 0.25, th * 0.35, gz + (bgRand() - 0.5) * 0.25),
-        new THREE.Vector3(gx, th * 0.65, gz),
-      ],
-      0.26,
-      0.11,
-      4,
-      5
-    );
-    bgTrunkParts.push(trunkG);
+    const treesInGrove = isSoftwareGl ? 4 + (gIdx % 2) : 5 + Math.floor(bgRand() * 3);
+    const groveSpread = 4.2 + bgRand() * 4.2;
+    const groveToneShift = gIdx % groveColors.length;
 
-    const shade = 0.78 + bgRand() * 0.28;
-    for (let c = 0; c < 3; c++) {
-      const ca = (c / 3) * Math.PI * 2 + bgRand();
-      const cd = c === 0 ? 0 : tr * 0.42;
-      const cr = c === 0 ? tr : tr * 0.74;
-      const cg = createOrganicFoliageGeometry(cr, 9000 + i * 41 + c * 13, 1);
-      bgE.set(bgRand() * 0.3, bgRand() * Math.PI, 0);
+    for (let t = 0; t < treesInGrove; t++) {
+      const ta = (t / treesInGrove) * Math.PI * 2 + (bgRand() - 0.5) * 0.9;
+      const td = t === 0 ? bgRand() * 1.1 : groveSpread * (0.45 + bgRand() * 0.65);
+      const gx = cx + Math.cos(ta) * td;
+      const gz = cz + Math.sin(ta) * td;
+      if (Math.abs(gx) < widthM * 0.54 + 6.5 && Math.abs(gz) < depthM * 0.54 + 6.5) continue;
+
+      const isConiferAccent = t === 2 && gIdx % 2 === 0;
+      const th = isConiferAccent ? 8.5 + bgRand() * 3.8 : (t === 0 ? 8.0 : 4.8) + bgRand() * 4.6;
+      const tr = isConiferAccent ? 1.6 + bgRand() * 0.6 : (t === 0 ? 2.9 : 2.0) + bgRand() * 1.4;
+
+      const trunkG = createTaperedBranchGeometry(
+        [
+          new THREE.Vector3(gx, -0.02, gz),
+          new THREE.Vector3(gx + (bgRand() - 0.5) * 0.22, th * 0.34, gz + (bgRand() - 0.5) * 0.22),
+          new THREE.Vector3(gx, th * 0.6, gz),
+        ],
+        0.2,
+        0.09,
+        3,
+        5
+      );
+      bgTrunkParts.push(trunkG);
+      bgShadowSources.push({ x: gx, z: gz, h: th, spread: tr * 2.15 });
+      bgContactSources.push({ x: gx, z: gz, r: tr * 1.55 });
+
+      if (isConiferAccent) {
+        const tierCount = 3;
+        for (let k = 0; k < tierCount; k++) {
+          const frac = k / tierCount;
+          const coneR = tr * (1.28 - frac * 0.36);
+          const coneH = th * (0.36 - frac * 0.05);
+          const cone = new THREE.ConeGeometry(coneR, coneH, 7);
+          cone.rotateY(bgRand() * Math.PI);
+          cone.translate(gx, th * (0.32 + frac * 0.26) + coneH * 0.25, gz);
+          paintVertexShade(cone, th * 0.18, th, 0.65, 1.0);
+          bgConiferParts.push(cone);
+        }
+      } else {
+        const shade = 0.84 + bgRand() * 0.2;
+        const bucketIdx = (groveToneShift + (t % groveColors.length)) % groveColors.length;
+        for (let c = 0; c < 3; c++) {
+          const ca = (c / 3) * Math.PI * 2 + bgRand();
+          const cd = c === 0 ? 0 : tr * 0.44;
+          const cr = c === 0 ? tr : tr * 0.78;
+          const cg = createOrganicFoliageGeometry(cr, 9000 + gIdx * 131 + t * 29 + c * 11, 1);
+          bgE.set(bgRand() * 0.25, bgRand() * Math.PI, 0);
+          bgQ.setFromEuler(bgE);
+          bgP.set(gx + Math.cos(ca) * cd, th * (c === 0 ? 0.62 : 0.48), gz + Math.sin(ca) * cd);
+          bgS.set(1.18, 0.82, 1.18);
+          bgM.compose(bgP, bgQ, bgS);
+          cg.applyMatrix4(bgM);
+          paintVertexShade(cg, th * 0.18, th * 0.98, 0.7 * shade, 1.02 * shade);
+          bgCrownBuckets[bucketIdx].push(cg);
+        }
+      }
+    }
+
+    // Soft undergrowth shrubs & hedgerow skirts hugging each grove base
+    const shrubCount = isSoftwareGl ? 4 : 6;
+    for (let s = 0; s < shrubCount; s++) {
+      const sa = (s / shrubCount) * Math.PI * 2 + bgRand() * 0.7;
+      const sd = groveSpread * (0.58 + bgRand() * 0.68);
+      const sx = cx + Math.cos(sa) * sd;
+      const sz = cz + Math.sin(sa) * sd;
+      if (Math.abs(sx) < widthM * 0.54 + 5.5 && Math.abs(sz) < depthM * 0.54 + 5.5) continue;
+
+      const sr = 1.65 + bgRand() * 1.5;
+      const sg = createOrganicFoliageGeometry(sr, 14000 + gIdx * 73 + s * 17, 1);
+      bgE.set(0, bgRand() * Math.PI, 0);
       bgQ.setFromEuler(bgE);
-      bgP.set(gx + Math.cos(ca) * cd, th * (c === 0 ? 0.68 : 0.56), gz + Math.sin(ca) * cd);
-      bgS.set(1.08, 0.86, 1.08);
+      bgP.set(sx, sr * 0.36, sz);
+      bgS.set(1.42, 0.56, 1.32);
       bgM.compose(bgP, bgQ, bgS);
-      cg.applyMatrix4(bgM);
-      paintVertexShade(cg, th * 0.3, th * 1.05, 0.62 * shade, 1.05 * shade);
-      bgCrownParts.push(cg);
+      sg.applyMatrix4(bgM);
+      paintVertexShade(sg, 0, sr * 1.05, 0.72, 1.0);
+      bgCrownBuckets[(groveToneShift + 1) % groveColors.length].push(sg);
+      bgContactSources.push({ x: sx, z: sz, r: sr * 1.6 });
     }
   }
+
+  // Far hillside wooded copses nestled low into the horizon ridges (soft silhouette, no bare sticks)
+  const hillStep = isSoftwareGl ? 2 : 1;
+  for (let i = 0; i < hillAnchors.length; i += hillStep) {
+    if (i % 3 === 1 && bgRand() > 0.55) continue;
+    const h = hillAnchors[i];
+    const dirLen = Math.hypot(h.x, h.z) || 1;
+    const nx = -h.x / dirLen;
+    const nz = -h.z / dirLen;
+    const tx = -nz;
+    const tz = nx;
+    const clusterSize = isSoftwareGl ? 3 : 4 + (i % 2);
+    for (let k = 0; k < clusterSize; k++) {
+      const along = (k - (clusterSize - 1) / 2) * (6.2 + bgRand() * 2.4);
+      const depthOff = -2.0 + bgRand() * 7.5;
+      const rx = h.x + tx * along + nx * depthOff;
+      const rz = h.z + tz * along + nz * depthOff;
+      const rr = 4.6 + bgRand() * 3.4;
+      const rg = createOrganicFoliageGeometry(rr, 22000 + i * 53 + k * 19, 1);
+      bgE.set(0, bgRand() * Math.PI, 0);
+      bgQ.setFromEuler(bgE);
+      bgP.set(rx, h.hH * 0.68 + rr * 0.12, rz);
+      bgS.set(1.45, 0.72, 1.28);
+      bgM.compose(bgP, bgQ, bgS);
+      rg.applyMatrix4(bgM);
+      paintVertexShade(rg, h.hH * 0.35, h.hH + rr, 0.76, 1.0);
+      bgFarSilhouettes.push(rg);
+    }
+  }
+
   const mergedBgTrunks = safeMergeGeometries(bgTrunkParts);
   if (mergedBgTrunks) {
     root.add(
       new THREE.Mesh(
         mergedBgTrunks,
-        new THREE.MeshStandardMaterial({ color: 0x5c4736, roughness: 0.95 })
+        new THREE.MeshStandardMaterial({ color: 0x67584b, roughness: 0.96 })
       )
     );
   }
-  const mergedBgCrowns = safeMergeGeometries(bgCrownParts);
-  if (mergedBgCrowns) {
+  bgCrownBuckets.forEach((parts, idx) => {
+    const merged = safeMergeGeometries(parts);
+    if (!merged) return;
     root.add(
       new THREE.Mesh(
-        mergedBgCrowns,
+        merged,
         new THREE.MeshStandardMaterial({
           map: textures.foliageMap,
-          color: seasonBgCrown,
-          roughness: 0.92,
+          color: groveColors[idx],
+          roughness: 0.95,
           vertexColors: true,
         })
       )
     );
+  });
+  const mergedBgConifers = safeMergeGeometries(bgConiferParts);
+  if (mergedBgConifers) {
+    const coniferColor =
+      season === 'autumn' ? 0x5c6d45 : season === 'winter' ? 0x4b5c47 : 0x45663e;
+    root.add(
+      new THREE.Mesh(
+        mergedBgConifers,
+        new THREE.MeshStandardMaterial({
+          map: textures.foliageNeedleMap,
+          color: coniferColor,
+          roughness: 0.94,
+          vertexColors: true,
+        })
+      )
+    );
+  }
+  const mergedFarWoodland = safeMergeGeometries(bgFarSilhouettes);
+  if (mergedFarWoodland) {
+    const farWoodColor =
+      season === 'spring'
+        ? 0x6c9455
+        : season === 'autumn'
+          ? 0x8d8350
+          : season === 'winter'
+            ? 0x707668
+            : seasonBgCrown;
+    root.add(
+      new THREE.Mesh(
+        mergedFarWoodland,
+        new THREE.MeshStandardMaterial({
+          color: farWoodColor,
+          roughness: 0.96,
+          vertexColors: true,
+        })
+      )
+    );
+  }
+
+  // Soft ground contact AO & directional shadows anchoring all distant groves into the countryside
+  if (bgContactSources.length > 0) {
+    const aoGeom = new THREE.PlaneGeometry(1, 1);
+    aoGeom.rotateX(-Math.PI / 2);
+    const aoMat = new THREE.MeshBasicMaterial({
+      map: textures.contactAoMap,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+    const bgAoInst = new THREE.InstancedMesh(aoGeom, aoMat, bgContactSources.length);
+    bgContactSources.forEach((src, idx) => {
+      bgE.set(0, 0, 0);
+      bgQ.setFromEuler(bgE);
+      bgP.set(src.x, -0.014, src.z);
+      bgS.set(src.r * 2.2, 1, src.r * 2.2);
+      bgM.compose(bgP, bgQ, bgS);
+      bgAoInst.setMatrixAt(idx, bgM);
+    });
+    bgAoInst.instanceMatrix.needsUpdate = true;
+    bgAoInst.computeBoundingSphere();
+    root.add(bgAoInst);
+  }
+
+  let bgShadowInst: THREE.InstancedMesh | null = null;
+  let bgShadowMat: THREE.MeshBasicMaterial | null = null;
+  if (bgShadowSources.length > 0) {
+    const bgShadowGeom = new THREE.PlaneGeometry(1, 1);
+    bgShadowGeom.rotateX(-Math.PI / 2);
+    bgShadowMat = new THREE.MeshBasicMaterial({
+      map: textures.sunShadowMap,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+    bgShadowInst = new THREE.InstancedMesh(bgShadowGeom, bgShadowMat, bgShadowSources.length);
+    root.add(bgShadowInst);
   }
 
   // 3. Exact parcel lawn ground (slightly raised to avoid Z-fighting)
@@ -2432,8 +4400,17 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     root.add(stake);
   }
 
-  // Collect precomputed directional cast shadows for buildings, greenhouses, walls & border hedges
-  const castShadowQuads: THREE.BufferGeometry[] = [];
+  // Collect directional cast shadow sources so time-of-day updates shadows instantaneously with zero rebuild
+  interface StructShadowSource {
+    cxM: number;
+    czM: number;
+    wM: number;
+    dM: number;
+    heightM: number;
+    yawRad: number;
+    reachFactor: number;
+  }
+  const structShadowSources: StructShadowSource[] = [];
   const appendDirectionalRectShadow = (
     cxM: number,
     czM: number,
@@ -2441,18 +4418,9 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     dM: number,
     heightM: number,
     yawRad: number,
-    reachFactor = 0.52
+    reachFactor = 1.0
   ) => {
-    const shadowReach = Math.min(4.2, Math.max(0.45, heightM * reachFactor));
-    const q = new THREE.PlaneGeometry(wM, dM);
-    q.rotateX(-Math.PI / 2);
-    q.rotateY(yawRad);
-    q.translate(
-      cxM + shadowDirX * shadowReach * 0.55,
-      0.014,
-      czM + shadowDirZ * shadowReach * 0.55
-    );
-    castShadowQuads.push(q);
+    structShadowSources.push({ cxM, czM, wM, dM, heightM, yawRad, reachFactor });
   };
 
   // 4. Exterior border elements (hedges, stone walls, wooden trellises) along exact terrain edges
@@ -2490,10 +4458,10 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
       bxM,
       bzM,
       segLenM,
-      Math.max(0.45, thickM * 1.15),
+      Math.max(0.32, thickM * 1.05),
       hM,
       bRotY,
-      segKind === 'trellis' ? 0.3 : 0.5
+      segKind === 'trellis' ? 0.42 : 0.88
     );
   });
 
@@ -2525,22 +4493,24 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
         dM,
         hM,
         rotRad,
-        kind === 'greenhouse' ? 0.34 : kind === 'fence' ? 0.28 : 0.5
+        kind === 'greenhouse' ? 0.48 : kind === 'fence' ? 0.36 : 0.92
       );
     }
   });
 
-  const mergedStructShadows = safeMergeGeometries(castShadowQuads);
-  if (mergedStructShadows) {
-    const structShadowMat = new THREE.MeshBasicMaterial({
-      color: 0x0e1d14,
-      transparent: true,
-      opacity: 0.17,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-    });
-    root.add(new THREE.Mesh(mergedStructShadows, structShadowMat));
+  const structShadowMat = new THREE.MeshBasicMaterial({
+    color: 0x0e1d14,
+    transparent: true,
+    opacity: 0.17,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+  });
+  let structShadowMesh: THREE.Mesh | null = null;
+  if (structShadowSources.length > 0) {
+    structShadowMesh = new THREE.Mesh(new THREE.BufferGeometry(), structShadowMat);
+    structShadowMesh.renderOrder = 1;
+    root.add(structShadowMesh);
   }
 
   // Instanced wild grass & meadow flower tufts (1 single draw call for lush ground realism)
@@ -2651,6 +4621,7 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     const heightM = Math.max(0.7, (heightCm / 100) * gf);
     const spreadM = Math.max(0.55, (spacingCm / 100) * gf);
     const radiusM = Math.max(0.48, spreadM * 0.48);
+    const adultSpreadM = Math.max(0.55, spacingCm / 100);
 
     const proxyGeom = new THREE.CylinderGeometry(radiusM, Math.max(0.35, radiusM * 0.72), heightM, 10);
     const proxy = new THREE.Mesh(proxyGeom, proxyMat);
@@ -2668,11 +4639,20 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
       heightM,
       radiusM: spreadM * 0.5,
       spreadM,
+      adultRadiusM: adultSpreadM * 0.5,
+      adultSpreadM,
     });
   };
 
   // Batched directional sun-shadows & mulch rings across all trees (only 2 total draw calls)
-  const treeSunShadows: Array<{ xM: number; zM: number; wM: number; lM: number }> = [];
+  interface TreeShadowSource {
+    anchorX: number;
+    anchorZ: number;
+    heightM: number;
+    spreadM: number;
+    isVine: boolean;
+  }
+  const treeShadowSources: TreeShadowSource[] = [];
   const treeMulchRings: Array<{ xM: number; zM: number; rM: number }> = [];
 
   // 6. Shade trees
@@ -2710,11 +4690,12 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
 
     const anchor = treeAnchors.get(`shade:${st.id}`);
     if (anchor) {
-      treeSunShadows.push({
-        xM: anchor.xM + shadowDirX * anchor.heightM * 0.34,
-        zM: anchor.zM + shadowDirZ * anchor.heightM * 0.34,
-        wM: anchor.spreadM * 1.15,
-        lM: anchor.spreadM * 1.05 + anchor.heightM * 0.42,
+      treeShadowSources.push({
+        anchorX: anchor.xM,
+        anchorZ: anchor.zM,
+        heightM: anchor.heightM,
+        spreadM: anchor.spreadM,
+        isVine: false,
       });
       treeMulchRings.push({
         xM: anchor.xM,
@@ -2782,11 +4763,12 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
       speciesLabelsGroup.add(sprite);
 
       const isVine = isVineSpecies(tree.species);
-      treeSunShadows.push({
-        xM: anchor.xM + shadowDirX * anchor.heightM * (isVine ? 0.22 : 0.34),
-        zM: anchor.zM + shadowDirZ * anchor.heightM * (isVine ? 0.22 : 0.34),
-        wM: anchor.spreadM * (isVine ? 0.9 : 1.12),
-        lM: anchor.spreadM * (isVine ? 0.65 : 1.0) + anchor.heightM * 0.4,
+      treeShadowSources.push({
+        anchorX: anchor.xM,
+        anchorZ: anchor.zM,
+        heightM: anchor.heightM,
+        spreadM: anchor.spreadM,
+        isVine,
       });
       if (tree.status !== 'planned') {
         treeMulchRings.push({
@@ -2822,30 +4804,111 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     root.add(mulchInst);
   }
 
-  if (treeSunShadows.length > 0) {
+  const baseTreeShadowOpacity =
+    season === 'winter' ? 0.52 : season === 'spring' || season === 'autumn' ? 0.84 : 1.0;
+  const baseStructShadowOpacity =
+    season === 'winter' ? 0.13 : season === 'autumn' ? 0.16 : 0.18;
+
+  let treeShadowInst: THREE.InstancedMesh | null = null;
+  let treeShadowMat: THREE.MeshBasicMaterial | null = null;
+  if (treeShadowSources.length > 0) {
     const shadowGeom = new THREE.PlaneGeometry(1, 1);
     shadowGeom.rotateX(-Math.PI / 2);
-    const shadowMat = new THREE.MeshBasicMaterial({
+    treeShadowMat = new THREE.MeshBasicMaterial({
       map: textures.sunShadowMap,
       transparent: true,
-      opacity: season === 'winter' ? 0.52 : season === 'spring' || season === 'autumn' ? 0.84 : 1.0,
+      opacity: baseTreeShadowOpacity,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2,
     });
-    const shadowInst = new THREE.InstancedMesh(shadowGeom, shadowMat, treeSunShadows.length);
-    bgE.set(0, shadowYaw, 0);
-    bgQ.setFromEuler(bgE);
-    treeSunShadows.forEach((sh, idx) => {
-      bgP.set(sh.xM, 0.015, sh.zM);
-      bgS.set(sh.wM, 1, sh.lM);
-      bgM.compose(bgP, bgQ, bgS);
-      shadowInst.setMatrixAt(idx, bgM);
-    });
-    shadowInst.instanceMatrix.needsUpdate = true;
-    shadowInst.computeBoundingSphere();
-    root.add(shadowInst);
+    treeShadowInst = new THREE.InstancedMesh(shadowGeom, treeShadowMat, treeShadowSources.length);
+    root.add(treeShadowInst);
   }
+
+  const updateSunShadows = (sunRig: OrchardSunRig, activeTime: OrchardTimeOfDay) => {
+    const reachMul = sunRig.shadowLengthFactor;
+
+    // 1. Update projected convex-hull cast shadows for buildings, greenhouses, walls & hedges
+    if (structShadowMesh) {
+      const quads: THREE.BufferGeometry[] = [];
+      for (let i = 0; i < structShadowSources.length; i++) {
+        const src = structShadowSources[i];
+        const reach = Math.min(11.0, Math.max(0.45, src.heightM * src.reachFactor * reachMul));
+        const geom = buildProjectedRectShadowGeometry(
+          src.cxM,
+          src.czM,
+          src.wM,
+          src.dM,
+          src.yawRad,
+          sunRig.shadowDirX * reach,
+          sunRig.shadowDirZ * reach,
+          0.014
+        );
+        if (geom) quads.push(geom);
+      }
+      const nextGeom = safeMergeGeometries(quads);
+      const oldGeom = structShadowMesh.geometry;
+      structShadowMesh.geometry = nextGeom || new THREE.BufferGeometry();
+      oldGeom.dispose();
+      structShadowMat.color.setHex(
+        activeTime === 'evening' ? 0x181c2e : activeTime === 'morning' ? 0x102028 : 0x0e1d14
+      );
+      structShadowMat.opacity = baseStructShadowOpacity * sunRig.shadowOpacityMul;
+    }
+
+    // 2. Update batched instanced directional shadows under all trees & shade trees
+    if (treeShadowInst && treeShadowMat) {
+      treeShadowMat.opacity = baseTreeShadowOpacity * sunRig.shadowOpacityMul;
+      bgE.set(0, sunRig.shadowYaw, 0);
+      bgQ.setFromEuler(bgE);
+      for (let idx = 0; idx < treeShadowSources.length; idx++) {
+        const src = treeShadowSources[idx];
+        const heightFactor = src.isVine ? 0.55 : 1.0;
+        const reach = Math.min(9.5, src.heightM * reachMul * heightFactor);
+        const offset = reach * 0.44;
+        bgP.set(
+          src.anchorX + sunRig.shadowDirX * offset,
+          0.015,
+          src.anchorZ + sunRig.shadowDirZ * offset
+        );
+        const width = src.spreadM * (src.isVine ? 0.92 : 1.1);
+        const length = Math.max(width * 0.9, src.spreadM * (src.isVine ? 0.65 : 0.95) + reach * 0.72);
+        bgS.set(width, 1, length);
+        bgM.compose(bgP, bgQ, bgS);
+        treeShadowInst.setMatrixAt(idx, bgM);
+      }
+      treeShadowInst.instanceMatrix.needsUpdate = true;
+      treeShadowInst.computeBoundingSphere();
+    }
+
+    // 3. Update batched soft directional shadows beneath distant woodland groves
+    if (bgShadowInst && bgShadowMat) {
+      bgShadowMat.opacity = (season === 'winter' ? 0.34 : 0.56) * sunRig.shadowOpacityMul;
+      bgE.set(0, sunRig.shadowYaw, 0);
+      bgQ.setFromEuler(bgE);
+      for (let idx = 0; idx < bgShadowSources.length; idx++) {
+        const src = bgShadowSources[idx];
+        const reach = Math.min(12.5, src.h * reachMul * 0.9);
+        const offset = reach * 0.45;
+        bgP.set(
+          src.x + sunRig.shadowDirX * offset,
+          -0.011,
+          src.z + sunRig.shadowDirZ * offset
+        );
+        const width = src.spread * 1.15;
+        const length = Math.max(width * 0.92, src.spread + reach * 0.72);
+        bgS.set(width, 1, length);
+        bgM.compose(bgP, bgQ, bgS);
+        bgShadowInst.setMatrixAt(idx, bgM);
+      }
+      bgShadowInst.instanceMatrix.needsUpdate = true;
+      bgShadowInst.computeBoundingSphere();
+    }
+  };
+
+  // Apply initial shadows immediately for the requested season & time of day
+  updateSunShadows(initialSunRig, timeOfDay);
 
   return {
     root,
@@ -2858,5 +4921,6 @@ export function buildOrchard3DScene(options: Orchard3DBuildOptions): BuiltOrchar
     treeAnchors,
     treeGroups,
     speciesLabelsGroup,
+    updateSunShadows,
   };
 }

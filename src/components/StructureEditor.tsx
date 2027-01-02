@@ -130,10 +130,12 @@ export const StructureEditor = ({
   const isCircular = Boolean(structure.isCircular) && !hasPolygon;
   const isLinear = structure.type === 'fence' || structure.type === 'path' || structure.type === 'hedge';
   const isVegetableGarden = structure.type === 'vegetable_garden';
+  const isRaisedBed = structure.type === 'raised_bed';
   const supportsVerticalHeight =
     !isLandmark &&
     !isExclusionZone &&
     !isVegetableGarden &&
+    !isRaisedBed &&
     structure.type !== 'water' &&
     structure.type !== 'path' &&
     !structure.isBackground;
@@ -163,7 +165,9 @@ export const StructureEditor = ({
               ? "Modifier la zone d'exclusion"
               : isVegetableGarden
                 ? 'Modifier la zone potagère'
-                : "Modifier l'élément"}
+                : isRaisedBed
+                  ? 'Modifier le carré potager'
+                  : "Modifier l'élément"}
         </h4>
         <button 
           onClick={onClose}
@@ -189,7 +193,7 @@ export const StructureEditor = ({
           value={structure.type}
           onChange={(e) => {
             const nextType = e.target.value;
-            if (nextType === 'vegetable_garden') {
+            if (nextType === 'vegetable_garden' || nextType === 'raised_bed') {
               setHeightCm(undefined);
               onUpdate({
                 type: nextType,
@@ -213,6 +217,7 @@ export const StructureEditor = ({
           <option value="path">Allée / Terrasse</option>
           <option value="water">Point d'eau</option>
           <option value="vegetable_garden">Zone potagère</option>
+          <option value="raised_bed">Carré potager / Bac</option>
           <option value="landmark">Repère visuel</option>
           <option value="other">Autre</option>
         </select>

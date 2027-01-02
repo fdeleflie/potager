@@ -330,11 +330,13 @@ export function getStructureDefaultHeightCm(structure: any): number {
     type === 'water' ||
     type === 'path' ||
     type === 'vegetable_garden' ||
+    type === 'raised_bed' ||
+    type === 'bed' ||
     type === 'exclusion_zone'
   ) {
     return 0;
   }
-  if (/(allée|allee|chemin|terrasse|dalle|pavage|gravier|parking|eau|bassin|mare|piscine|puits|cuve|potag)/.test(label) && type !== 'building') {
+  if (/(allée|allee|chemin|terrasse|dalle|pavage|gravier|parking|eau|bassin|mare|piscine|puits|cuve|potag|carre|jardiniere)/.test(label) && type !== 'building') {
     return 0;
   }
   if (type === 'shade_tree') return 700;
@@ -1924,6 +1926,8 @@ export function assessStructureSunExposure(params: {
           sType === 'water' ||
           sType === 'path' ||
           sType === 'vegetable_garden' ||
+          sType === 'raised_bed' ||
+          sType === 'bed' ||
           sType === 'landmark' ||
           structure?.isBackground
         ? 100

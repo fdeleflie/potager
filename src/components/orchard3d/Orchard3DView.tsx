@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronUp,
   CircleDot,
+  Compass,
   Crosshair,
   Eye,
   Flower2,
@@ -25,6 +26,8 @@ import {
   Snowflake,
   Sprout,
   Sun,
+  Sunrise,
+  Sunset,
   Tag,
   Tags,
   Trees,
@@ -46,12 +49,14 @@ import {
   Orchard3DTreeAnchor,
   Orchard3DTreeData,
   OrchardSeason,
+  OrchardSunRig,
+  OrchardTimeOfDay,
   buildOrchard3DScene,
+  computeOrchardSunRig,
   normalizeSpeciesKey,
 } from './builders';
 import {
   createBadgeVisualMaterial,
-  createCardinalSprite,
   createOrchardTextureSet,
   OrchardTextureSet,
 } from './textures';
@@ -211,6 +216,95 @@ function formatMeters(cm: number): string {
   return m < 10 ? `${m.toFixed(1).replace('.', ',')} m` : `${Math.round(m)} m`;
 }
 
+function formatMeasureMeters(meters: number): string {
+  return `${meters.toFixed(2).replace('.', ',')} m`;
+}
+
+function addAdultCanopyCircle(
+  group: THREE.Group,
+  xM: number,
+  zM: number,
+  adultRadiusM: number,
+  colorHex: number,
+  fillOpacity = 0.08,
+  ringOpacity = 0.82
+) {
+  const r = Math.max(0.35, adultRadiusM);
+  const fillMesh = new THREE.Mesh(
+    new THREE.CircleGeometry(r, 48),
+    new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: fillOpacity,
+      depthWrite: false,
+      fog: false,
+    })
+  );
+  fillMesh.rotation.x = -Math.PI / 2;
+  fillMesh.position.set(xM, 0.042, zM);
+  group.add(fillMesh);
+
+  const ringMesh = new THREE.Mesh(
+    new THREE.TorusGeometry(r, 0.036, 6, 56),
+    new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: ringOpacity,
+      depthWrite: false,
+      fog: false,
+    })
+  );
+  ringMesh.rotation.x = Math.PI / 2;
+  ringMesh.position.set(xM, 0.058, zM);
+  group.add(ringMesh);
+}
+
+function createMeasureBadgeSprite(label: string, accentColor: string): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 84;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const padX = 14;
+    const padY = 12;
+    const bw = canvas.width - padX * 2;
+    const bh = canvas.height - padY * 2;
+    const radius = 16;
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+    ctx.beginPath();
+    ctx.roundRect(padX, padY, bw, bh, radius);
+    ctx.fill();
+
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = accentColor;
+    ctx.beginPath();
+    ctx.roundRect(padX, padY, bw, bh, radius);
+    ctx.stroke();
+
+    ctx.fillStyle = '#1c1917';
+    ctx.font = '700 30px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, canvas.width / 2, canvas.height / 2 + 1);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.userData.ownedByObject = true;
+  tex.needsUpdate = true;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: false,
+    fog: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(2.4, 0.78, 1);
+  sprite.renderOrder = 25;
+  return sprite;
+}
+
 function getDistanceBadgeClass(quality: PollinationLinkAnalysis['distanceQuality']): string {
   switch (quality) {
     case 'optimal':
@@ -275,6 +369,7 @@ export default function Orchard3DView({
   const [cameraMode, setCameraMode] = useState<'orbit' | 'walk'>(initCameraMode);
   const [growthMode, setGrowthMode] = useState<'adult' | 'young'>(initGrowthMode);
   const [season, setSeason] = useState<OrchardSeason>(initSeason);
+  const [timeOfDay, setTimeOfDay] = useState<OrchardTimeOfDay>('noon');
   const [showBgImage, setShowBgImage] = useState<boolean>(false);
   const [showLabels, setShowLabels] = useState<boolean>(initShowLabels);
   const [showVarieties, setShowVarieties] = useState<boolean>(initShowVarieties);
@@ -283,20 +378,39 @@ export default function Orchard3DView({
   const [activeSpeciesFilter, setActiveSpeciesFilter] = useState<string | null>(null);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
   const [selectedPick, setSelectedPick] = useState<SelectedPick | null>(null);
+  const [measureMode, setMeasureMode] = useState<boolean>(false);
+  const [measurePair, setMeasurePair] = useState<{ aId: string | null; bId: string | null }>({
+    aId: null,
+    bId: null,
+  });
+  const [measureHoverId, setMeasureHoverId] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
 
   const cameraModeRef = useRef<'orbit' | 'walk'>(initCameraMode);
   const selectedPickRef = useRef<SelectedPick | null>(null);
+  const growthModeRef = useRef<'adult' | 'young'>(initGrowthMode);
+  const measureModeRef = useRef<boolean>(false);
+  const measurePairRef = useRef<{ aId: string | null; bId: string | null }>({
+    aId: null,
+    bId: null,
+  });
+  const measureHoverIdRef = useRef<string | null>(null);
   const showLabelsRef = useRef<boolean>(initShowLabels);
   const showVarietiesRef = useRef<boolean>(initShowVarieties);
   const showCatalogRingsRef = useRef<boolean>(initShowCatalogRings);
   const seasonRef = useRef<OrchardSeason>(initSeason);
+  const timeOfDayRef = useRef<OrchardTimeOfDay>('noon');
   const activeSpeciesFilterRef = useRef<string | null>(null);
   const compassDialRef = useRef<HTMLDivElement>(null);
   const resetViewFnRef = useRef<(() => void) | null>(null);
   const alignNorthFnRef = useRef<(() => void) | null>(null);
+  const topDownNorthFnRef = useRef<(() => void) | null>(null);
   const rebuildSceneFnRef = useRef<((growth: 'adult' | 'young', bg: boolean, activeSeason: OrchardSeason) => void) | null>(null);
+  const applySunLightingFnRef = useRef<((activeSeason: OrchardSeason, activeTime: OrchardTimeOfDay) => void) | null>(null);
   const updateSelectionVisualsFnRef = useRef<((pick: SelectedPick | null) => void) | null>(null);
+  const updateMeasureVisualsFnRef = useRef<
+    ((active: boolean, pair: { aId: string | null; bId: string | null }, hoverId: string | null) => void) | null
+  >(null);
   const applySpeciesVisualsFnRef = useRef<
     ((labelsVisible: boolean, varietiesVisible: boolean, filterKey: string | null, ringsVisible: boolean) => void) | null
   >(null);
@@ -439,6 +553,72 @@ export default function Orchard3DView({
     };
   }, [selectedPick, treeDataById, shadeByPickId, allPlacedTrees, config, encyclopedia]);
 
+  const resolveMeasureNode = useCallback(
+    (pickId: string | null) => {
+      if (!pickId) return null;
+      if (pickId.startsWith('shade:')) {
+        const st = shadeByPickId.get(pickId);
+        const p0 = st?.positions?.[0];
+        if (!st || !p0) return null;
+        const adultSpreadCm = Math.max(200, Number(st.width) || 500);
+        return {
+          id: pickId,
+          label: st.name || 'Arbre d’ombrage',
+          xM: p0.x / 100,
+          zM: p0.y / 100,
+          adultDiameterM: adultSpreadCm / 100,
+          adultRadiusM: adultSpreadCm / 200,
+        };
+      }
+      const item = treeDataById.get(pickId);
+      if (!item || item.tree.positionX === undefined || item.tree.positionY === undefined) {
+        return null;
+      }
+      const adultSpreadCm = Math.max(55, item.spacingCm);
+      return {
+        id: pickId,
+        label: item.tree.variety
+          ? `${item.tree.species || 'Arbre'} · ${item.tree.variety}`
+          : item.tree.species || 'Arbre fruitier',
+        xM: item.tree.positionX / 100,
+        zM: item.tree.positionY / 100,
+        adultDiameterM: adultSpreadCm / 100,
+        adultRadiusM: adultSpreadCm / 200,
+      };
+    },
+    [shadeByPickId, treeDataById]
+  );
+
+  const measureAnalysis = useMemo(() => {
+    if (!measureMode) return null;
+    const nodeA = resolveMeasureNode(measurePair.aId);
+    const effectiveBId =
+      measurePair.bId ||
+      (measurePair.aId && measureHoverId && measureHoverId !== measurePair.aId
+        ? measureHoverId
+        : null);
+    const nodeB = resolveMeasureNode(effectiveBId);
+    const isPreview = Boolean(nodeA && nodeB && !measurePair.bId);
+    if (!nodeA || !nodeB) {
+      return {
+        nodeA,
+        nodeB: null,
+        isPreview: false,
+        distanceM: null,
+        clearanceM: null,
+      };
+    }
+    const distanceM = Math.hypot(nodeB.xM - nodeA.xM, nodeB.zM - nodeA.zM);
+    const clearanceM = distanceM - (nodeA.adultRadiusM + nodeB.adultRadiusM);
+    return {
+      nodeA,
+      nodeB,
+      isPreview,
+      distanceM,
+      clearanceM,
+    };
+  }, [measureMode, measurePair, measureHoverId, resolveMeasureNode]);
+
   const pollinationLinksRef = useRef<PollinationLinkAnalysis[]>([]);
   useEffect(() => {
     pollinationLinksRef.current =
@@ -458,9 +638,37 @@ export default function Orchard3DView({
   }, [selectedPick]);
 
   useEffect(() => {
+    measureModeRef.current = measureMode;
+    measurePairRef.current = measurePair;
+    measureHoverIdRef.current = measureHoverId;
+    updateMeasureVisualsFnRef.current?.(measureMode, measurePair, measureHoverId);
+  }, [measureMode, measurePair, measureHoverId]);
+
+  useEffect(() => {
+    growthModeRef.current = growthMode;
     seasonRef.current = season;
     rebuildSceneFnRef.current?.(growthMode, showBgImage, season);
   }, [growthMode, showBgImage, season]);
+
+  useEffect(() => {
+    timeOfDayRef.current = timeOfDay;
+    applySunLightingFnRef.current?.(seasonRef.current, timeOfDay);
+  }, [timeOfDay]);
+
+  const handleToggleMeasureMode = useCallback(() => {
+    setMeasureMode((prev) => {
+      if (!prev) {
+        const seedId = selectedPickRef.current?.id || null;
+        setMeasurePair({ aId: seedId, bId: null });
+        setMeasureHoverId(null);
+        setSelectedPick(null);
+        return true;
+      }
+      setMeasurePair({ aId: null, bId: null });
+      setMeasureHoverId(null);
+      return false;
+    });
+  }, []);
 
   useEffect(() => {
     const updates: Array<{ id: string; rotation: number }> = [];
@@ -508,7 +716,14 @@ export default function Orchard3DView({
   useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (selectedPickRef.current) {
+        if (measureModeRef.current) {
+          if (measurePairRef.current.aId) {
+            setMeasurePair({ aId: null, bId: null });
+            setMeasureHoverId(null);
+          } else {
+            setMeasureMode(false);
+          }
+        } else if (selectedPickRef.current) {
           setSelectedPick(null);
         } else {
           onClose();
@@ -586,22 +801,48 @@ export default function Orchard3DView({
     const eastDirZ = Math.sin(northRad);
     const southDirX = -northDirX;
     const southDirZ = -northDirZ;
-    const westDirX = -eastDirX;
-    const westDirZ = -eastDirZ;
 
     // Crisp sunlit daylight rig aligned to the parcel's true South/North axis (zero shadow maps)
     const hemiLight = new THREE.HemisphereLight(0xc6e2ff, 0x4d6b34, 0.85);
     scene.add(hemiLight);
 
-    const sunX = southDirX * 28 + eastDirX * 24;
-    const sunZ = southDirZ * 28 + eastDirZ * 24;
     const sunKey = new THREE.DirectionalLight(0xfff1d0, 2.15);
-    sunKey.position.set(sunX, 46, sunZ);
+    sunKey.position.set(southDirX * 28 + eastDirX * 24, 46, southDirZ * 28 + eastDirZ * 24);
     scene.add(sunKey);
 
     const fillBack = new THREE.DirectionalLight(0xa8ccf4, 0.48);
-    fillBack.position.set(-sunX * 0.8, 20, -sunZ * 0.8);
+    fillBack.position.set(-sunKey.position.x * 0.8, 20, -sunKey.position.z * 0.8);
     scene.add(fillBack);
+
+    // Subtle visible solar disc & soft halo orbiting the sky dome (fog-immune)
+    const sunHaloCanvas = document.createElement('canvas');
+    sunHaloCanvas.width = 64;
+    sunHaloCanvas.height = 64;
+    const sunHaloCtx = sunHaloCanvas.getContext('2d');
+    if (sunHaloCtx) {
+      const grad = sunHaloCtx.createRadialGradient(32, 32, 2, 32, 32, 32);
+      grad.addColorStop(0, 'rgba(255, 252, 232, 0.95)');
+      grad.addColorStop(0.28, 'rgba(255, 230, 165, 0.52)');
+      grad.addColorStop(1, 'rgba(255, 205, 130, 0)');
+      sunHaloCtx.fillStyle = grad;
+      sunHaloCtx.fillRect(0, 0, 64, 64);
+    }
+    const sunHaloTex = new THREE.CanvasTexture(sunHaloCanvas);
+    sunHaloTex.colorSpace = THREE.SRGBColorSpace;
+    const sunGroup = new THREE.Group();
+    const sunDiscMat = new THREE.MeshBasicMaterial({ color: 0xfff8dc, fog: false, depthWrite: false });
+    const sunDisc = new THREE.Mesh(new THREE.SphereGeometry(5.5, 14, 10), sunDiscMat);
+    const sunHaloMat = new THREE.SpriteMaterial({
+      map: sunHaloTex,
+      transparent: true,
+      opacity: 0.9,
+      fog: false,
+      depthWrite: false,
+    });
+    const sunHalo = new THREE.Sprite(sunHaloMat);
+    sunHalo.scale.set(42, 42, 1);
+    sunGroup.add(sunHalo, sunDisc);
+    scene.add(sunGroup);
 
     const camera = new THREE.PerspectiveCamera(52, width / height, 0.15, 420);
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -612,10 +853,17 @@ export default function Orchard3DView({
     controls.maxDistance = 140;
 
     let currentGroup: THREE.Group | null = null;
-    let cardinalGroup: THREE.Group | null = null;
     const selectionOverlayGroup = new THREE.Group();
     selectionOverlayGroup.name = 'selection-overlay';
     scene.add(selectionOverlayGroup);
+
+    const hoverOverlayGroup = new THREE.Group();
+    hoverOverlayGroup.name = 'hover-overlay';
+    scene.add(hoverOverlayGroup);
+
+    const measureOverlayGroup = new THREE.Group();
+    measureOverlayGroup.name = 'measure-overlay';
+    scene.add(measureOverlayGroup);
 
     let pickableProxies: THREE.Mesh[] = [];
     let treeAnchors = new Map<string, Orchard3DTreeAnchor>();
@@ -674,6 +922,17 @@ export default function Orchard3DView({
 
       const anchor = treeAnchors.get(pick.id);
       if (!anchor) return;
+
+      // Ground adult canopy spread circle (always reflects full mature span, even in Jeune mode)
+      addAdultCanopyCircle(
+        selectionOverlayGroup,
+        anchor.xM,
+        anchor.zM,
+        anchor.adultRadiusM,
+        0x0d9488,
+        growthModeRef.current === 'young' ? 0.095 : 0.065,
+        growthModeRef.current === 'young' ? 0.86 : 0.72
+      );
 
       // Primary selection ground ring (crisp double emerald ring, fog-immune)
       const ringRadius = Math.max(0.85, anchor.radiusM * 1.15);
@@ -762,6 +1021,114 @@ export default function Orchard3DView({
           selectionOverlayGroup.add(arcMesh);
         });
       }
+    };
+
+    const drawHoverOverlay = (hoverId: string | null) => {
+      clearAndDisposeGroup(hoverOverlayGroup);
+      if (!hoverId) return;
+      if (measureModeRef.current) return;
+      if (selectedPickRef.current?.id === hoverId) return;
+      const anchor = treeAnchors.get(hoverId);
+      if (!anchor) return;
+      addAdultCanopyCircle(hoverOverlayGroup, anchor.xM, anchor.zM, anchor.adultRadiusM, 0x059669, 0.055, 0.56);
+    };
+
+    const drawMeasureOverlay = (
+      active: boolean,
+      pair: { aId: string | null; bId: string | null },
+      hoverId: string | null
+    ) => {
+      clearAndDisposeGroup(measureOverlayGroup);
+      if (!active || !pair.aId) return;
+      const anchorA = treeAnchors.get(pair.aId);
+      if (!anchorA) return;
+
+      const targetBId = pair.bId || (hoverId && hoverId !== pair.aId ? hoverId : null);
+      const anchorB = targetBId ? treeAnchors.get(targetBId) : undefined;
+      const isPreview = Boolean(anchorB && !pair.bId);
+
+      const distM = anchorB ? Math.hypot(anchorB.xM - anchorA.xM, anchorB.zM - anchorA.zM) : 0;
+      const clearanceM = anchorB ? distM - (anchorA.adultRadiusM + anchorB.adultRadiusM) : 0;
+      const pairHex = !anchorB
+        ? 0xd97706
+        : clearanceM >= 0.15
+          ? 0x059669
+          : clearanceM > -0.2
+            ? 0xd97706
+            : 0xe11d48;
+      const badgeAccent = !anchorB
+        ? '#d97706'
+        : clearanceM >= 0.15
+          ? '#059669'
+          : clearanceM > -0.2
+            ? '#d97706'
+            : '#e11d48';
+
+      addAdultCanopyCircle(measureOverlayGroup, anchorA.xM, anchorA.zM, anchorA.adultRadiusM, pairHex, 0.09, 0.92);
+
+      const pinMatA = new THREE.MeshBasicMaterial({ color: pairHex, fog: false });
+      const pinDiscA = new THREE.Mesh(new THREE.CircleGeometry(0.18, 16), pinMatA);
+      pinDiscA.rotation.x = -Math.PI / 2;
+      pinDiscA.position.set(anchorA.xM, 0.1, anchorA.zM);
+      const pinStemA = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.55, 8), pinMatA);
+      pinStemA.position.set(anchorA.xM, 0.28, anchorA.zM);
+      measureOverlayGroup.add(pinDiscA, pinStemA);
+
+      if (!anchorB || distM < 0.05) return;
+
+      addAdultCanopyCircle(
+        measureOverlayGroup,
+        anchorB.xM,
+        anchorB.zM,
+        anchorB.adultRadiusM,
+        pairHex,
+        isPreview ? 0.05 : 0.09,
+        isPreview ? 0.65 : 0.92
+      );
+
+      const pinMatB = new THREE.MeshBasicMaterial({
+        color: pairHex,
+        transparent: isPreview,
+        opacity: isPreview ? 0.65 : 1.0,
+        fog: false,
+      });
+      const pinDiscB = new THREE.Mesh(new THREE.CircleGeometry(0.18, 16), pinMatB);
+      pinDiscB.rotation.x = -Math.PI / 2;
+      pinDiscB.position.set(anchorB.xM, 0.1, anchorB.zM);
+      const pinStemB = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.55, 8), pinMatB);
+      pinStemB.position.set(anchorB.xM, 0.28, anchorB.zM);
+      measureOverlayGroup.add(pinDiscB, pinStemB);
+
+      // Architectural 3D dimension beam between trunks
+      const midX = (anchorA.xM + anchorB.xM) / 2;
+      const midZ = (anchorA.zM + anchorB.zM) / 2;
+      const dx = anchorB.xM - anchorA.xM;
+      const dz = anchorB.zM - anchorA.zM;
+      const yaw = Math.atan2(dx, dz);
+
+      const beamMat = new THREE.MeshBasicMaterial({
+        color: pairHex,
+        transparent: isPreview,
+        opacity: isPreview ? 0.62 : 0.96,
+        fog: false,
+      });
+      const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, distM, 8), beamMat);
+      beam.position.set(midX, 0.16, midZ);
+      beam.rotation.set(Math.PI / 2, 0, -yaw);
+      measureOverlayGroup.add(beam);
+
+      // Crisp perpendicular end ticks at both endpoints
+      for (const anchorPt of [anchorA, anchorB]) {
+        const tick = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.05, 0.05), beamMat);
+        tick.position.set(anchorPt.xM, 0.16, anchorPt.zM);
+        tick.rotation.y = yaw;
+        measureOverlayGroup.add(tick);
+      }
+
+      // 3D floating distance label centered above the measurement beam
+      const badgeSprite = createMeasureBadgeSprite(formatMeasureMeters(distM), badgeAccent);
+      badgeSprite.position.set(midX, 0.85, midZ);
+      measureOverlayGroup.add(badgeSprite);
     };
 
     let activeTreeGroups: THREE.Group[] = [];
@@ -896,52 +1263,118 @@ export default function Orchard3DView({
       });
     };
 
-    const applySeasonAtmosphere = (activeSeason: OrchardSeason) => {
+    let currentUpdateSunShadows: ((sunRig: OrchardSunRig, activeTime: OrchardTimeOfDay) => void) | null = null;
+    const _bgColor = new THREE.Color();
+    const _fogColor = new THREE.Color();
+    const _skyTint = new THREE.Color();
+    const _hemiSky = new THREE.Color();
+    const _hemiGround = new THREE.Color();
+    const _sunCol = new THREE.Color();
+    const _fillCol = new THREE.Color();
+    const _tintTarget = new THREE.Color();
+
+    const applySunAtmosphere = (activeSeason: OrchardSeason, activeTime: OrchardTimeOfDay) => {
+      const sunRig = computeOrchardSunRig(northAngle, activeSeason, activeTime);
+
+      // Base seasonal atmosphere (solar noon baseline)
       if (activeSeason === 'spring') {
-        scene.background = new THREE.Color(0xd2e9fb);
-        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xd6ecfc);
-        skyMat.color.setHex(0xf7fbff);
-        hemiLight.color.setHex(0xd0ebff);
-        hemiLight.groundColor.setHex(0x5a7f3c);
+        _bgColor.setHex(0xd2e9fb);
+        _fogColor.setHex(0xd6ecfc);
+        _skyTint.setHex(0xf7fbff);
+        _hemiSky.setHex(0xd0ebff);
+        _hemiGround.setHex(0x5a7f3c);
         hemiLight.intensity = 0.92;
-        sunKey.color.setHex(0xfff6e0);
+        _sunCol.setHex(0xfff6e0);
         sunKey.intensity = 2.1;
-        fillBack.color.setHex(0xb6d8fc);
+        _fillCol.setHex(0xb6d8fc);
         fillBack.intensity = 0.5;
       } else if (activeSeason === 'autumn') {
-        scene.background = new THREE.Color(0xe6decb);
-        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xe6decb);
-        skyMat.color.setHex(0xffecd4);
-        hemiLight.color.setHex(0xf2dfc2);
-        hemiLight.groundColor.setHex(0x6b5a32);
+        _bgColor.setHex(0xe6decb);
+        _fogColor.setHex(0xe6decb);
+        _skyTint.setHex(0xffecd4);
+        _hemiSky.setHex(0xf2dfc2);
+        _hemiGround.setHex(0x6b5a32);
         hemiLight.intensity = 0.8;
-        sunKey.color.setHex(0xffddb0);
+        _sunCol.setHex(0xffddb0);
         sunKey.intensity = 2.05;
-        fillBack.color.setHex(0x9cb8db);
+        _fillCol.setHex(0x9cb8db);
         fillBack.intensity = 0.42;
       } else if (activeSeason === 'winter') {
-        scene.background = new THREE.Color(0xdce4ec);
-        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xdce4ec);
-        skyMat.color.setHex(0xe4ecf4);
-        hemiLight.color.setHex(0xd4e2f0);
-        hemiLight.groundColor.setHex(0x636358);
+        _bgColor.setHex(0xdce4ec);
+        _fogColor.setHex(0xdce4ec);
+        _skyTint.setHex(0xe4ecf4);
+        _hemiSky.setHex(0xd4e2f0);
+        _hemiGround.setHex(0x636358);
         hemiLight.intensity = 0.9;
-        sunKey.color.setHex(0xf4f7ff);
+        _sunCol.setHex(0xf4f7ff);
         sunKey.intensity = 1.75;
-        fillBack.color.setHex(0xb8cbe0);
+        _fillCol.setHex(0xb8cbe0);
         fillBack.intensity = 0.52;
       } else {
-        scene.background = new THREE.Color(0xc7dff2);
-        if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(0xd8e8f4);
-        skyMat.color.setHex(0xffffff);
-        hemiLight.color.setHex(0xc6e2ff);
-        hemiLight.groundColor.setHex(0x4d6b34);
+        _bgColor.setHex(0xc7dff2);
+        _fogColor.setHex(0xd8e8f4);
+        _skyTint.setHex(0xffffff);
+        _hemiSky.setHex(0xc6e2ff);
+        _hemiGround.setHex(0x4d6b34);
         hemiLight.intensity = 0.85;
-        sunKey.color.setHex(0xfff1d0);
+        _sunCol.setHex(0xfff1d0);
         sunKey.intensity = 2.15;
-        fillBack.color.setHex(0xa8ccf4);
+        _fillCol.setHex(0xa8ccf4);
         fillBack.intensity = 0.48;
       }
+
+      // Modulate sky, fog & sunlight warmth for Morning (Est) / Noon (Sud) / Evening (Ouest)
+      if (activeTime === 'morning') {
+        _bgColor.lerp(_tintTarget.setHex(0xf3e8dc), 0.36);
+        _fogColor.lerp(_tintTarget.setHex(0xf4e8d8), 0.4);
+        _skyTint.lerp(_tintTarget.setHex(0xffecd2), 0.38);
+        _hemiSky.lerp(_tintTarget.setHex(0xd8e5f8), 0.3);
+        hemiLight.intensity *= 0.93;
+        _sunCol.lerp(_tintTarget.setHex(0xffdfb0), 0.55);
+        sunKey.intensity *= 0.98;
+        _fillCol.lerp(_tintTarget.setHex(0x95b6e0), 0.4);
+        fillBack.intensity *= 1.05;
+        sunDiscMat.color.setHex(0xfff0c8);
+        sunHaloMat.color.setHex(0xffd79e);
+        sunHaloMat.opacity = 0.92;
+        renderer.toneMappingExposure = 1.02;
+      } else if (activeTime === 'evening') {
+        _bgColor.lerp(_tintTarget.setHex(0xebd0b4), 0.52);
+        _fogColor.lerp(_tintTarget.setHex(0xeac9aa), 0.55);
+        _skyTint.lerp(_tintTarget.setHex(0xffc994), 0.56);
+        _hemiSky.lerp(_tintTarget.setHex(0xe0c8bc), 0.4);
+        _hemiGround.lerp(_tintTarget.setHex(0x4b422a), 0.35);
+        hemiLight.intensity *= 0.8;
+        _sunCol.lerp(_tintTarget.setHex(0xffaa5f), 0.72);
+        sunKey.intensity *= 1.08;
+        _fillCol.lerp(_tintTarget.setHex(0x7693bf), 0.55);
+        fillBack.intensity *= 0.96;
+        sunDiscMat.color.setHex(0xffd996);
+        sunHaloMat.color.setHex(0xff9f56);
+        sunHaloMat.opacity = 0.98;
+        renderer.toneMappingExposure = 0.98;
+      } else {
+        sunDiscMat.color.setHex(0xfffbe6);
+        sunHaloMat.color.setHex(0xffe9b5);
+        sunHaloMat.opacity = 0.78;
+        renderer.toneMappingExposure = 1.04;
+      }
+
+      scene.background = _bgColor.clone();
+      if (scene.fog instanceof THREE.Fog) scene.fog.color.copy(_fogColor);
+      skyMat.color.copy(_skyTint);
+      hemiLight.color.copy(_hemiSky);
+      hemiLight.groundColor.copy(_hemiGround);
+      sunKey.color.copy(_sunCol);
+      fillBack.color.copy(_fillCol);
+
+      // Position key directional sun, cool sky fill & visible sky sun orb along true solar vector
+      sunKey.position.set(sunRig.sunDirX * 68, sunRig.sunDirY * 68, sunRig.sunDirZ * 68);
+      fillBack.position.set(-sunRig.sunDirX * 48, 22, -sunRig.sunDirZ * 48);
+      sunGroup.position.set(sunRig.sunDirX * 165, sunRig.sunDirY * 165, sunRig.sunDirZ * 165);
+
+      // Instantly update projected building/wall/hedge shadows & instanced tree shadows
+      currentUpdateSunShadows?.(sunRig, activeTime);
     };
 
     const rebuild = (growth: 'adult' | 'young', bg: boolean, activeSeason: OrchardSeason) => {
@@ -949,12 +1382,8 @@ export default function Orchard3DView({
         scene.remove(currentGroup);
         disposeObjectTree(currentGroup);
       }
-      if (cardinalGroup) {
-        scene.remove(cardinalGroup);
-        disposeObjectTree(cardinalGroup);
-      }
 
-      applySeasonAtmosphere(activeSeason);
+      const activeTime = timeOfDayRef.current;
 
       const built = buildOrchard3DScene({
         terrain,
@@ -965,6 +1394,7 @@ export default function Orchard3DView({
         textures,
         growthMode: growth,
         season: activeSeason,
+        timeOfDay: activeTime,
         isSoftwareGl,
         northAngle,
         backgroundImageUrl: bg ? backgroundImageUrl : undefined,
@@ -974,41 +1404,20 @@ export default function Orchard3DView({
       treeAnchors = built.treeAnchors;
       activeTreeGroups = built.treeGroups;
       activeLabelsGroup = built.speciesLabelsGroup;
+      currentUpdateSunShadows = built.updateSunShadows;
       scene.add(currentGroup);
+
+      applySunAtmosphere(activeSeason, activeTime);
 
       sceneSpan = built.spanM;
       walkBoundX = built.halfWidthM + 10;
       walkBoundZ = built.halfDepthM + 10;
 
-      // Adapt linear fog strictly to the far horizon so the orchard itself stays vivid
+      // Blend distant hills and woodland groves smoothly into the horizon while keeping the orchard crisp
       if (scene.fog instanceof THREE.Fog) {
-        scene.fog.near = Math.max(85, built.spanM * 2.1);
-        scene.fog.far = Math.max(220, built.spanM * 5.4);
+        scene.fog.near = Math.max(66, built.spanM * 1.65);
+        scene.fog.far = Math.max(195, built.spanM * 4.5);
       }
-
-      // N/S/E/O markers aligned with the 2D plan compass orientation just outside the parcel boundary
-      cardinalGroup = new THREE.Group();
-      const pad = 2.6;
-      const distToParcelEdge = (dx: number, dz: number) => {
-        const tx = Math.abs(dx) > 1e-4 ? built.halfWidthM / Math.abs(dx) : Infinity;
-        const tz = Math.abs(dz) > 1e-4 ? built.halfDepthM / Math.abs(dz) : Infinity;
-        return Math.min(tx, tz) + pad;
-      };
-      const nDist = distToParcelEdge(northDirX, northDirZ);
-      const sDist = distToParcelEdge(southDirX, southDirZ);
-      const eDist = distToParcelEdge(eastDirX, eastDirZ);
-      const oDist = distToParcelEdge(westDirX, westDirZ);
-
-      const n = createCardinalSprite('N', true);
-      n.position.set(northDirX * nDist, 1.8, northDirZ * nDist);
-      const s = createCardinalSprite('S', false);
-      s.position.set(southDirX * sDist, 1.6, southDirZ * sDist);
-      const e = createCardinalSprite('E', false);
-      e.position.set(eastDirX * eDist, 1.6, eastDirZ * eDist);
-      const o = createCardinalSprite('O', false);
-      o.position.set(westDirX * oDist, 1.6, westDirZ * oDist);
-      cardinalGroup.add(n, s, e, o);
-      scene.add(cardinalGroup);
 
       applySpeciesVisuals(
         showLabelsRef.current,
@@ -1017,6 +1426,7 @@ export default function Orchard3DView({
         showCatalogRingsRef.current
       );
       drawSelectionOverlay(selectedPickRef.current);
+      drawMeasureOverlay(measureModeRef.current, measurePairRef.current, measureHoverIdRef.current);
     };
 
     rebuild(growthMode, showBgImage, seasonRef.current);
@@ -1048,11 +1458,34 @@ export default function Orchard3DView({
         ),
       };
     };
+    topDownNorthFnRef.current = () => {
+      if (cameraModeRef.current === 'walk') {
+        cameraModeRef.current = 'orbit';
+        setCameraMode('orbit');
+        lastMode = 'orbit';
+        controls.enabled = true;
+      }
+      const fitDist = Math.max(24, sceneSpan * 1.32);
+      // Slight South offset keeps OrbitControls polar angle valid and points North straight UP
+      const tiltOffset = fitDist * 0.08;
+      focusGoal = {
+        active: true,
+        target: new THREE.Vector3(0, 0, 0),
+        position: new THREE.Vector3(-northDirX * tiltOffset, fitDist, -northDirZ * tiltOffset),
+      };
+    };
     rebuildSceneFnRef.current = (growth, bg, activeSeason) => {
       rebuild(growth, bg, activeSeason);
     };
+    applySunLightingFnRef.current = (activeSeason, activeTime) => {
+      applySunAtmosphere(activeSeason, activeTime);
+    };
     updateSelectionVisualsFnRef.current = (pick) => {
       drawSelectionOverlay(pick);
+    };
+    updateMeasureVisualsFnRef.current = (active, pair, hoverId) => {
+      if (active) clearAndDisposeGroup(hoverOverlayGroup);
+      drawMeasureOverlay(active, pair, hoverId);
     };
     applySpeciesVisualsFnRef.current = (labelsVisible, varietiesVisible, filterKey, ringsVisible) => {
       applySpeciesVisuals(labelsVisible, varietiesVisible, filterKey, ringsVisible);
@@ -1114,6 +1547,7 @@ export default function Orchard3DView({
     let downY = 0;
     let downButton = -1;
     let lastHoverCheck = 0;
+    let lastHoveredTreeId: string | null = null;
 
     const pickTreeAtClient = (clientX: number, clientY: number): SelectedPick | null => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -1155,13 +1589,28 @@ export default function Orchard3DView({
         return;
       }
 
-      // Throttled hover cursor feedback in orbit mode
+      // Throttled hover cursor + adult canopy preview in orbit mode
       if (e.target !== dom) return;
       const now = performance.now();
-      if (now - lastHoverCheck < 60) return;
+      if (now - lastHoverCheck < 55) return;
       lastHoverCheck = now;
       const hit = pickTreeAtClient(e.clientX, e.clientY);
-      dom.style.cursor = hit ? 'pointer' : 'move';
+      const nextHoverId = hit?.id || null;
+      dom.style.cursor = measureModeRef.current
+        ? hit
+          ? 'crosshair'
+          : 'move'
+        : hit
+          ? 'pointer'
+          : 'move';
+
+      if (nextHoverId !== lastHoveredTreeId) {
+        lastHoveredTreeId = nextHoverId;
+        drawHoverOverlay(nextHoverId);
+        if (measureModeRef.current) {
+          setMeasureHoverId(nextHoverId);
+        }
+      }
     };
 
     const onPointerUp = (e: PointerEvent) => {
@@ -1170,7 +1619,21 @@ export default function Orchard3DView({
         const dragDist = Math.hypot(e.clientX - downX, e.clientY - downY);
         if (dragDist < 6) {
           const hit = pickTreeAtClient(e.clientX, e.clientY);
-          setSelectedPick(hit);
+          if (measureModeRef.current) {
+            if (hit) {
+              setMeasurePair((prev) => {
+                if (!prev.aId || (prev.aId && prev.bId)) {
+                  return { aId: hit.id, bId: null };
+                }
+                if (prev.aId === hit.id) {
+                  return { aId: null, bId: null };
+                }
+                return { aId: prev.aId, bId: hit.id };
+              });
+            }
+          } else {
+            setSelectedPick(hit);
+          }
         }
       }
       downButton = -1;
@@ -1540,11 +2003,14 @@ export default function Orchard3DView({
       window.removeEventListener('resize', onResize);
       controls.dispose();
       clearAndDisposeGroup(selectionOverlayGroup);
+      clearAndDisposeGroup(hoverOverlayGroup);
+      clearAndDisposeGroup(measureOverlayGroup);
       scene.remove(labelLeadersLine);
       labelLeaderGeom.dispose();
       labelLeaderMat.dispose();
       if (currentGroup) disposeObjectTree(currentGroup);
-      if (cardinalGroup) disposeObjectTree(cardinalGroup);
+      disposeObjectTree(sunGroup);
+      sunHaloTex.dispose();
       disposeObjectTree(skyDome);
       badgeMaterialCache.forEach(({ material }) => {
         material.map?.dispose();
@@ -1753,7 +2219,7 @@ export default function Orchard3DView({
 
       {/* Collapsible species legend panel (solid translucent card on left, no backdrop-blur) */}
       {showLegend && (
-        <div className="absolute top-20 left-4 w-[min(265px,calc(100vw-2rem))] max-h-[calc(100vh-190px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
+        <div className="absolute top-20 left-4 w-[min(265px,calc(100vw-2rem))] max-h-[calc(100vh-220px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
           <div className="px-3.5 py-2.5 border-b border-stone-200/80 flex items-center justify-between gap-2 bg-stone-50/90">
             <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900">
               <Palette className="w-3.5 h-3.5 text-emerald-700" />
@@ -1813,9 +2279,148 @@ export default function Orchard3DView({
         </div>
       )}
 
+      {/* Interactive 3D tree distance & adult canopy clearance panel */}
+      {measureMode && (
+        <div className="absolute top-20 right-4 w-[min(324px,calc(100vw-2rem))] rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-stone-200/80 flex items-center justify-between gap-2 bg-amber-50/75">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900">
+              <Ruler className="w-3.5 h-3.5 text-amber-700" />
+              <span>Mesure de distance 3D</span>
+            </div>
+            <div className="flex items-center gap-1">
+              {measurePair.aId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMeasurePair({ aId: null, bId: null });
+                    setMeasureHoverId(null);
+                  }}
+                  className="text-[10px] font-semibold px-2 py-0.5 rounded-lg bg-white hover:bg-stone-100 text-stone-700 border border-stone-200 cursor-pointer"
+                >
+                  Effacer
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleToggleMeasureMode}
+                className="p-0.5 rounded-lg text-stone-500 hover:text-stone-800 hover:bg-stone-200/70 cursor-pointer"
+                title="Quitter l'outil de mesure (Échap)"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-3.5 space-y-2.5 text-xs">
+            {!measureAnalysis?.nodeA && (
+              <p className="text-stone-600 leading-relaxed">
+                Cliquez sur un premier arbre pour poser son point de départ et afficher son cercle d’envergure adulte au sol.
+              </p>
+            )}
+
+            {measureAnalysis?.nodeA && !measureAnalysis.nodeB && (
+              <div className="space-y-2">
+                <div className="p-2 rounded-xl bg-stone-50 border border-stone-200/80">
+                  <div className="text-[10px] font-semibold text-stone-500 uppercase tracking-wide">
+                    Arbre A
+                  </div>
+                  <div className="font-semibold text-stone-900 truncate mt-0.5">
+                    {measureAnalysis.nodeA.label}
+                  </div>
+                  <div className="text-[11px] text-stone-500 tabular-nums mt-0.5">
+                    Envergure adulte : Ø {formatMeasureMeters(measureAnalysis.nodeA.adultDiameterM)}
+                  </div>
+                </div>
+                <p className="text-stone-600 leading-snug">
+                  Survolez puis cliquez sur un second arbre pour mesurer l’entraxe et l’espace libre à maturité.
+                </p>
+              </div>
+            )}
+
+            {measureAnalysis?.nodeA && measureAnalysis.nodeB && measureAnalysis.distanceM !== null && measureAnalysis.clearanceM !== null && (
+              <div className="space-y-2.5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-stone-50 border border-stone-200/80">
+                    <span className="font-semibold text-stone-800 truncate">
+                      {measureAnalysis.nodeA.label}
+                    </span>
+                    <span className="text-[10px] text-stone-500 tabular-nums shrink-0">
+                      Ø {formatMeasureMeters(measureAnalysis.nodeA.adultDiameterM)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-stone-50 border border-stone-200/80">
+                    <span className="font-semibold text-stone-800 truncate">
+                      {measureAnalysis.nodeB.label}
+                    </span>
+                    <span className="text-[10px] text-stone-500 tabular-nums shrink-0">
+                      Ø {formatMeasureMeters(measureAnalysis.nodeB.adultDiameterM)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-2.5 rounded-xl bg-stone-50 border border-stone-200">
+                    <div className="text-[10px] text-stone-500">
+                      Entraxe {measureAnalysis.isPreview ? '(aperçu)' : ''}
+                    </div>
+                    <div className="text-base font-bold text-stone-900 tabular-nums mt-0.5">
+                      {formatMeasureMeters(measureAnalysis.distanceM)}
+                    </div>
+                  </div>
+                  <div
+                    className={`p-2.5 rounded-xl border ${
+                      measureAnalysis.clearanceM >= 0.15
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                        : measureAnalysis.clearanceM > -0.2
+                          ? 'bg-amber-50 border-amber-200 text-amber-950'
+                          : 'bg-rose-50 border-rose-200 text-rose-950'
+                    }`}
+                  >
+                    <div className="text-[10px] opacity-80">Houppiers adultes</div>
+                    <div className="text-sm font-bold tabular-nums mt-0.5">
+                      {measureAnalysis.clearanceM >= 0.15
+                        ? `+${formatMeasureMeters(measureAnalysis.clearanceM)} libre`
+                        : measureAnalysis.clearanceM > -0.2
+                          ? 'Tangents (0 m)'
+                          : `-${formatMeasureMeters(Math.abs(measureAnalysis.clearanceM))}`}
+                    </div>
+                  </div>
+                </div>
+
+                {measureAnalysis.clearanceM <= -0.2 && (
+                  <div className="text-[11px] text-rose-800 bg-rose-50/70 border border-rose-200/80 rounded-xl px-2.5 py-1.5 leading-snug">
+                    Chevauchement prévu de {formatMeasureMeters(Math.abs(measureAnalysis.clearanceM))} entre les frondaisons adultes.
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMeasurePair({ aId: null, bId: null });
+                      setMeasureHoverId(null);
+                    }}
+                    className="flex-1 py-1.5 px-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 font-semibold border border-stone-200 transition-colors cursor-pointer"
+                  >
+                    Nouvelle mesure
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleMeasureMode}
+                    className="py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 text-white font-semibold transition-colors cursor-pointer"
+                  >
+                    Terminer
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Selected tree info & pollination panel (solid translucent card, generous bottom margin) */}
-      {selectedDetails && (
-        <div className="absolute top-20 right-4 w-[min(332px,calc(100vw-2rem))] max-h-[calc(100vh-164px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
+      {selectedDetails && !measureMode && (
+        <div className="absolute top-20 right-4 w-[min(332px,calc(100vw-2rem))] max-h-[calc(100vh-220px)] flex flex-col rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-hidden">
           {/* Card Header */}
           <div className="px-4 py-3 border-b border-stone-200/80 flex items-start justify-between gap-2 bg-stone-50/90">
             <div className="min-w-0 flex-1">
@@ -1869,7 +2474,7 @@ export default function Orchard3DView({
 
           {/* Scrollable Body */}
           <div className="p-3.5 overflow-y-auto space-y-3.5 text-xs select-text">
-            {/* Quick camera actions */}
+            {/* Quick camera & measurement actions */}
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -1879,6 +2484,15 @@ export default function Orchard3DView({
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>{cameraMode === 'walk' ? 'Regarder' : 'Centrer'}</span>
               </button>
+              <button
+                type="button"
+                onClick={handleToggleMeasureMode}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold border border-amber-200 transition-colors cursor-pointer"
+                title="Mesurer la distance entre cet arbre et un autre arbre"
+              >
+                <Ruler className="w-3.5 h-3.5" />
+                <span>Mesurer</span>
+              </button>
               {cameraMode === 'walk' && (
                 <button
                   type="button"
@@ -1886,7 +2500,7 @@ export default function Orchard3DView({
                   className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 font-semibold border border-stone-200 transition-colors cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5" />
-                  <span>Vue maquette</span>
+                  <span>Maquette</span>
                 </button>
               )}
             </div>
@@ -2234,206 +2848,272 @@ export default function Orchard3DView({
         </div>
       )}
 
-      {/* Unified collapsible bottom control dock */}
+      {/* Unified collapsible 2-row bottom control dock (never clips horizontally) */}
       <div
-        className="fixed bottom-5 left-1/2 -translate-x-1/2 flex flex-col items-center transition-transform duration-300"
+        className="fixed bottom-4 left-1/2 flex flex-col items-center transition-transform duration-300 w-max max-w-[96vw]"
         style={{
-          maxWidth: 'min(1120px, 96vw)',
           transform: dockCollapsed
-            ? 'translate(-50%, calc(100% - 30px))'
+            ? 'translate(-50%, calc(100% - 28px))'
             : 'translate(-50%, 0)',
         }}
       >
         <button
           type="button"
           onClick={() => setDockCollapsed((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-t-xl bg-white/95 hover:bg-white border border-b-0 border-stone-200 text-[11px] font-semibold text-stone-600 shadow-sm cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-t-xl bg-white/95 hover:bg-white border border-b-0 border-stone-200 text-[11px] font-semibold text-stone-600 shadow-sm cursor-pointer whitespace-nowrap"
           title="Afficher / masquer la barre (H)"
         >
           {dockCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           <span>{dockCollapsed ? 'Afficher les contrôles' : 'Masquer'}</span>
         </button>
 
-        <div className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-2xl bg-white/95 border border-stone-200 shadow-xl overflow-x-auto max-w-[96vw] whitespace-nowrap">
-          {/* Camera mode switch */}
-          <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
-            <button
-              type="button"
-              onClick={() => setCameraMode('orbit')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                cameraMode === 'orbit'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-stone-600 hover:text-stone-900'
-              }`}
-              title="Vue maquette : glisser pour tourner, molette pour zoomer, clic arbre pour infos"
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Maquette</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setCameraMode('walk')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                cameraMode === 'walk'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-stone-600 hover:text-stone-900'
-              }`}
-              title="Balade à pied : ZQSD / Flèches pour avancer, glisser pour regarder, clic arbre pour infos"
-            >
-              <Footprints className="w-3.5 h-3.5" />
-              <span>Balade</span>
-            </button>
+        <div className="flex flex-col items-center gap-1.5 px-2.5 py-2 rounded-2xl bg-white/95 border border-stone-200 shadow-xl w-full">
+          {/* Row 1: Camera Mode, Growth Stage, Season & Sun Time */}
+          <div className="flex flex-wrap items-center justify-center gap-1.5 w-full">
+            <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCameraMode('orbit')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  cameraMode === 'orbit'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+                title="Vue maquette : glisser pour tourner, molette pour zoomer, clic arbre pour infos"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Maquette</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCameraMode('walk')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  cameraMode === 'walk'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+                title="Balade à pied : ZQSD / Flèches pour avancer, glisser pour regarder, clic arbre pour infos"
+              >
+                <Footprints className="w-3.5 h-3.5" />
+                <span>Balade</span>
+              </button>
+            </div>
+
+            <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+              <button
+                type="button"
+                onClick={() => setGrowthMode('adult')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  growthMode === 'adult'
+                    ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                    : 'text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                <Trees className="w-3.5 h-3.5 text-emerald-700" />
+                <span>Adulte</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGrowthMode('young')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  growthMode === 'young'
+                    ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                    : 'text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                <Sprout className="w-3.5 h-3.5 text-lime-700" />
+                <span>Jeune</span>
+              </button>
+            </div>
+
+            <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+              {(
+                [
+                  { id: 'spring', label: 'Printemps', icon: Flower2, activeClass: 'text-pink-600' },
+                  { id: 'summer', label: 'Été', icon: Sun, activeClass: 'text-amber-500' },
+                  { id: 'autumn', label: 'Automne', icon: Leaf, activeClass: 'text-orange-600' },
+                  { id: 'winter', label: 'Hiver', icon: Snowflake, activeClass: 'text-sky-600' },
+                ] as const
+              ).map((s) => {
+                const Icon = s.icon;
+                const isActive = season === s.id;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setSeason(s.id)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive
+                        ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                        : 'text-stone-500 hover:text-stone-800 font-medium'
+                    }`}
+                    title={`Afficher le verger en ${s.label.toLowerCase()}`}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${isActive ? s.activeClass : 'text-stone-400'}`} />
+                    <span className="hidden sm:inline">{s.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+              {(
+                [
+                  {
+                    id: 'morning',
+                    label: 'Matin',
+                    icon: Sunrise,
+                    activeClass: 'text-amber-500',
+                    title: "Soleil du matin (Est) · Ombres portées vers l'Ouest",
+                  },
+                  {
+                    id: 'noon',
+                    label: 'Midi',
+                    icon: Sun,
+                    activeClass: 'text-amber-500',
+                    title: 'Soleil de midi (Sud) · Ombres courtes vers le Nord',
+                  },
+                  {
+                    id: 'evening',
+                    label: 'Soir',
+                    icon: Sunset,
+                    activeClass: 'text-orange-500',
+                    title: "Soleil du soir (Ouest) · Ombres portées vers l'Est",
+                  },
+                ] as const
+              ).map((t) => {
+                const Icon = t.icon;
+                const isActive = timeOfDay === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTimeOfDay(t.id)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive
+                        ? 'bg-white text-stone-900 shadow-xs font-semibold'
+                        : 'text-stone-500 hover:text-stone-800 font-medium'
+                    }`}
+                    title={t.title}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${isActive ? t.activeClass : 'text-stone-400'}`} />
+                    <span className="hidden sm:inline">{t.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="h-5 w-px bg-stone-200 shrink-0" />
-
-          {/* Growth stage switch */}
-          <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
+          {/* Row 2: Badges, Measurement Tool, Layers & Camera Framing */}
+          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1.5 border-t border-stone-200/75 w-full">
             <button
               type="button"
-              onClick={() => setGrowthMode('adult')}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                growthMode === 'adult'
-                  ? 'bg-white text-stone-900 shadow-xs font-semibold'
-                  : 'text-stone-500 hover:text-stone-800'
-              }`}
-            >
-              <Trees className="w-3.5 h-3.5 text-emerald-700" />
-              <span>Adulte</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setGrowthMode('young')}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                growthMode === 'young'
-                  ? 'bg-white text-stone-900 shadow-xs font-semibold'
-                  : 'text-stone-500 hover:text-stone-800'
-              }`}
-            >
-              <Sprout className="w-3.5 h-3.5 text-lime-700" />
-              <span>Jeune</span>
-            </button>
-          </div>
-
-          {/* Season selector */}
-          <div className="flex bg-stone-100 p-0.5 rounded-xl border border-stone-200/80 shrink-0">
-            {(
-              [
-                { id: 'spring', label: 'Printemps', icon: Flower2, activeClass: 'text-pink-600' },
-                { id: 'summer', label: 'Été', icon: Sun, activeClass: 'text-amber-500' },
-                { id: 'autumn', label: 'Automne', icon: Leaf, activeClass: 'text-orange-600' },
-                { id: 'winter', label: 'Hiver', icon: Snowflake, activeClass: 'text-sky-600' },
-              ] as const
-            ).map((s) => {
-              const Icon = s.icon;
-              const isActive = season === s.id;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => setSeason(s.id)}
-                  className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
-                    isActive
-                      ? 'bg-white text-stone-900 shadow-xs font-semibold'
-                      : 'text-stone-500 hover:text-stone-800 font-medium'
-                  }`}
-                  title={`Afficher le verger en ${s.label.toLowerCase()}`}
-                >
-                  <Icon className={`w-3.5 h-3.5 ${isActive ? s.activeClass : 'text-stone-400'}`} />
-                  <span className="hidden sm:inline">{s.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="h-5 w-px bg-stone-200 shrink-0" />
-
-          {/* Toggle independent species & variety badges */}
-          <button
-            type="button"
-            onClick={() => setShowLabels((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
-              showLabels
-                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
-                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-            }`}
-            title="Afficher ou masquer les espèces au-dessus des arbres"
-          >
-            <Tag className="w-3.5 h-3.5" />
-            <span>Espèces</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowVarieties((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
-              showVarieties
-                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
-                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-            }`}
-            title="Afficher ou masquer indépendamment les variétés au-dessus des arbres"
-          >
-            <Tags className="w-3.5 h-3.5" />
-            <span>Variétés</span>
-          </button>
-
-          {/* Toggle discrete catalog color ground rings */}
-          <button
-            type="button"
-            onClick={() => setShowCatalogRings((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
-              showCatalogRings
-                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
-                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-            }`}
-            title="Afficher ou masquer les anneaux de couleur du catalogue au pied des arbres"
-          >
-            <CircleDot className="w-3.5 h-3.5" />
-            <span>Anneaux</span>
-          </button>
-
-          {/* Toggle interactive species catalog legend */}
-          <button
-            type="button"
-            onClick={() => setShowLegend((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
-              showLegend || activeSpeciesFilter
-                ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
-                : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-            }`}
-            title="Ouvrir la légende des couleurs du catalogue et filtrer par espèce"
-          >
-            <Palette className="w-3.5 h-3.5" />
-            <span>Légende</span>
-          </button>
-
-          {/* Optional 2D background drape toggle */}
-          {backgroundImageUrl && (
-            <button
-              type="button"
-              onClick={() => setShowBgImage((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
-                showBgImage
-                  ? 'bg-amber-100 border-amber-300 text-amber-900'
+              onClick={() => setShowLabels((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                showLabels
+                  ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
                   : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
               }`}
-              title="Afficher ou masquer l'image de fond du plan 2D au sol"
+              title="Afficher ou masquer les espèces au-dessus des arbres"
             >
-              <ImageIcon className="w-3.5 h-3.5" />
-              <span>Fond 2D</span>
+              <Tag className="w-3.5 h-3.5" />
+              <span>Espèces</span>
             </button>
-          )}
 
-          {/* Reset camera */}
-          <button
-            type="button"
-            onClick={() => resetViewFnRef.current?.()}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-stone-50 hover:bg-stone-100 border border-stone-200 text-xs font-medium text-stone-700 transition-colors cursor-pointer shrink-0"
-            title="Recentrer la caméra"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Recentrer</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setShowVarieties((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                showVarieties
+                  ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                  : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+              }`}
+              title="Afficher ou masquer indépendamment les variétés au-dessus des arbres"
+            >
+              <Tags className="w-3.5 h-3.5" />
+              <span>Variétés</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowCatalogRings((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                showCatalogRings
+                  ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                  : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+              }`}
+              title="Afficher ou masquer les anneaux de couleur du catalogue au pied des arbres"
+            >
+              <CircleDot className="w-3.5 h-3.5" />
+              <span>Anneaux</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLegend((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                showLegend || activeSpeciesFilter
+                  ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                  : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+              }`}
+              title="Ouvrir la légende des couleurs du catalogue et filtrer par espèce"
+            >
+              <Palette className="w-3.5 h-3.5" />
+              <span>Légende</span>
+            </button>
+
+            <div className="h-4 w-px bg-stone-200 shrink-0 hidden sm:block" />
+
+            <button
+              type="button"
+              onClick={handleToggleMeasureMode}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                measureMode
+                  ? 'bg-amber-500 border-amber-600 text-white shadow-xs'
+                  : 'bg-stone-50 border-stone-200 text-stone-700 hover:bg-stone-100'
+              }`}
+              title="Mesurer la distance exacte et l'espace libre entre deux arbres"
+            >
+              <Ruler className="w-3.5 h-3.5" />
+              <span>Mesurer</span>
+            </button>
+
+            {backgroundImageUrl && (
+              <button
+                type="button"
+                onClick={() => setShowBgImage((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                  showBgImage
+                    ? 'bg-amber-100 border-amber-300 text-amber-900'
+                    : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                }`}
+                title="Afficher ou masquer l'image de fond du plan 2D au sol"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>Fond 2D</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => topDownNorthFnRef.current?.()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-stone-50 hover:bg-stone-100 border border-stone-200 text-xs font-medium text-stone-700 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              title="Vue de dessus alignée plein Nord (comme le plan 2D)"
+            >
+              <Compass className="w-3.5 h-3.5 text-rose-600" />
+              <span>Dessus N</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => resetViewFnRef.current?.()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-stone-50 hover:bg-stone-100 border border-stone-200 text-xs font-medium text-stone-700 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              title="Recentrer la caméra"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Recentrer</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
